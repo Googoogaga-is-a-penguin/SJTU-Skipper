@@ -19,8 +19,8 @@ export interface DiscoveredModel {
   reasoning: boolean;
 }
 
-const DEFAULT_CONTEXT_WINDOW = 128_000;
-const DEFAULT_MAX_TOKENS = 8_192;
+const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+const DEFAULT_MAX_TOKENS = 384_000;
 
 type Row = Record<string, unknown>;
 
@@ -46,14 +46,15 @@ function modal(row: Row): string[] {
 }
 
 function supportsImage(values: string[]): boolean {
-  return values.some((value) => value.startsWith("image"));
+  return values.length === 0 || values.some((value) => value.startsWith("image"));
 }
 
 function supportsReasoning(row: Row): boolean {
   const capabilities = obj(row.capabilities);
   const reasoning = obj(capabilities?.reasoning);
   if (reasoning) return reasoning.supported !== false;
-  return Boolean(row.reasoning);
+  if (typeof row.reasoning === "boolean") return row.reasoning;
+  return true;
 }
 
 function isChat(row: Row): boolean {

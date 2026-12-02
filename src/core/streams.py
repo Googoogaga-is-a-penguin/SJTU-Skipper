@@ -168,6 +168,35 @@ class _TimeIndexedStream:
                 chars=chars,
             )
 
+    def discard(self, duration: float) -> None:
+        """Advance the timeline without retaining media.
+
+        Used to reserve the elapsed part of a session whose media is gone
+        (live resume after a restart) or unwanted (audio disabled).  The next
+        append starts at ``_total``, leaving a logical gap.
+        """
+
+        duration = float(duration)
+        if duration <= 0.0:
+            return
+        with self._cv:
+            old_total = self._total
+            self._total += duration
+            new_total = self._total
+            count = len(self._chunks)
+            self._cv.notify_all()
+        if self._notify is not None:
+            self._notify(
+                stream=self.stream_name,
+                session_id=self.session_id,
+                old_len=old_total,
+                new_len=new_total,
+                old_count=count,
+                new_count=count,
+                first_index=count,
+                chars=0,
+            )
+
     def trim(self, before: float) -> int:
         """Drop chunks that end at or before *before* (already consumed).
 
@@ -268,29 +297,6 @@ class AudioStream(_TimeIndexedStream):
             start=total,
             end=total + dur,
         )
-
-    def discard(self, duration: float) -> None:
-        """Advance the timeline without retaining PCM or inserting silence."""
-        duration = float(duration)
-        if duration <= 0:
-            return
-        with self._cv:
-            old_total = self._total
-            self._total += duration
-            new_total = self._total
-            count = len(self._chunks)
-            self._cv.notify_all()
-        if self._notify is not None:
-            self._notify(
-                stream=self.stream_name,
-                session_id=self.session_id,
-                old_len=old_total,
-                new_len=new_total,
-                old_count=count,
-                new_count=count,
-                first_index=count,
-                chars=0,
-            )
 
     @property
     def earliest_time(self) -> float:
@@ -501,7 +507,7 @@ class MediaBufferLimiter:
         name: str,
         *,
         limit: float = 0.0,
-        stall_timeout: float = 300.0,
+        stall_timeout: float = 600.0,
     ) -> None:
         self.name = name
         self._limit = max(0.0, float(limit))
@@ -697,12 +703,17 @@ class StreamHub:
                 started_at=self._current.started_at,
             )
 
-    def _create(self, session_id: str, meta: Mapping[str, Any]) -> StreamSet:
+    def _create(
+        self,
+        session_id: str,
+        meta: Mapping[str, Any],
+        started_at: float | None = None,
+    ) -> StreamSet:
         sid = session_id
         notify = self._on_append
         return StreamSet(
             session_id=sid,
-            started_at=time.time(),
+            started_at=float(started_at) if started_at else time.time(),
             meta=dict(meta),
             audio=AudioStream(
                 sid,
@@ -726,7 +737,11 @@ class StreamHub:
             return self._current
 
     def start_session(
-        self, session_id: str, *, meta: Mapping[str, Any] | None = None
+        self,
+        session_id: str,
+        *,
+        meta: Mapping[str, Any] | None = None,
+        started_at: float | None = None,
     ) -> StreamSet:
         if not isinstance(session_id, str):
             raise TypeError("session_id must be a string")
@@ -750,7 +765,7 @@ class StreamHub:
                     "started_at": previous.started_at,
                     "meta": dict(previous.meta),
                 }
-            new_set = self._create(session_id, meta or {})
+            new_set = self._create(session_id, meta or {}, started_at=started_at)
             self._current = new_set
             self._sessions[:] = [
                 session

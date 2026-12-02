@@ -160,6 +160,7 @@ class AgentRunResult:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_miss_tokens: int = 0
+    cost: float = 0.0
     review_passed: bool = False
 
 

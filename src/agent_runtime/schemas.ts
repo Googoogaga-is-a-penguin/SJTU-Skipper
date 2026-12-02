@@ -242,6 +242,7 @@ const configurationParams = type({
   "+": "reject",
   models: nonemptyString.or(modelsConfigurationSchema),
   roles: nonemptyString.or(rolesConfigurationSchema),
+  "validate_roles?": "boolean",
 });
 
 const modelsSetParams = type({
