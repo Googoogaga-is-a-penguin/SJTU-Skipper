@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import json
 import stat
+import threading
 from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
+from agent_runtime.usage import UsageStore
 from config import load_config
 from core.agent_types import IpcMethod
-from core.ui import FormInputType
-from plugins.llm_core.plugin import CredentialType, ProviderAuth, ProviderSource
 from core.runtime import build_runtime
 from core.settings_spec import SECRET_MASK, SettingType, SettingsSpec
+from plugins.llm_core.plugin import CredentialType
 from plugins.settings import (
     SettingsPlugin,
     SettingsService,
@@ -71,24 +72,18 @@ def make_runtime(tmp_path: Path):
     return runtime
 
 
-def test_setting_type_serialization() -> None:
-    spec = SettingsSpec(key="k", label="K", type=SettingType.SECRET)
-    assert spec.type is SettingType.SECRET
-    assert spec.secret
-    assert json.loads(json.dumps({"type": spec.type})) == {"type": "secret"}
+def test_rejects_unsupported_setting_type() -> None:
     with pytest.raises(ValueError, match="unsupported setting type"):
         SettingsSpec(key="k", label="K", type="secret")
 
 
-def test_register_returns_spec_and_get_falls_back_to_default(tmp_path: Path) -> None:
+def test_get_falls_back_to_registered_default(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     spec = SettingsSpec(key="llm.model", label="模型", default="deepseek-flash")
-    assert service.register(spec) is spec
+    service.register(spec)
     assert service.get("llm.model") == "deepseek-flash"
     assert service.get("unknown.key") is None
     assert service.get("unknown.key", "fallback") == "fallback"
-    assert [s.key for s in service.specs()] == ["llm.model"]
-    assert service.get_spec("llm.model") is spec
     assert not (tmp_path / "settings.json").exists()
 
 
@@ -103,7 +98,6 @@ def test_set_persists_atomically_and_reloads(tmp_path: Path) -> None:
     assert list(tmp_path.glob(".settings.json.*")) == []
 
     reloaded = SettingsService(SettingsStore(path))
-    assert reloaded._store.get("a.b") == 7
     assert reloaded.get("a.b") == 7
     assert reloaded.get("missing") is None
 
@@ -355,9 +349,6 @@ def test_action_save_converts_and_keeps_secret(tmp_path: Path) -> None:
         assert bad.ok is False
         assert "本地保留录像" in bad.message
         assert service.get("input.keep_recordings") == 3
-
-        empty = runtime.ui.dispatch_action("settings.save", {"values": {}})
-        assert empty.ok is True
     finally:
         runtime.stop()
 
@@ -481,8 +472,9 @@ class ConfigurationRuntime:
     def __init__(self, directory: Path, *, settings=None) -> None:
         self.directory = directory
         self.calls: list[tuple[IpcMethod, dict]] = []
-        self.fail_configure = False
         self.closed = False
+        self.usage = UsageStore(directory)
+        self.usage_write_failed = False
         self.role_definitions = deepcopy(REGISTERED_ROLES)
         self.providers = {
             "lecture": {
@@ -539,7 +531,6 @@ class ConfigurationRuntime:
                 "reasoning": False,
             },
         ]
-        self.configuration = {}
 
     def _resolved(self, role: str) -> dict:
         selector = self.selectors[role]
@@ -567,12 +558,41 @@ class ConfigurationRuntime:
                     "models": [dict(model) for model in provider["models"]],
                 }
             )
+        roles = {}
+        role_errors = {}
+        for definition in self.role_definitions:
+            role = definition["id"]
+            if role not in self.selectors:
+                continue
+            target = self._resolved(role)
+            model = next(
+                (
+                    row
+                    for row in self.providers.get(target["provider"], {}).get(
+                        "models", []
+                    )
+                    if row["id"] == target["model"]
+                ),
+                None,
+            )
+            missing = set(definition["input"]) - set(model["input"]) if model else set()
+            if model is None:
+                error = "No configured model matches the selector."
+            elif missing:
+                error = (
+                    f"Model {target['provider']}/{target['model']} "
+                    f"does not support {', '.join(sorted(missing))} input."
+                )
+            else:
+                roles[role] = target
+                continue
+            role_errors[role] = {"selector": self.selectors[role], "error": error}
         return {
-            **self.configuration,
             "providers": providers,
             "role_definitions": deepcopy(self.role_definitions),
             "selectors": dict(self.selectors),
-            "roles": {role: self._resolved(role) for role in self.selectors},
+            "roles": roles,
+            "role_errors": role_errors,
             "usage": {},
             "definitions": {
                 "models": {"providers": deepcopy(self.providers)},
@@ -589,7 +609,21 @@ class ConfigurationRuntime:
                                     "type": "array",
                                     "items": {
                                         "type": "object",
-                                        "properties": {"id": {"type": "string"}},
+                                        "properties": {
+                                            "id": {"type": "string"},
+                                            "cost": {
+                                                "type": "object",
+                                                "properties": {
+                                                    key: {"type": "number"}
+                                                    for key in (
+                                                        "input",
+                                                        "output",
+                                                        "cacheRead",
+                                                        "cacheWrite",
+                                                    )
+                                                },
+                                            },
+                                        },
                                     },
                                 },
                                 "modelOverrides": {
@@ -603,18 +637,14 @@ class ConfigurationRuntime:
             },
         }
 
+    def list_roles(self):
+        return self.role_definitions
+
     def call(self, method: IpcMethod, **params):
         self.calls.append((method, params))
         if method == IpcMethod.CONFIGURE:
-            if self.fail_configure:
-                raise ValueError("Invalid role selector")
-            if isinstance(params["models"], dict):
-                self.providers = deepcopy(params["models"]["providers"])
-                self.selectors = dict(params["roles"])
-            else:
-                self.configuration.update(
-                    models=params["models"], roles=params["roles"]
-                )
+            self.providers = deepcopy(params["models"]["providers"])
+            self.selectors = dict(params["roles"])
         elif method == IpcMethod.CATALOG:
             return self._catalog()
         elif method == IpcMethod.INFO:
@@ -622,6 +652,12 @@ class ConfigurationRuntime:
         elif method == IpcMethod.DISCOVER:
             return {"base_url": "", "models": [dict(m) for m in self.discovered]}
         elif method == IpcMethod.PROVIDER_SET:
+            if "definition" in params:
+                self.providers[params["id"]] = {
+                    "configured": False,
+                    **deepcopy(params["definition"]),
+                }
+                return self._catalog()
             provider = self.providers.setdefault(
                 params["id"],
                 {
@@ -637,9 +673,6 @@ class ConfigurationRuntime:
                 provider["models"] = [dict(m) for m in self.discovered]
         elif method == IpcMethod.PROVIDER_REMOVE:
             self.providers.pop(params["provider"], None)
-            for role, selector in list(self.selectors.items()):
-                if selector.startswith(f"{params['provider']}/"):
-                    self.selectors[role] = "@default"
         elif method == IpcMethod.MODELS_SET:
             if not params["models"]:
                 raise ValueError("至少保留一个模型")
@@ -718,6 +751,116 @@ def _form(blocks, action: str) -> dict:
         for block in blocks
         if block["type"] == "form" and block.get("submit", {}).get("action") == action
     )
+
+
+def test_model_prices_show_native_units_and_distinguish_zero_from_unknown(
+    tmp_path, monkeypatch
+):
+    runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
+    try:
+        model = backend.providers["lecture"]["models"][0]
+        prices = {"input": 1.25, "output": 8, "cacheRead": 0, "cacheWrite": 2.5}
+        model["cost"] = prices
+        backend.providers["lecture"]["models"].append(
+            {
+                key: ("unpriced" if key == "id" else value)
+                for key, value in model.items()
+                if key != "cost"
+            }
+        )
+        table = _table(model_blocks(runtime))
+        priced, unpriced = table["rows"]
+        assert priced["actions"][0]["disabled"]
+        assert not unpriced["actions"][0]["disabled"]
+        columns = {column["key"]: column["label"] for column in table["columns"]}
+        [editor] = priced["details"]
+        schema = editor["schema"]["properties"]["cost"]["properties"]
+        assert editor["value"]["cost"] == prices
+        for key, price in prices.items():
+            column = f"cost.{key}"
+            assert columns[column].endswith("（美元/百万词元）")
+            assert schema[key]["title"] == columns[column]
+            assert priced[column] == price
+            assert unpriced[column] == "未知"
+    finally:
+        runtime.stop()
+
+
+def test_usage_report_shows_class_metadata_and_marks_incomplete_counts(
+    tmp_path, monkeypatch
+):
+    runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
+    try:
+        meta_path = tmp_path / "sessions" / "stored" / "meta.json"
+        meta_path.parent.mkdir(parents=True)
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "meta": {
+                        "course_name": "线性代数",
+                        "class_label": "11-10 08:00-09:40",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        runtime.hub.start_session(
+            "active", meta={"course_name": "概率论", "class_label": "11-11 10:00-11:40"}
+        )
+        backend.usage.path.mkdir()
+        (backend.usage.path / "class-stored.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "role": "ask_instant",
+                        "provider": "lecture",
+                        "model": "example",
+                        "input_tokens": 100,
+                    },
+                    {
+                        "role": "note_writer",
+                        "provider": "lecture",
+                        "model": "example",
+                        "input_tokens": 200,
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        for class_id in ("stored", "active", "missing", None):
+            backend.usage.record(
+                {
+                    "class_id": class_id,
+                    "role": "ask_instant",
+                    "provider": "lecture",
+                    "model": "example",
+                    "input_tokens": 50,
+                    "output_tokens": 10,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "cost_usd": None,
+                }
+            )
+        runtime.ui.open_page("llm:usage")
+        table = _table(runtime.ui.state()["page_content"]["llm:usage"])
+        counts = {
+            (row["class_id"], row["role"]): row["counted_calls"]
+            for row in table["rows"]
+        }
+        stored = "线性代数 11-10 08:00-09:40"
+        assert counts == {
+            (stored, "合计"): "1（早期记录未计数）",
+            (stored, "快速问答"): "1（早期记录未计数）",
+            (stored, "笔记写作"): "未计数",
+            ("概率论 11-11 10:00-11:40", "合计"): 1,
+            ("概率论 11-11 10:00-11:40", "快速问答"): 1,
+            ("missing", "合计"): 1,
+            ("missing", "快速问答"): 1,
+            ("未归属课次", "合计"): 1,
+            ("未归属课次", "快速问答"): 1,
+        }
+    finally:
+        runtime.stop()
 
 
 def test_raw_json_saves_objects(tmp_path, monkeypatch):
@@ -859,6 +1002,53 @@ def test_model_edit_preserves_definition(tmp_path, monkeypatch):
         runtime.stop()
 
 
+def test_staged_model_edit_shows_unresolved_role_until_binding(tmp_path, monkeypatch):
+    runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
+    try:
+        editor = _table(model_blocks(runtime))["rows"][0]["details"][0]
+        text_only = {**editor["value"], "input": ["text"]}
+        saved = runtime.ui.dispatch_action(
+            "llm.definition.save",
+            {"values": {**editor["context"], "definition": text_only}},
+        )
+        assert saved.ok, saved.message
+        tabs = llm_tabs(runtime)
+        rows = {row["role"]: row for row in _table(tabs["角色"])["rows"]}
+        board = rows["board_recognition"]
+        assert board["selector"] == "lecture/example:off"
+        assert board["active"] == "—"
+        assert "lecture/example does not support image input" in board["status"]
+        assert rows["default"]["active"] == "lecture/example:high"
+        assert any(
+            all(
+                text in block.get("html", "")
+                for text in ("板书识别", "lecture/example:off", "image input")
+            )
+            for block in tabs["概览"]
+        )
+
+        rebound = runtime.ui.dispatch_action(
+            "llm.definition.save",
+            {
+                "values": {
+                    **editor["context"],
+                    "definition": {**text_only, "input": ["text", "image"]},
+                }
+            },
+        )
+        assert rebound.ok, rebound.message
+        board = next(
+            row
+            for row in _table(llm_tabs(runtime)["角色"])["rows"]
+            if row["role"] == "board_recognition"
+        )
+        assert board["active"] == "lecture/example:off"
+        assert board["status"] == "输入可用"
+        assert backend.selectors["board_recognition"] == "lecture/example:off"
+    finally:
+        runtime.stop()
+
+
 def test_model_delete_is_blocked_while_roles_use_it(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
@@ -872,6 +1062,8 @@ def test_model_delete_is_blocked_while_roles_use_it(tmp_path, monkeypatch):
         backend.selectors["note_writer"] = "opencode/flash:high"
         backend.selectors["board_recognition"] = "opencode/flash:off"
         backend.selectors["default"] = "opencode/flash:high"
+        [last_model] = _table(model_blocks(runtime))["rows"]
+        assert last_model["actions"][0]["disabled"]
         backend.providers["lecture"]["models"].append(
             {
                 "id": "spare",
@@ -881,6 +1073,8 @@ def test_model_delete_is_blocked_while_roles_use_it(tmp_path, monkeypatch):
                 "reasoning": False,
             }
         )
+        original, _spare = _table(model_blocks(runtime))["rows"]
+        assert not original["actions"][0]["disabled"]
         allowed = runtime.ui.dispatch_action(
             "llm.model.remove", {"values": {"provider": "lecture", "model": "example"}}
         )
@@ -950,8 +1144,7 @@ def test_role_without_thinking_suffix(tmp_path, monkeypatch, selector):
 def test_invalid_json_keeps_effective_configuration(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
-        previous = dict(backend.configuration)
-        backend.fail_configure = True
+        previous = deepcopy((backend.providers, backend.selectors))
         result = runtime.ui.dispatch_action(
             "llm.configure",
             {
@@ -963,7 +1156,8 @@ def test_invalid_json_keeps_effective_configuration(tmp_path, monkeypatch):
         )
         assert not result.ok
         assert "JSON" in result.message
-        assert backend.configuration == previous
+        assert (backend.providers, backend.selectors) == previous
+        assert all(method != IpcMethod.CONFIGURE for method, _ in backend.calls)
         assert runtime.services.require("settings").all() == {}
     finally:
         runtime.stop()
@@ -992,7 +1186,7 @@ def test_provider_credentials_are_write_only_runtime_actions(tmp_path, monkeypat
         runtime.stop()
 
 
-def device_flow_fixture(monkeypatch, *, tokens=True):
+def device_flow_fixture(monkeypatch, *, tokens=True, authorized=None):
     from integrations.opencode_go import DeviceFlow, TokenSet
     from plugins.llm_core import plugin as module
 
@@ -1009,6 +1203,8 @@ def device_flow_fixture(monkeypatch, *, tokens=True):
         )
 
     def poll(flow):
+        if authorized is not None and not authorized.wait(3):
+            raise AssertionError("Test did not release the device authorization")
         return TokenSet("access", "refresh", 9999, "org") if tokens else None
 
     monkeypatch.setattr(module, "start_device_flow", start)
@@ -1018,7 +1214,8 @@ def device_flow_fixture(monkeypatch, *, tokens=True):
 
 
 def test_device_login_imports_oauth_into_runtime(tmp_path, monkeypatch):
-    state = device_flow_fixture(monkeypatch)
+    authorized = threading.Event()
+    state = device_flow_fixture(monkeypatch, authorized=authorized)
     runtime, plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         result = runtime.ui.dispatch_action(
@@ -1030,6 +1227,11 @@ def test_device_login_imports_oauth_into_runtime(tmp_path, monkeypatch):
         login = plugin._login
         assert login is not None
         assert login.thread is not None
+        assert result.open_url == "https://opencode.ai/verify?code=CODE-1"
+        assert "https://opencode.ai/verify?code=CODE-1" in json.dumps(
+            llm_tabs(runtime)["提供方"], ensure_ascii=False
+        )
+        authorized.set()
         login.thread.join(timeout=2)
         assert not login.thread.is_alive()
         assert state["started"] == 1
@@ -1050,13 +1252,15 @@ def test_device_login_imports_oauth_into_runtime(tmp_path, monkeypatch):
             block for block in llm_tabs(runtime)["提供方"] if block["type"] == "table"
         )["rows"]
         oauth = next(row for row in rows if row["id"] == "opencode")
-        assert [action["action"] for action in oauth["actions"]] == ["llm.logout"]
+        assert [action["action"] for action in oauth["actions"]] == [
+            "llm.logout",
+            "llm.provider.remove",
+        ]
         again = runtime.ui.dispatch_action(
             "llm.opencode_login", {"values": {"provider": "opencode", "force": True}}
         )
         assert not again.ok
         assert state["started"] == 1
-        assert plugin._login is None
         blocks = llm_tabs(runtime)["提供方"]
         assert "已关联 OpenCode 套餐" in json.dumps(blocks, ensure_ascii=False)
         assert runtime.services.require("settings").all() == {}
@@ -1070,15 +1274,17 @@ def test_device_login_imports_oauth_into_runtime(tmp_path, monkeypatch):
         )["rows"]
         oauth = next(row for row in rows if row["id"] == "opencode")
         assert [action["action"] for action in oauth["actions"]] == [
-            "llm.opencode_login"
+            "llm.opencode_login",
+            "llm.provider.remove",
         ]
     finally:
+        authorized.set()
         runtime.stop()
 
 
 def test_pending_login_keeps_a_copyable_link_on_the_page(tmp_path, monkeypatch):
     state = device_flow_fixture(monkeypatch, tokens=False)
-    runtime, plugin, _backend = make_llm_settings_runtime(tmp_path, monkeypatch)
+    runtime, _plugin, _backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         first = runtime.ui.dispatch_action(
             "llm.opencode_login", {"values": {"provider": "opencode"}}
@@ -1113,15 +1319,12 @@ def test_pending_login_keeps_a_copyable_link_on_the_page(tmp_path, monkeypatch):
         )
         assert restarted.ok
         assert state["started"] == 2
-        assert plugin._login is not None
-        assert plugin._login.flow.user_code == "CODE-2"
         assert "CODE-2" in json.dumps(llm_tabs(runtime)["提供方"], ensure_ascii=False)
 
         cancelled = runtime.ui.dispatch_action(
             "llm.opencode_cancel", {"values": {"provider": "opencode"}}
         )
         assert cancelled.ok
-        assert plugin._login is None
         blocks = llm_tabs(runtime)["提供方"]
         assert "等待 OpenCode 授权" not in json.dumps(blocks, ensure_ascii=False)
         assert "已取消授权" in json.dumps(blocks, ensure_ascii=False)
@@ -1152,29 +1355,15 @@ def test_expired_login_allows_a_fresh_start(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_unload_removes_all_notes_settings(tmp_path):
-    service = SettingsService(SettingsStore(tmp_path / "settings.json"))
-    service.register(
-        SettingsSpec(
-            key="notes.review_enabled",
-            label="Review",
-            type=SettingType.BOOL,
-            default=True,
-        ),
-        plugin_id="notes",
-    )
-    service.register(
-        SettingsSpec(
-            key="notes.on_stop",
-            label="Stop",
-            type=SettingType.STRING,
-            default="skip",
-        ),
-        plugin_id="notes",
-    )
-    service.unregister(plugin_id="notes")
-    assert service.get_spec("notes.review_enabled") is None
-    assert service.get_spec("notes.on_stop") is None
+def test_unregister_settings_by_owner_keeps_other_plugins_settings(tmp_path):
+    service = make_service(tmp_path)
+    service.register(SettingsSpec(key="demo.limit", label="Limit"))
+    service.register(SettingsSpec(key="shared.mode", label="Mode"), plugin_id="demo")
+    retained = SettingsSpec(key="demo.other", label="Other")
+    service.register(retained, plugin_id="other")
+
+    assert service.unregister(plugin_id="demo") == ["demo.limit", "shared.mode"]
+    assert service.specs() == [retained]
 
 
 def test_settings_render_custom_role_descriptors(tmp_path, monkeypatch):
@@ -1203,9 +1392,12 @@ def test_settings_render_custom_role_descriptors(tmp_path, monkeypatch):
         ]
         row = table["rows"][-1]
         assert row["title"] == "Custom vision"
-        assert row["status"] == "缺少 image 输入"
+        assert row["active"] == "—"
+        assert "opencode/flash does not support image input" in row["status"]
         assert row["details"][0]["title"] == "编辑角色 Custom vision"
-        assert "Custom vision角色" in json.dumps(tabs["概览"], ensure_ascii=False)
+        assert "角色「Custom vision」（custom_vision）" in json.dumps(
+            tabs["概览"], ensure_ascii=False
+        )
         rejected = runtime.ui.dispatch_action(
             "llm.role.save",
             {
@@ -1218,81 +1410,5 @@ def test_settings_render_custom_role_descriptors(tmp_path, monkeypatch):
         )
         assert not rejected.ok
         assert "image" in rejected.message
-        blocked = runtime.ui.dispatch_action(
-            "llm.model.remove", {"values": {"provider": "opencode", "model": "flash"}}
-        )
-        assert not blocked.ok
-        assert "Custom vision（custom_vision）" in blocked.message
-    finally:
-        runtime.stop()
-
-
-def test_model_cost_form_saves_rates_and_zero_records(tmp_path, monkeypatch):
-    runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
-    try:
-        blocks = model_blocks(runtime)
-        table = _table(blocks)
-        labels = [column["label"] for column in table["columns"]]
-        assert "输入单价" in labels and "输出单价" in labels
-        details = next(
-            model["details"] for model in table["rows"] if model["model"] == "example"
-        )
-        form = next(
-            block
-            for block in details
-            if block["type"] == "form"
-            and block.get("submit", {}).get("action") == "llm.model.cost"
-        )
-        names = {field["name"] for field in form["fields"]}
-        assert {"input", "output", "cache_read", "cache_write"} <= names
-
-        result = runtime.ui.dispatch_action(
-            "llm.model.cost",
-            {
-                "values": {
-                    "provider": "lecture",
-                    "model": "example",
-                    "input": "2",
-                    "output": "8",
-                    "cache_read": "0.04",
-                    "cache_write": "",
-                }
-            },
-        )
-        assert result.ok, result.message
-        assert backend.providers["lecture"]["models"][0]["cost"] == {
-            "input": 2.0,
-            "output": 8.0,
-            "cacheRead": 0.04,
-            "cacheWrite": 0.0,
-        }
-
-        cleared = runtime.ui.dispatch_action(
-            "llm.model.cost",
-            {
-                "values": {
-                    "provider": "lecture",
-                    "model": "example",
-                    "input": "",
-                    "output": "",
-                    "cache_read": "",
-                    "cache_write": "",
-                }
-            },
-        )
-        assert cleared.ok, cleared.message
-        assert "cost" not in backend.providers["lecture"]["models"][0]
-    finally:
-        runtime.stop()
-
-
-def test_billing_page_has_command(tmp_path, monkeypatch):
-    runtime, _plugin, _backend = make_llm_settings_runtime(tmp_path, monkeypatch)
-    try:
-        commands = {
-            command["id"]: command for command in runtime.ui.state()["commands"]
-        }
-        assert "cost.open" in commands
-        assert commands["cost.open"].get("page") == "cost:main"
     finally:
         runtime.stop()

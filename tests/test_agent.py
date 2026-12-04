@@ -102,17 +102,6 @@ def _make_agent_runtime(
     return runtime, runtime.services.require("agent"), llm, settings
 
 
-def test_session_has_no_generic_prompt(tmp_path):
-    runtime, agent, sdk, _ = _make_agent_runtime(tmp_path)
-    try:
-        session = agent.create_session("plain")
-        assert sdk.sessions[session.id]["prompt"] == ""
-        explicit = agent.create_session("explicit", system_prompt="Task instructions")
-        assert sdk.sessions[explicit.id]["prompt"] == "Task instructions"
-    finally:
-        runtime.stop()
-
-
 def test_ordered_followups_and_review_approval(tmp_path):
     def script(sdk, params):
         yield {
@@ -126,9 +115,13 @@ def test_ordered_followups_and_review_approval(tmp_path):
     runtime, agent, sdk, _ = _make_agent_runtime(tmp_path, script)
     try:
         session = agent.create_session("writer")
-        result = agent.run(session.id, "Stop reviewing", follow_ups=["Keep the notes"])
+        result = agent.run(
+            session.id,
+            "Stop reviewing",
+            follow_ups=["Keep the notes", "Add references"],
+        )
         assert sdk.runs[0]["instruction"] == "Stop reviewing"
-        assert sdk.runs[0]["follow_ups"] == ["Keep the notes"]
+        assert sdk.runs[0]["follow_ups"] == ["Keep the notes", "Add references"]
         assert result.review_passed is True
     finally:
         runtime.stop()
@@ -339,7 +332,7 @@ def test_external_change_is_preserved(tmp_path):
     try:
         session = agent.create_session("writer", files={"notes.md": path})
         result = agent.run(session.id, "Edit")
-        assert result.error
+        assert result.error == "Document changed outside this session: notes.md"
         assert path.read_text() == "external change"
     finally:
         runtime.stop()
@@ -353,6 +346,7 @@ def test_runtime_cannot_publish_readonly_or_unknown_files(tmp_path, logical):
             "name": "agent.file",
             "data": {"file": logical, "content": "overwritten"},
         }
+        yield {"type": "result", "result": {"final_message": "Saved"}}
 
     runtime, agent, _, _ = _make_agent_runtime(tmp_path, script)
     try:
@@ -362,7 +356,12 @@ def test_runtime_cannot_publish_readonly_or_unknown_files(tmp_path, logical):
             "reader",
             workspace=FileWorkspace({"source.md": source}, readonly=("source.md",)),
         )
-        assert agent.run(session.id, "Read").error
+        error = agent.run(session.id, "Read").error
+        assert error == (
+            "File is read-only: source.md"
+            if logical == "source.md"
+            else "Runtime changed an unauthorized file: unauthorized.md"
+        )
         assert source.read_text() == "original"
         assert not (tmp_path / "unauthorized.md").exists()
     finally:
@@ -371,13 +370,26 @@ def test_runtime_cannot_publish_readonly_or_unknown_files(tmp_path, logical):
 
 def test_incomplete_runtime_stream_is_failure(tmp_path):
     def script(sdk, params):
-        yield {"type": "event", "name": "agent.delta", "data": {"text": "unfinished"}}
+        if params["instruction"] == "Run":
+            yield {
+                "type": "event",
+                "name": "agent.delta",
+                "data": {"text": "unfinished"},
+            }
+        else:
+            yield {"type": "result", "result": {"final_message": "Recovered"}}
 
-    runtime, agent, _, _ = _make_agent_runtime(tmp_path, script)
+    runtime, agent, sdk, _ = _make_agent_runtime(tmp_path, script)
     try:
         session = agent.create_session("chat")
-        assert agent.run(session.id, "Run").error
-        assert not agent._session(session.id).runtime_ready
+        failure = agent.run(session.id, "Run")
+        assert failure.error == "Agent runtime ended without a result"
+        assert agent.run(session.id, "Retry").final_message == "Recovered"
+        assert [
+            params["id"]
+            for method, params in sdk.calls
+            if method == IpcMethod.CREATE_SESSION
+        ] == [session.id, session.id]
     finally:
         runtime.stop()
 
@@ -393,14 +405,18 @@ def test_cancel_stops_active_runtime_run(tmp_path):
     runtime, agent, _, _ = _make_agent_runtime(tmp_path, script)
     try:
         session = agent.create_session("chat")
-        thread = threading.Thread(target=agent.run, args=(session.id, "Run"))
+        outcomes = []
+        thread = threading.Thread(
+            target=lambda: outcomes.append(agent.run(session.id, "Run"))
+        )
         thread.start()
         assert started.wait(3)
         assert agent.run(session.id, "Concurrent").error
         agent.cancel(session.id)
         thread.join(3)
         assert not thread.is_alive()
-        assert agent._session(session.id).cancelled.is_set()
+        assert [result.error for result in outcomes] == ["Agent run cancelled"]
+        assert not agent.message(session.id, "Too late")["accepted"]
     finally:
         runtime.stop()
 
@@ -447,7 +463,7 @@ def test_runtime_json_survives_restart(tmp_path):
     client = RuntimeClient(tmp_path)
     client.register_role("ask", "ask_instant", "快速问答")
     try:
-        initial = client.call(IpcMethod.INFO)
+        client.call(IpcMethod.INFO)
         directory = client.runtime_dir
         client.call(IpcMethod.CREDENTIALS, provider="deepseek", key="test-key")
         client.call(
@@ -470,13 +486,12 @@ def test_runtime_json_survives_restart(tmp_path):
         assert (tmp_path / "auth.json").stat().st_mode & 0o777 == 0o600
     finally:
         client.close()
-    assert directory.exists()
-    assert directory == tmp_path / "llm_runtime"
-    assert (tmp_path / "llm_runtime" / "bootstrap.json").exists()
+    assert not directory.exists()
     replacement = RuntimeClient(tmp_path)
     replacement.register_role("ask", "ask_instant", "快速问答")
     try:
         restored = replacement.call(IpcMethod.INFO)
+        assert replacement.runtime_dir != directory
         assert (
             json.loads((tmp_path / "settings.json").read_text())["llm.models"]
             == saved["llm.models"]
@@ -495,6 +510,28 @@ def test_runtime_json_survives_restart(tmp_path):
         )
     finally:
         replacement.close()
+
+
+def test_runtime_replaces_directory_after_child_exit(tmp_path):
+    from agent_runtime.client import RuntimeClient
+
+    if shutil.which("bun") is None:
+        pytest.skip("Bun is required for the runtime")
+    client = RuntimeClient(tmp_path)
+    try:
+        client.call(IpcMethod.INFO)
+        directory = client.runtime_dir
+        client.call(IpcMethod.CREATE_SESSION, id="writer")
+        assert (directory / "workspaces" / "writer").is_dir()
+        client._process.terminate()
+        client._process.wait(timeout=5)
+        client.call(IpcMethod.INFO)
+        assert client.runtime_dir != directory
+        assert not directory.exists()
+        with pytest.raises(RuntimeError, match="Unknown session"):
+            client.call(IpcMethod.RUN, session_id="writer", instruction="Continue")
+    finally:
+        client.close()
 
 
 def test_cleanup_does_not_start_runtime(tmp_path, monkeypatch):
@@ -572,7 +609,7 @@ def test_message_does_not_wait_for_run_lock(tmp_path):
             event.type == "agent.run.ready" and event.session_id == session.id
             for event in observed
         )
-        assert not agent._session(session.id).cancelled.is_set()
+        assert not sdk.cancelled[session.id].is_set()
         assert agent.message("bun-owned-reviewer", "review detail")["accepted"]
     finally:
         release.set()
@@ -638,7 +675,7 @@ def test_reopen_uses_strict_native_operation(tmp_path):
         restored = agent.reopen(session.id, **values)
         assert restored.id == session.id
         assert restored.model == "restored-model"
-        assert not agent._session(session.id).cancelled.is_set()
+        assert agent.run(session.id, "Continue").final_message == "Answer"
     finally:
         runtime.stop()
 
@@ -764,6 +801,99 @@ def test_extensions_are_role_scoped(tmp_path):
         runtime.stop()
 
 
+def test_dynamic_context_uses_the_declared_session_role(tmp_path):
+    runtime, agent, sdk, _ = _make_agent_runtime(tmp_path, runtime_type=CallbackRuntime)
+    current = "first"
+    try:
+        agent.register_extension(
+            "preference",
+            AgentExtension(
+                id="student",
+                roles=("ask_research", "note_review"),
+                context=lambda role: f"{role}: {current}",
+            ),
+        )
+        ask = agent.create_session("ask", role="ask_research")
+        note = agent.create_session(
+            "note", role="note_writer", meta={"review": {"role": "note_review"}}
+        )
+        assert sdk.sessions[ask.id]["extensions"]["context"] is True
+        assert "context" not in sdk.sessions[note.id]["extensions"]
+        assert sdk.sessions[note.id]["extensions"]["reviewer"]["context"] is True
+        request = {
+            "session_id": ask.id,
+            "role": "ask_research",
+            "kind": "context",
+            "name": "context",
+            "arguments": {},
+        }
+        assert sdk.callback_handler(request) == "ask_research: first"
+        current = "second"
+        assert sdk.callback_handler(request) == "ask_research: second"
+        reviewer = {**request, "session_id": note.id + "-review", "role": "note_review"}
+        assert sdk.callback_handler(reviewer) == "note_review: second"
+        with pytest.raises(PermissionError, match="role"):
+            sdk.callback_handler({**reviewer, "role": "ask_research"})
+        with pytest.raises(PermissionError, match="role"):
+            sdk.callback_handler({**request, "role": "note_review"})
+        with pytest.raises(KeyError, match="not declared"):
+            sdk.callback_handler(
+                {**request, "session_id": note.id, "role": "note_writer"}
+            )
+    finally:
+        runtime.stop()
+
+
+def test_student_source_stays_local_and_requires_tool_opt_in(tmp_path):
+    runtime, agent, sdk, _ = _make_agent_runtime(tmp_path, runtime_type=CallbackRuntime)
+    utterances = ["First student message"]
+    seen = {}
+
+    def opted_in(context):
+        seen["source"] = context["student_source"]()
+
+    def ordinary(context):
+        seen["ordinary"] = "student_source" in context
+
+    try:
+        agent.register_extension(
+            "learning",
+            AgentExtension(
+                id="source",
+                roles=("ask_research",),
+                tools=(
+                    AgentExtensionTool(
+                        name="record",
+                        description="Read student evidence.",
+                        parameters={"type": "object"},
+                        handler=opted_in,
+                        needs_student_source=True,
+                    ),
+                    _custom_tool("lookup", handler=ordinary),
+                ),
+            ),
+        )
+        session = agent.create_session(
+            "ask", role="ask_research", student_source=lambda: tuple(utterances)
+        )
+        declaration = sdk.sessions[session.id]
+        assert "student_source" not in declaration["meta"]
+        assert utterances[0] not in repr(declaration)
+        request = {
+            "session_id": session.id,
+            "role": "ask_research",
+            "kind": "tool",
+            "name": "lookup",
+            "arguments": {"parameters": {}, "workspace": {}},
+        }
+        sdk.callback_handler(request)
+        utterances.append("Accepted student follow-up")
+        sdk.callback_handler({**request, "name": "record"})
+        assert seen == {"ordinary": False, "source": tuple(utterances)}
+    finally:
+        runtime.stop()
+
+
 def test_prompt_extensions_do_not_require_callbacks(tmp_path):
     runtime, agent, sdk, _ = _make_agent_runtime(tmp_path)
     try:
@@ -792,7 +922,7 @@ def test_extensions_reject_tool_collisions(tmp_path):
                     id="second", roles=("default",), tools=(_custom_tool(),)
                 ),
             )
-        for reserved in ("read", "grep", "glob", "edit", "write", "review_notes"):
+        for reserved in ("read", "grep", "glob", "edit", "write", "request_review"):
             with pytest.raises(ValueError, match="reserved tool"):
                 agent.register_extension(
                     "reserved",
@@ -911,6 +1041,7 @@ def test_hook_order_and_reviewer_snapshot(tmp_path):
                 "workspace": {"extra.md": str(extra)},
                 "text": "report",
                 "tool_calls": calls,
+                "review_targets": ("extra.md",),
             }
             for context in seen
         )

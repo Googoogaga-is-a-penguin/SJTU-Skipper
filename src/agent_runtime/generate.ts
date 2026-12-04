@@ -20,6 +20,7 @@ enum AttemptOutcome {
 
 enum GenerationErrorCode {
   THINKING_LOOP = "thinking_loop",
+  TRANSIENT_PROVIDER = "transient_provider",
 }
 
 export async function generate(
@@ -28,6 +29,7 @@ export async function generate(
   params: unknown,
   emit: Emit,
   signal: AbortSignal,
+  onAttempt?: (message: AssistantMessage) => void,
 ) {
   const input = validate(generateInputSchema, params, "generation input");
   const systemPrompts = input.system_prompt ? [input.system_prompt] : [];
@@ -102,6 +104,7 @@ export async function generate(
       for await (const _event of events) {
       }
       result = await events.result();
+      onAttempt?.(result);
       ++attempts;
       const loop =
         result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop);
@@ -118,7 +121,13 @@ export async function generate(
       await delay(Math.min(500 * 2 ** (attempts - 1), 8000), undefined, { signal });
     }
     signal.throwIfAborted();
-    if (result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop)) {
+    const errorId = result.stopReason === "error" ? AIError.classifyMessage(result) : 0;
+    const loop = AIError.is(errorId, AIError.Flag.ThinkingLoop);
+    // The provider owns request retries. Only temporary service failures can leave a gap.
+    const transient =
+      (AIError.is(errorId, AIError.Flag.Transient) || AIError.is(errorId, AIError.Flag.Timeout)) &&
+      !(errorId & (AIError.Flag.AuthFailed | AIError.Flag.UsageLimit | AIError.Flag.AccountPolicy));
+    if (loop || transient) {
       return {
         content: "",
         model: result.model,
@@ -126,8 +135,10 @@ export async function generate(
         finish_reason: result.stopReason,
         usage: result.usage,
         error: {
-          code: GenerationErrorCode.THINKING_LOOP,
-          message: `VLM transcription repeated after ${attempts} attempts`,
+          code: loop ? GenerationErrorCode.THINKING_LOOP : GenerationErrorCode.TRANSIENT_PROVIDER,
+          message: loop
+            ? `VLM transcription repeated after ${attempts} attempts`
+            : (result.errorMessage ?? "Board recognition service unavailable"),
           attempts,
         },
       };
@@ -139,6 +150,7 @@ export async function generate(
       if (event.type === "thinking_delta") emit(RuntimeEvent.LLM_REASONING, { text: event.delta });
     }
     result = await events.result();
+    onAttempt?.(result);
   }
   if (result.stopReason === "error" || result.stopReason === "aborted")
     throw new Error(result.errorMessage ?? result.stopReason);

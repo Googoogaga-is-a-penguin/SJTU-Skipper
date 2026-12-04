@@ -9,14 +9,16 @@ import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha256
+from html import escape as html_escape
 from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import quote, unquote
 
-from html import escape as html_escape, unescape as html_unescape
-
+from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
+from markdown_it.rules_block import StateBlock
 from markdown_it.rules_inline import StateInline
+from markdown_it.token import Token
 from mdit_py_plugins.anchors import anchors_plugin
-from mdit_py_plugins.container import container_plugin
 from mdit_py_plugins.footnote import footnote_plugin
 
 from .navigation import current_navigation
@@ -96,31 +98,101 @@ Renderer = Callable[[], Any]
 ActionHandler = Callable[[dict[str, Any]], Any]
 
 
-def _fill_container(name: str):
-    """Render ``::: fill`` / ``::: extra`` blocks with a stable class name."""
-
-    def render(self, tokens, idx, _options, _env):
-        if tokens[idx].nesting == 1:
-            return f'<div class="md-{name}">\n'
-        return "</div>\n"
-
-    return render
+_NOTE_MARKER_LABELS = {"fill": "课堂内容补充", "extra": "课外补充"}
+_NOTE_MARKER_OPEN = re.compile(r":::[ \t]+(fill|extra)[ \t]*")
+_CODE_FENCE_OPEN = re.compile(r"(`{3,})(?!`)[^`]*|(~{3,}).*")
 
 
-def _fill_inline(state: StateInline, silent: bool) -> bool:
-    """Parse ``{+补充的内容+}`` into an inline fill span."""
-
+def _note_fill_inline(state: StateInline, silent: bool) -> bool:
+    start = state.pos
+    limit = state.posMax
     src = state.src
-    pos = state.pos
-    if not src.startswith("{+", pos):
+    if not src.startswith("{+", start, limit):
         return False
-    end = src.find("+}", pos + 2)
-    if end < 0:
+
+    state.pos = start + 2
+    while state.pos < limit:
+        end = state.pos
+        if src.startswith("+}", end, limit):
+            if not src[start + 2 : end].strip():
+                break
+            if not silent:
+                state.push("note_fill_open", "mark", 1).attrs = {
+                    "class": "md-fill-inline",
+                    "title": _NOTE_MARKER_LABELS["fill"],
+                }
+                state.pos = start + 2
+                state.posMax = end
+                state.md.inline.tokenize(state)
+                state.posMax = limit
+                state.push("note_fill_close", "mark", -1)
+            state.pos = end + 2
+            return True
+        if src.startswith("{+", end, limit):
+            break
+        # Ignore end markers inside code spans, escapes, and links.
+        state.md.inline.skipToken(state)
+
+    state.pos = start
+    return False
+
+
+def _note_marker_block(
+    state: StateBlock, start_line: int, end_line: int, silent: bool
+) -> bool:
+    src = state.src
+    start = state.bMarks[start_line] + state.tShift[start_line]
+    if not src.startswith(":::", start) or state.is_code_block(start_line):
         return False
-    if not silent:
-        token = state.push("html_inline", "", 0)
-        token.content = '<span class="md-fill">' + src[pos + 2 : end] + "</span>"
-    state.pos = end + 2
+    opening = _NOTE_MARKER_OPEN.fullmatch(src, start, state.eMarks[start_line])
+    if opening is None:
+        return False
+
+    fence = ""
+    for line in range(start_line + 1, end_line):
+        start = state.bMarks[line] + state.tShift[line]
+        end = state.eMarks[line]
+        if start == end:
+            continue
+        if state.sCount[line] < state.blkIndent:
+            return False
+        if state.is_code_block(line):
+            continue
+        if fence:
+            if (
+                src.startswith(fence, start)
+                and state.skipSpaces(state.skipCharsStr(start, fence[0])) >= end
+            ):
+                fence = ""
+            continue
+        if _NOTE_MARKER_OPEN.fullmatch(src, start, end):
+            return False
+        if src.startswith(":::", start) and state.skipSpaces(start + 3) >= end:
+            break
+        if code := _CODE_FENCE_OPEN.fullmatch(src, start, end):
+            fence = code[1] or code[2]
+    else:
+        return False
+
+    if silent:
+        return True
+
+    kind = opening[1]
+    token = state.push("note_marker_open", "div", 1)
+    token.attrSet("class", f"md-note-marker md-{kind}")
+    token.map = [start_line, line + 1]
+    state.push("note_marker_label_open", "p", 1).attrSet(
+        "class", "md-note-marker-label"
+    )
+    state.push("text", "", 0).content = _NOTE_MARKER_LABELS[kind]
+    state.push("note_marker_label_close", "p", -1)
+
+    old_line_max = state.lineMax
+    state.lineMax = line
+    state.md.block.tokenize(state, start_line + 1, line)
+    state.lineMax = old_line_max
+    state.push("note_marker_close", "div", -1)
+    state.line = line + 1
     return True
 
 
@@ -137,9 +209,10 @@ def _markdown_renderer() -> MarkdownIt:
             pass
     md.use(footnote_plugin)
     md.use(anchors_plugin, max_level=3)
-    for name in ("fill", "extra"):
-        md.use(container_plugin, name=name, render=_fill_container(name))
-    md.inline.ruler.before("emphasis", "md_fill", _fill_inline)
+    md.inline.ruler.before("emphasis", "note_fill", _note_fill_inline)
+    md.block.ruler.before(
+        "fence", "note_marker", _note_marker_block, {"alt": ["paragraph"]}
+    )
     return md
 
 
@@ -160,6 +233,7 @@ _FENCE_RE = re.compile(
 )
 _BLOCK_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.S)
 _INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+?)\$(?!\$)")
+_MATH_TOKEN_RE = re.compile(r"MATHTKN[0-9]+ENDMATH")
 
 
 def _normalise_math(text: str) -> tuple[str, dict[str, str]]:
@@ -199,9 +273,11 @@ def _normalise_math(text: str) -> tuple[str, dict[str, str]]:
 
 
 def _restore_math(html: str, blocked: dict[str, str]) -> str:
-    for name, formula in blocked.items():
-        html = html.replace(name, html_escape(formula))
-    return html
+    def restore(match: re.Match[str]) -> str:
+        formula = blocked.get(match[0])
+        return html_escape(formula) if formula is not None else match[0]
+
+    return _MATH_TOKEN_RE.sub(restore, html) if blocked else html
 
 
 def _sanitize_html(html: str) -> str:
@@ -214,61 +290,68 @@ def _sanitize_html(html: str) -> str:
     return html
 
 
-def render_markdown(text: str, *, document_id: str = "") -> str:
+def _parse_markdown(
+    text: str, document_id: str
+) -> tuple[list[Token], dict[str, Any], dict[str, str]]:
     prepared, blocked = _normalise_math(text)
     env = {"docId": sha256(document_id.encode()).hexdigest()} if document_id else {}
-    html = _MD.render(prepared, env)
-    html = _restore_math(html, blocked)
-    return _sanitize_html(html)
+    return _MD.parse(prepared, env), env, blocked
 
 
-_HEADING_RE = re.compile(
-    r"<h([1-3])\b[^>]*\bid=\"([^\"]+)\"[^>]*>(.*?)</h\1>", re.I | re.S
-)
-_TAG_RE = re.compile(r"<[^>]+>")
+def render_markdown(
+    text: str, *, document_id: str = "", heading_prefix: str = ""
+) -> str:
+    tokens, env, blocked = _parse_markdown(text, document_id)
+    if heading_prefix:
+        headings: dict[str, str] = {}
+        for token in tokens:
+            if token.type == "heading_open" and (anchor := token.attrGet("id")):
+                target = heading_prefix + str(anchor)
+                headings[str(anchor)] = target
+                token.attrSet("id", target)
+        if headings:
+            for token in tokens:
+                for child in token.children or ():
+                    if child.type != "link_open":
+                        continue
+                    href = str(child.attrGet("href") or "")
+                    if href.startswith("#") and (
+                        target := headings.get(unquote(href[1:]))
+                    ):
+                        child.attrSet("href", "#" + quote(target, safe=""))
+    html = _MD.renderer.render(tokens, _MD.options, env)
+    return _sanitize_html(_restore_math(html, blocked))
 
 
-def markdown_toc(text: str) -> list[dict[str, Any]]:
-    """Return ``[{level, id, text}]`` for h1–h3 headings in *text*."""
-
-    html = render_markdown(text)
-    items: list[dict[str, Any]] = []
-    for match in _HEADING_RE.finditer(html):
-        body = html_unescape(_TAG_RE.sub("", match.group(3))).strip()
-        if not body:
-            continue
-        items.append(
-            {
-                "level": int(match.group(1)),
-                "id": match.group(2),
-                "text": body,
-            }
-        )
-    return items
-
-
-def render_toc(text: str) -> str:
-    """Render a collapsible table of contents; empty string when useless."""
-
-    items = markdown_toc(text)
-    if len(items) < 2:
+def render_toc(text: str, *, document_id: str = "", href_prefix: str = "") -> str:
+    tokens, env, blocked = _parse_markdown(text, document_id)
+    heading_tokens: list[Token] = []
+    remaining = iter(tokens)
+    for token in remaining:
+        if token.type == "heading_open" and token.tag in ("h1", "h2", "h3"):
+            heading_tokens.extend((token, next(remaining), next(remaining)))
+        elif token.type == "html_block" or (
+            token.type == "inline"
+            and any(child.type == "html_inline" for child in token.children or ())
+        ):
+            heading_tokens.append(token)
+    if not heading_tokens:
         return ""
-    rows: list[str] = []
-    for item in items:
-        indent = " style=\"padding-left:" + str((item["level"] - 1) * 12) + "px\""
-        rows.append(
-            '<a class="doc-toc-link" href="#'
-            + html_escape(str(item["id"]))
-            + '">'
-            + html_escape(str(item["text"]))
-            + "</a>"
-        )
-    return (
-        '<nav class="doc-toc" aria-label="目录">'
-        "<p class=\"doc-toc-title\">目录</p>"
-        + "".join(rows)
-        + "</nav>"
-    )
+
+    html = _MD.renderer.render(heading_tokens, _MD.options, env)
+    soup = BeautifulSoup(_sanitize_html(_restore_math(html, blocked)), "html.parser")
+    rows = []
+    for heading in soup.find_all(("h1", "h2", "h3"), id=True):
+        anchor = heading["id"]
+        label = heading.get_text().strip()
+        if anchor and label:
+            href = html_escape(f"{href_prefix}#{quote(anchor, safe='')}", quote=True)
+            rows.append(
+                f'<a class="doc-toc-link" href="{href}">{html_escape(label)}</a>'
+            )
+    if len(rows) < 2:
+        return ""
+    return '<nav class="doc-toc" aria-label="目录">' + "".join(rows) + "</nav>"
 
 
 @dataclass(slots=True)
@@ -417,7 +500,6 @@ class UIManager:
         self._tabs: dict[str, _Tab] = {}
         self._items: dict[str, _Item] = {}
         self._pages: dict[str, _Page] = {}
-        self._page_factories: list[tuple[str, Callable[[str], bool], str]] = []
         self._actions: dict[str, _Action] = {}
         self._commands: dict[str, _Command] = {}
         self._version = 0
@@ -592,34 +674,7 @@ class UIManager:
                 raise KeyError(f"unknown UI page {id!r}")
             page.render = render
 
-    def register_page_factory(
-        self, prefix: str, factory: Callable[[str], bool], *, plugin_id: str = ""
-    ) -> None:
-        if not prefix or not callable(factory):
-            raise ValueError("page factory requires a prefix and callable")
-        with self._lock:
-            self._page_factories.append((prefix, factory, plugin_id))
-
-    def ensure_page(self, id: str) -> bool:
-        with self._lock:
-            if id in self._pages:
-                return True
-            factories = [
-                factory for prefix, factory, _owner in self._page_factories if id.startswith(prefix)
-            ]
-        for factory in factories:
-            try:
-                if factory(id):
-                    with self._lock:
-                        if id in self._pages:
-                            return True
-            except Exception:  # noqa: BLE001
-                logger.exception("UI page factory failed for %s", id)
-        with self._lock:
-            return id in self._pages
-
     def open_page(self, id: str) -> None:
-        self.ensure_page(id)
         with self._lock:
             if id not in self._pages:
                 raise KeyError(f"unknown UI page {id!r}")
@@ -950,9 +1005,8 @@ class UIManager:
     def _normalize_block(self, block: dict[str, Any]) -> list[dict[str, Any]]:
         block = dict(block)
         btype: BlockType | None = block.get("type")
-        if btype == BlockType.MARKDOWN:
-            text = str(block.get("text", ""))
-            block.setdefault("html", render_markdown(text))
+        if btype == BlockType.MARKDOWN and "html" not in block:
+            block["html"] = render_markdown(str(block.get("text", "")))
         elif btype == BlockType.TABS:
             tabs = []
             for tab in block.get("tabs", []):
@@ -976,11 +1030,6 @@ class UIManager:
         return [block]
 
     def state(self) -> dict[str, Any]:
-        navigation = current_navigation()
-        for page_id in list(navigation.pages):
-            self.ensure_page(page_id)
-        if navigation.page:
-            self.ensure_page(navigation.page)
         with self._lock:
             tabs = sorted(self._tabs.values(), key=lambda t: (t.order, t.id))
             items = sorted(self._items.values(), key=lambda i: (i.order, i.id))

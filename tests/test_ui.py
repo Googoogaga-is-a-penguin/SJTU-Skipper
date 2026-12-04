@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 
 import pytest
+from bs4 import BeautifulSoup
 
-from core.ui import ActionResult, BlockType, FormInputType, Side, TaskState, UIManager
+from core.ui import ActionResult, BlockType, Side, TaskState, UIManager
 
 
 def test_tabs_items_pages_and_state() -> None:
@@ -130,35 +131,24 @@ def test_page_navigation_is_request_scoped(navigation) -> None:
     assert ui.state()["open_pages"] == ["first"]
 
 
-def test_status_provider() -> None:
+def test_task_queue_state_excludes_finished_tasks() -> None:
     ui = UIManager()
-    ui.set_status_provider(lambda: {"session": {"id": "x"}})
-    assert ui.state()["status"]["session"]["id"] == "x"
-
-
-def test_enum_wire_values() -> None:
-    assert json.dumps([Side.LEFT, Side.RIGHT]) == '["left", "right"]'
-    assert json.dumps(BlockType.TASK_QUEUE) == '"task_queue"'
-    assert json.dumps(FormInputType.SELECT) == '"select"'
-    assert json.dumps(TaskState.PENDING) == '"pending"'
-
-
-def test_active_task_states() -> None:
-    ui = UIManager()
-    tasks = [
-        {"id": "queued", "state": TaskState.PENDING},
-        {"id": "active", "state": TaskState.RUNNING},
+    ui.register_task_provider(
+        lambda: [
+            {"id": "queued", "state": TaskState.PENDING},
+            {"id": "active", "state": TaskState.RUNNING},
+            {"id": "implicit"},
+            {"id": "finished", "state": "completed"},
+        ]
+    )
+    ui.open_page("ui:tasks")
+    state = json.loads(json.dumps(ui.state()))
+    assert state["page_content"]["ui:tasks"] == [{"type": "task_queue"}]
+    assert state["tasks"] == [
+        {"id": "queued", "state": "pending"},
+        {"id": "active", "state": "running"},
         {"id": "implicit"},
     ]
-    ui.register_task_provider(lambda: tasks)
-    assert ui.get_tasks() == tasks
-    assert ui.state()["tasks"] == tasks
-
-
-def test_task_queue_block() -> None:
-    ui = UIManager()
-    ui.open_page("ui:tasks")
-    assert ui.state()["page_content"]["ui:tasks"] == [{"type": BlockType.TASK_QUEUE}]
 
 
 def test_nested_enum_blocks() -> None:
@@ -310,18 +300,88 @@ class TestMathRendering:
         assert "<code>$x$</code>" in html
 
 
-def test_markdown_renders_completion_markers():
-    from core.ui import render_markdown
+class TestNoteMarkers:
+    def test_inline_fill_parses_markdown_and_resolves_footnotes(self) -> None:
+        from core.ui import render_markdown
 
-    inline = render_markdown("步骤 {+补全的 $x$+} 成立。")
-    assert '<span class="md-fill">' in inline
-    assert "补全的" in inline
+        html = render_markdown(
+            r"Before {+**step** [link](https://example.com) and `+}` "
+            r"and \+} with $a_b*c$[^step] & more+} after."
+            "\n\n[^step]: Justification.",
+            document_id="note",
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        mark = soup.select_one("mark.md-fill-inline")
+        assert mark is not None
+        assert mark.find("strong").get_text() == "step"
+        assert mark.find("a", string="link")["href"] == "https://example.com"
+        assert mark.find("code").get_text() == "+}"
+        assert "and +} with $a_b*c$" in mark.get_text()
+        assert "&amp; more" in html
+        reference = mark.select_one(".footnote-ref a")
+        assert reference is not None
+        assert "Justification." in soup.find(id=reference["href"][1:]).get_text()
+        assert mark.next_sibling == " after."
 
-    block = render_markdown("::: fill\n补完的推导\n\n$$a=b$$\n:::")
-    assert '<div class="md-fill">' in block
-    assert "补完的推导" in block
-    assert "a=b" in block
+    def test_blocks_parse_headings_math_and_shared_footnotes(self) -> None:
+        from core.ui import render_markdown, render_toc
 
-    extra = render_markdown("::: extra\n课外结论\n:::")
-    assert '<div class="md-extra">' in extra
-    assert "课外结论" in extra
+        markdown = (
+            "# Topic\n\n"
+            "::: fill\n"
+            "## Missing step\n\n"
+            "The formula follows.[^basis]\n\n"
+            "$$\na_b = c*d\n$$\n"
+            ":::\n"
+            "::: extra\n"
+            "- [Related example](#missing-step)\n"
+            ":::\n"
+            "After.[^basis]\n\n"
+            "[^basis]: Basis for the step."
+        )
+        html = render_markdown(markdown, document_id="note", heading_prefix="chunk-")
+        soup = BeautifulSoup(html, "html.parser")
+        fill = soup.select_one(".md-note-marker.md-fill")
+        extra = soup.select_one(".md-note-marker.md-extra")
+        assert fill is not None and extra is not None
+        assert fill.find("h2")["id"] == "chunk-missing-step"
+        assert "<p>$$\na_b = c*d\n$$</p>" in str(fill)
+        assert extra.select_one("li a")["href"] == "#chunk-missing-step"
+        assert extra.find_next_sibling("p").get_text().startswith("After.")
+        refs = soup.select(".footnote-ref a")
+        assert len(refs) == 2 and refs[0]["href"] == refs[1]["href"]
+        assert "Basis for the step." in soup.find(id=refs[0]["href"][1:]).get_text()
+        assert 'href="#missing-step">Missing step</a>' in render_toc(markdown)
+
+    def test_marker_delimiters_in_code_stay_literal(self) -> None:
+        from core.ui import render_markdown
+
+        markdown = (
+            "``{+`literal`+}``\n\n"
+            "~~~text\n::: fill\n{+literal+}\n:::\n~~~\n\n"
+            "::: extra\n````text\n:::\n````\nStill inside.\n:::\n"
+        )
+        soup = BeautifulSoup(render_markdown(markdown), "html.parser")
+        assert soup.select_one("p code").get_text() == "{+`literal`+}"
+        assert soup.select_one("pre code").get_text() == "::: fill\n{+literal+}\n:::\n"
+        assert soup.select_one(".md-extra pre code").get_text() == ":::\n"
+        assert soup.select_one(".md-extra > p:last-child").get_text() == "Still inside."
+        assert soup.select_one(".md-fill, .md-fill-inline") is None
+
+    def test_broken_markers_do_not_consume_following_markdown(self) -> None:
+        from core.ui import render_markdown
+
+        html = render_markdown(
+            r"{+unclosed {+*valid*+} / {++} / \{+escaped+} / stray +}"
+            "\n\n::: fill\nNo end.\n\n## Still a heading\n\n"
+            "::: unknown\nIgnored kind.\n"
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        marks = soup.select(".md-fill-inline")
+        assert len(marks) == 1 and marks[0].find("em").get_text() == "valid"
+        assert "{+unclosed " in soup.get_text()
+        assert "{++} / {+escaped+} / stray +}" in soup.get_text()
+        assert "::: fill\nNo end." in soup.get_text()
+        assert "::: unknown\nIgnored kind." in soup.get_text()
+        assert soup.find("h2").get_text() == "Still a heading"
+        assert soup.select_one(".md-note-marker") is None

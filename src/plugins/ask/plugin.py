@@ -42,26 +42,10 @@ SELECTION_ID = "ask.ask"
 MESSAGE_ACTION = "agent.message"
 
 
-class AskService:
-    __slots__ = ("_plugin",)
-
-    def __init__(self, plugin: "AskPlugin") -> None:
-        self._plugin = plugin
-
-    def ask(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Ask one question (same payload as the ``ask.ask`` UI action)."""
-
-        return self._plugin._on_ask(payload)  # noqa: SLF001 - the plugin owns it
-
-    def activity(self, path: str, qa_id: str) -> dict[str, Any] | None:
-        return self._plugin._activity(path, qa_id)
-
-
 class AskPlugin(Plugin):
     id = "ask"
     requires = ("settings", "agent", "reader")
-    optional_requires = ("notes", "llm")
-    provides = ("ask",)
+    optional_requires = ("notes",)
     uses_actions = (MESSAGE_ACTION,)
 
     def setup(self, ctx: PluginContext) -> None:
@@ -79,7 +63,6 @@ class AskPlugin(Plugin):
         for spec in _SETTING_SPECS:
             self._settings.register(spec)
 
-        ctx.register_service("ask", AskService(self))
         ctx.ui.register_action(ACTION, self._on_ask, plugin_id=self.id)
         self._reader.register_activity_provider(self.id, self._activity)
 
@@ -176,10 +159,10 @@ class AskPlugin(Plugin):
             intensity=intensity,
         )
         qa_id = str(created.get("id", "") or "")
-        course_name = self._course_name(path)
+        class_id, course_name = self._note_class(path)
         threading.Thread(
             target=self._run,
-            args=(path, qa_id, selection, intensity, course_name),
+            args=(path, qa_id, selection, intensity, course_name, class_id),
             name=f"ask-{qa_id}",
             daemon=True,
         ).start()
@@ -201,6 +184,7 @@ class AskPlugin(Plugin):
         selection: str,
         intensity: AskIntensity,
         course_name: str,
+        class_id: str | None,
     ) -> None:
         live = _Live(self, path, qa_id)
         key = (str(Path(path).resolve()), qa_id)
@@ -210,7 +194,9 @@ class AskPlugin(Plugin):
         answer = ""
         started = time.time()
         try:
-            answer = self._answer(path, qa_id, selection, intensity, live, course_name)
+            answer = self._answer(
+                path, qa_id, selection, intensity, live, course_name, class_id
+            )
         except Exception as exc:  # noqa: BLE001 - the failure belongs in the note
             self.ctx.logger.exception("ask %s failed", qa_id)
             status = QaStatus.ERROR
@@ -237,6 +223,7 @@ class AskPlugin(Plugin):
         intensity: AskIntensity,
         live: "_Live",
         course_name: str,
+        class_id: str | None,
     ) -> str:
         context = self._reader.qa_context(
             path,
@@ -246,6 +233,11 @@ class AskPlugin(Plugin):
             history_chars=self._history_chars,
         )
         prompt = self._build_prompt(path, context, selection, intensity, course_name)
+        question = str(context["question"])
+
+        def student_source() -> tuple[str, ...]:
+            return (question,)
+
         files = (
             self._workspace_files(path) if intensity == AskIntensity.RESEARCH else {}
         )
@@ -266,6 +258,8 @@ class AskPlugin(Plugin):
                     name=f"ask-{qa_id}",
                     agent=profile,
                     workspace=FileWorkspace(frozen, readonly=frozen),
+                    student_source=student_source,
+                    class_id=class_id,
                     meta={
                         "role": ExecutionRole.QUESTION_ANSWER,
                         "qa_id": qa_id,
@@ -282,7 +276,6 @@ class AskPlugin(Plugin):
                 finally:
                     with self._active_lock:
                         self._active.discard(session.id)
-        self._record_cost(path, intensity, result)
 
         self.ctx.logger.info(
             "ask %s finished in %.1fs: intensity=%s steps=%s tokens=%s error=%s",
@@ -296,40 +289,6 @@ class AskPlugin(Plugin):
         if result.error:
             raise RuntimeError(result.error)
         return result.final_message.strip() or "（模型没有返回内容）"
-
-    def _class_id(self, path: str) -> str:
-        try:
-            relative = (
-                Path(path).resolve().relative_to((self.ctx.data_dir / "sessions").resolve())
-            )
-            return relative.parts[0]
-        except (ValueError, IndexError):
-            return "shared"
-
-    def _record_cost(self, path: str, intensity: AskIntensity, result) -> None:
-        ledger = self.ctx.service("cost")
-        if ledger is None:
-            return
-        part = (
-            "ask_instant"
-            if intensity == AskIntensity.INSTANT
-            else "ask_research"
-        )
-        try:
-            ledger.record(
-                self._class_id(path),
-                part,
-                role=part,
-                usage={
-                    "input": result.input_tokens,
-                    "cache_read": result.cache_read_tokens,
-                    "cache_miss": result.cache_miss_tokens,
-                    "output": result.output_tokens,
-                },
-                cost=float(getattr(result, "cost", 0.0) or 0.0),
-            )
-        except Exception:  # noqa: BLE001
-            self.ctx.logger.warning("cost accounting failed", exc_info=True)
 
     def _profile(self, intensity: AskIntensity) -> AgentProfile:
         return AgentProfile(
@@ -361,7 +320,7 @@ class AskPlugin(Plugin):
                 f"可用 read、grep、glob 核对完整授权材料．可读文件：{readable}．"
             )
         else:
-            instructions = "材料已经足够，直接回答；本题没有工具可用。"
+            instructions = "本题没有文件工具．"
         return ASK_PROMPT_TEMPLATE.format(
             course_name=course_name,
             file_label=self._doc_label(name),
@@ -418,9 +377,10 @@ class AskPlugin(Plugin):
                         return title
         return _DEFAULT_DOC_LABELS.get(name, Path(name).stem)
 
-    def _course_name(self, path: str) -> str:
+    def _note_class(self, path: str) -> tuple[str | None, str]:
         navigation = current_navigation()
         meta = navigation.class_meta
+        class_id = None
         try:
             relative = (
                 Path(path)
@@ -430,21 +390,21 @@ class AskPlugin(Plugin):
         except ValueError:
             pass
         else:
-            sid = relative.parts[0]
-            session = self.ctx.streams.get_session(sid)
+            class_id = relative.parts[0]
+            session = self.ctx.streams.get_session(class_id)
             if session is not None:
                 meta = session.meta
             else:
-                metadata_path = self.ctx.data_dir / "sessions" / sid / "meta.json"
+                metadata_path = self.ctx.data_dir / "sessions" / class_id / "meta.json"
                 if metadata_path.exists():
                     raw = json.loads(metadata_path.read_text(encoding="utf-8"))
                     meta = raw.get("meta", raw)
-                elif navigation.class_id != sid:
+                elif navigation.class_id != class_id:
                     meta = {}
         name: Any = meta.get("course_name") or meta.get("course")
         if isinstance(name, dict):
             name = name.get("course_name") or name.get("name") or ""
-        return str(name or "").strip() or "未知课程"
+        return class_id, str(name or "").strip() or "未知课程"
 
 
 class _Live:

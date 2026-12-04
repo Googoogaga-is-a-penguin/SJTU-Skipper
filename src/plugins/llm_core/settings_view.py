@@ -10,7 +10,22 @@ from typing import Any, Mapping
 from core.ui import BlockType, FormInputType
 
 PAGE_ID = "llm:configuration"
-COST_PAGE = "cost:main"
+
+
+def _section_heading(title: str) -> dict[str, str]:
+    return {
+        "type": BlockType.HTML,
+        "html": f'<h3 class="ui-title settings-section-title">{escape(title)}</h3>',
+    }
+
+
+_PRICE_UNIT = "美元/百万词元"
+_PRICE_FIELDS = {
+    "input": "输入价格",
+    "output": "输出价格",
+    "cacheRead": "缓存读取价格",
+    "cacheWrite": "缓存写入价格",
+}
 
 # Endpoint presets: protocol, auth mode and URL are decided here so the UI never
 # asks the user to remember spellings.
@@ -126,29 +141,12 @@ def resolved(catalog: Mapping[str, Any], role: str) -> dict[str, Any]:
 
 
 def roles_using(catalog: Mapping[str, Any], provider: str, model: str) -> list[str]:
-    prefix = f"{provider}/{model}"
     roles = [
         role
-        for role, selector in catalog.get("selectors", {}).items()
-        if selector == prefix or selector.startswith(f"{prefix}:")
+        for role, target in catalog.get("roles", {}).items()
+        if target["provider"] == provider and target["model"] == model
     ]
-    # ``default`` governs the roles that inherit from it, so lead with it.
     return sorted(roles, key=lambda role: (role != "default", role))
-
-
-def missing_inputs(catalog: Mapping[str, Any], role: Mapping[str, Any]) -> list[str]:
-    info = resolved(catalog, role["id"])
-    for provider in providers(catalog):
-        if provider["id"] != info.get("provider"):
-            continue
-        for model in provider.get("models", []):
-            if model["id"] == info.get("model"):
-                return [
-                    value
-                    for value in role["input"]
-                    if value not in model.get("input", [])
-                ]
-    return list(role["input"])
 
 
 def issues(catalog: Mapping[str, Any]) -> list[str]:
@@ -168,10 +166,11 @@ def issues(catalog: Mapping[str, Any]) -> list[str]:
         )
         found.append(f"提供方 `{provider['id']}` 未配置凭据：{action}．")
     for role in catalog["role_definitions"]:
-        missing = missing_inputs(catalog, role)
-        if missing:
+        problem = catalog.get("role_errors", {}).get(role["id"])
+        if problem:
             found.append(
-                f"{role['title']}角色使用的模型不支持 `{'、'.join(missing)}` 输入．"
+                f"角色「{role['title']}」（{role['id']}）无法使用选择器"
+                f"「{problem['selector']}」：{problem['error']} 请在「角色」页编辑．"
             )
     return found
 
@@ -212,7 +211,7 @@ class SettingsView:
             if item.get("auth") != "none" and not item.get("configured")
         ]
         blocks: list[dict[str, Any]] = [
-            {"type": BlockType.MARKDOWN, "text": "### 配置摘要"},
+            _section_heading("配置摘要"),
             {
                 "type": BlockType.KEYVALUE,
                 "items": [
@@ -234,20 +233,7 @@ class SettingsView:
                 },
             )
 
-        blocks.append(
-            {
-                "type": BlockType.BUTTONS,
-                "buttons": [
-                    {
-                        "label": "查看计费",
-                        "action": "ui.open_page",
-                        "value": {"page_id": COST_PAGE},
-                        "class": "btn-outline theme-secondary",
-                    }
-                ],
-            }
-        )
-        blocks.append({"type": BlockType.MARKDOWN, "text": "### 角色分配"})
+        blocks.append(_section_heading("角色分配"))
         assignments = []
         for definition in self.catalog["role_definitions"]:
             role = definition["id"]
@@ -274,6 +260,11 @@ class SettingsView:
         items = providers(self.catalog)
         blocks = self._login_panel()
         if items:
+            default_provider = (
+                resolved(self.catalog, "default").get("provider")
+                if len(items) > 1
+                else None
+            )
             blocks.append(
                 {
                     "type": BlockType.TABLE,
@@ -301,18 +292,19 @@ class SettingsView:
                                 else "未配置"
                             ),
                             "details": [self._provider_form(item)],
-                            "actions": self._provider_actions(item),
+                            "actions": [
+                                *self._provider_actions(item),
+                                {
+                                    "label": "删除",
+                                    "icon": "trash",
+                                    "action": "llm.provider.remove",
+                                    "value": {"provider": item["id"]},
+                                    "class": "btn-solid theme-danger btn-sm",
+                                    "disabled": item["id"] == default_provider,
+                                },
+                            ],
                         }
                         for item in items
-                    ],
-                    "row_actions": [
-                        {
-                            "label": "删除",
-                            "icon": "trash",
-                            "action": "llm.provider.remove",
-                            "keys": ["provider"],
-                            "class": "btn-text theme-danger btn-sm",
-                        }
                     ],
                 }
             )
@@ -378,8 +370,6 @@ class SettingsView:
         code = str(login.get("code") or "")
         minutes = max(1, int(login.get("valid_for") or 0) // 60)
         lines = [
-            "### 等待 OpenCode 授权",
-            "",
             f"1. 在浏览器打开：[打开授权页面]({uri})（新标签页）",
             f"2. 确认页面显示的验证码：{code}",
             "",
@@ -392,6 +382,7 @@ class SettingsView:
             "",
         ]
         return [
+            _section_heading("等待 OpenCode 授权"),
             {"type": BlockType.MARKDOWN, "text": "\n".join(lines)},
             {
                 "type": BlockType.BUTTONS,
@@ -400,13 +391,13 @@ class SettingsView:
                         "label": "重新开始授权",
                         "action": "llm.opencode_login",
                         "value": {"provider": pid, "force": True},
-                        "class": "btn-outline theme-secondary",
+                        "class": "btn-solid theme-primary",
                     },
                     {
                         "label": "取消授权",
                         "action": "llm.opencode_cancel",
                         "value": {"provider": pid},
-                        "class": "btn-outline theme-secondary",
+                        "class": "btn-solid theme-secondary",
                     },
                 ],
             },
@@ -429,7 +420,7 @@ class SettingsView:
                     "icon": "link",
                     "action": "llm.opencode_login",
                     "value": {"provider": pid},
-                    "class": "btn-text theme-secondary btn-sm",
+                    "class": "btn-solid theme-secondary btn-sm",
                 }
             )
         if provider.get("auth") != "none" and provider.get("configured"):
@@ -439,7 +430,7 @@ class SettingsView:
                     "icon": "key",
                     "action": "llm.logout",
                     "value": {"provider": pid},
-                    "class": "btn-text theme-danger btn-sm",
+                    "class": "btn-solid theme-danger btn-sm",
                 }
             )
         return actions
@@ -458,70 +449,14 @@ class SettingsView:
             {"scope": "provider", "provider": pid},
         )
 
-    _COMMON_MODEL_FIELDS = (
-        "id",
-        "contextWindow",
-        "maxTokens",
-        "input",
-        "reasoning",
-        "cost",
-        "thinking",
-    )
-    _DEFAULT_MODEL_CONFIG: dict[str, Any] = {
-        "id": "",
-        "contextWindow": 1_000_000,
-        "maxTokens": 384_000,
-        "input": ["text", "image"],
-        "reasoning": True,
-        "thinking": {
-            "mode": "effort",
-            "efforts": ["minimal", "low", "medium", "high"],
-        },
-        "cost": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0,
-        },
-    }
-
     def _provider_schema(self) -> dict[str, Any]:
         schema = deepcopy(
             self.catalog["definition_schema"]["properties"]["providers"][
                 "additionalProperties"
             ]
         )
-        self._simplify_model_schema(schema)
         self._label_schema(schema)
         return schema
-
-    @classmethod
-    def _simplify_model_schema(cls, provider_schema: dict[str, Any]) -> None:
-        model_schema = (
-            provider_schema.get("properties", {})
-            .get("models", {})
-            .get("items")
-        )
-        if not isinstance(model_schema, dict):
-            return
-        props = model_schema.get("properties")
-        if isinstance(props, dict):
-            model_schema["properties"] = {
-                key: props[key]
-                for key in cls._COMMON_MODEL_FIELDS
-                if key in props
-            }
-            thinking = model_schema["properties"].get("thinking")
-            if isinstance(thinking, dict):
-                t_props = thinking.get("properties")
-                if isinstance(t_props, dict):
-                    thinking["properties"] = {
-                        key: t_props[key]
-                        for key in ("mode", "efforts")
-                        if key in t_props
-                    }
-                thinking["additionalProperties"] = True
-        model_schema["additionalProperties"] = True
 
     @classmethod
     def _label_schema(cls, schema: dict[str, Any]) -> None:
@@ -552,7 +487,7 @@ class SettingsView:
             "extraBody": "额外请求参数",
             "whenThinking": "思考模式兼容设置",
             "mode": "控制模式",
-            "efforts": "思考等级列表",
+            "efforts": "支持的思考级别",
             "defaultLevel": "默认思考级别",
             "effortMap": "思考级别映射",
             "authHeader": "发送鉴权头",
@@ -562,14 +497,14 @@ class SettingsView:
             "compactionModel": "压缩模型",
         }
         for key, child in schema.get("properties", {}).items():
-            if key == "cost" and isinstance(child, dict):
-                # Rates are edited through the dedicated four-field price
-                # form below each model; hide the schema copy (``x-hidden``
-                # keeps the current value in the submitted definition).
-                child["x-hidden"] = True
-                continue
             child["title"] = labels.get(key, key)
             cls._label_schema(child)
+            if key == "cost":
+                for price_key, price_field in child.get("properties", {}).items():
+                    if price_key in _PRICE_FIELDS:
+                        price_field["title"] = (
+                            f"{_PRICE_FIELDS[price_key]}（{_PRICE_UNIT}）"
+                        )
         for key in ("items", "additionalProperties"):
             if isinstance(schema.get(key), dict):
                 cls._label_schema(schema[key])
@@ -603,7 +538,7 @@ class SettingsView:
             "llm:new-provider",
             "手动配置提供方",
             schema,
-            {"_provider_id": "", "models": [deepcopy(self._DEFAULT_MODEL_CONFIG)]},
+            {"_provider_id": "", "models": [{"id": ""}]},
             {"scope": "provider", "provider": ""},
         )
 
@@ -712,7 +647,7 @@ class SettingsView:
                         f"llm:new-model:{pid}",
                         "手动配置模型",
                         model_schema,
-                        deepcopy(self._DEFAULT_MODEL_CONFIG),
+                        {"id": ""},
                         {"scope": "model", "provider": pid, "index": -1},
                     )
                 ],
@@ -746,7 +681,7 @@ class SettingsView:
         )
         blocks.extend(
             [
-                {"type": BlockType.MARKDOWN, "text": "### 发现端点模型"},
+                _section_heading("发现端点模型"),
                 *self._discovery(provider),
             ]
         )
@@ -821,7 +756,7 @@ class SettingsView:
                         "action": "llm.model.add",
                         "keys": ["model"],
                         "value": {"provider": pid},
-                        "class": "btn-outline theme-secondary btn-sm",
+                        "class": "btn-solid theme-secondary btn-sm",
                     }
                 ],
             },
@@ -842,9 +777,7 @@ class SettingsView:
     def _model_table(self, provider: Mapping[str, Any]) -> list[dict[str, Any]]:
         pid = str(provider["id"])
         models = list(provider.get("models", []))
-        blocks: list[dict[str, Any]] = [
-            {"type": BlockType.MARKDOWN, "text": f"### {pid} 的已配置模型"}
-        ]
+        blocks: list[dict[str, Any]] = [_section_heading(f"{pid} 的已配置模型")]
         if not models:
             blocks.append(
                 {
@@ -864,12 +797,20 @@ class SettingsView:
                     "context": size(model.get("contextWindow")),
                     "output": size(model.get("maxTokens")),
                     "input": "/".join(model.get("input", [])) or "—",
-                    "price_in": self._rate(cost.get("input")),
-                    "price_out": self._rate(cost.get("output")),
-                    "price_cache": self._rate(cost.get("cacheRead")),
                     "reasoning": "是" if model.get("reasoning") else "否",
+                    **{f"cost.{key}": cost.get(key, "未知") for key in _PRICE_FIELDS},
                     "roles": "、".join(roles) if roles else "—",
                     "details": self._model_editor(provider, model, index),
+                    "actions": [
+                        {
+                            "label": "删除",
+                            "icon": "trash",
+                            "action": "llm.model.remove",
+                            "value": {"provider": pid, "model": model["id"]},
+                            "class": "btn-solid theme-danger btn-sm",
+                            "disabled": bool(roles) or len(models) == 1,
+                        }
+                    ],
                 }
             )
         blocks.append(
@@ -882,40 +823,23 @@ class SettingsView:
                     {"key": "context", "label": "上下文"},
                     {"key": "output", "label": "输出"},
                     {"key": "input", "label": "输入"},
-                    {"key": "price_in", "label": "输入单价"},
-                    {"key": "price_out", "label": "输出单价"},
-                    {"key": "price_cache", "label": "缓存读取"},
                     {"key": "reasoning", "label": "推理"},
+                    *(
+                        {"key": f"cost.{key}", "label": f"{label}（{_PRICE_UNIT}）"}
+                        for key, label in _PRICE_FIELDS.items()
+                    ),
                     {"key": "roles", "label": "使用角色"},
                 ],
                 "rows": rows,
-                "row_actions": [
-                    {
-                        "label": "删除",
-                        "icon": "trash",
-                        "action": "llm.model.remove",
-                        "keys": ["model"],
-                        "value": {"provider": pid},
-                        "class": "btn-text theme-danger btn-sm",
-                    },
-                ],
             }
         )
         return blocks
-
-    @staticmethod
-    def _rate(value: Any) -> str:
-        if value is None or value == "":
-            return "—"
-        return str(value)
 
     def _model_editor(
         self, provider: Mapping[str, Any], model: Mapping[str, Any], index: int
     ) -> list[dict[str, Any]]:
         pid = provider["id"]
         schema = self._provider_schema()["properties"]["models"]["items"]
-        cost = model.get("cost") or {}
-        number = FormInputType.NUMBER
         return [
             self._definition_form(
                 f"llm:model:{pid}:{model['id']}",
@@ -923,21 +847,7 @@ class SettingsView:
                 schema,
                 dict(model),
                 {"scope": "model", "provider": pid, "index": index},
-            ),
-            {
-                "type": BlockType.FORM,
-                "id": f"llm:cost:{pid}:{model['id']}",
-                "fields": [
-                    {"name": "provider", "key": "provider", "label": "", "type": FormInputType.STRING, "input": FormInputType.STRING, "value": pid, "hidden": True},
-                    {"name": "model", "key": "model", "label": "", "type": FormInputType.STRING, "input": FormInputType.STRING, "value": model["id"], "hidden": True},
-                    {"name": "input", "key": "input", "label": "输入单价（每百万 token）", "type": number, "input": number, "value": cost.get("input", "")},
-                    {"name": "output", "key": "output", "label": "输出单价（每百万 token）", "type": number, "input": number, "value": cost.get("output", "")},
-                    {"name": "cache_read", "key": "cache_read", "label": "缓存读取单价（每百万 token）", "type": number, "input": number, "value": cost.get("cacheRead", "")},
-                    {"name": "cache_write", "key": "cache_write", "label": "缓存写入单价（每百万 token）", "type": number, "input": number, "value": cost.get("cacheWrite", "")},
-                ],
-                "description": "留空按 0 计费；费用由运行时按这里的单价计算。",
-                "submit": {"label": "保存单价", "action": "llm.model.cost"},
-            },
+            )
         ]
 
     def _role_page(self) -> list[dict[str, Any]]:
@@ -948,8 +858,8 @@ class SettingsView:
         rows = []
         for definition in self.catalog["role_definitions"]:
             name = definition["id"]
-            missing = missing_inputs(self.catalog, definition)
-            status = f"缺少 {'、'.join(missing)} 输入" if missing else "输入可用"
+            problem = self.catalog.get("role_errors", {}).get(name)
+            status = problem["error"] if problem else "输入可用"
             rows.append(
                 {
                     "id": name,
@@ -982,19 +892,15 @@ class SettingsView:
         selectors = dict(self.catalog.get("selectors", {}))
         selector = selectors[role]
         target, level = selector_parts(selector)
-        note = "保存后对新会话生效．"
         definition = next(
             item for item in self.catalog["role_definitions"] if item["id"] == role
         )
-        missing = missing_inputs(self.catalog, definition)
-        if missing:
-            note += f"{definition['title']}需要支持 {'、'.join(missing)} 输入的模型．"
         return [
             {
                 "type": BlockType.FORM,
                 "id": f"llm:role:{role}",
                 "title": f"编辑角色 {definition['title']}",
-                "description": note,
+                "description": "保存后对新会话生效．",
                 "fields": [
                     field("role", "角色", role, readonly=True, hidden=True),
                     field(
@@ -1069,7 +975,6 @@ __all__ = [
     "THINKING_LEVELS",
     "SettingsView",
     "field",
-    "missing_inputs",
     "issues",
     "number",
     "providers",

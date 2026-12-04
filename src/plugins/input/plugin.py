@@ -19,8 +19,9 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
+from core.class_material import read_log
 from core.coverage import CoverageStore
-from core.lecture import source_id
+from core.lecture import lecture_id, source_id
 from core.media import MediaKind, SourceKind, ProcessingMode
 from core.navigation import current_navigation
 from core.streams import StreamKind
@@ -35,6 +36,7 @@ from .tree import (
     TreeBadge,
     build_tree,
     live_state,
+    merge_periods,
     local_time,
     next_boundary,
     parse_time,
@@ -44,13 +46,13 @@ from .ffmpeg import probe_duration
 _log = logging.getLogger("lecture_agent.plugins.input")
 
 # UI contributions registered by ``_setup_ui`` (removed again on teardown).
-_PAGE_IDS = ("input:session", "input:manual")
 _TAB_IDS = ("courses", "session")
 _ITEM_IDS = ("input.courses", "input.session", "input.queue")
 _ACTION_IDS = (
     "input.refresh_courses",
     "input.open_class",
     "input.start_processing",
+    "input.fill",
     "input.delete",
     "input.pause_processing",
     "input.queue_pause",
@@ -62,7 +64,6 @@ _ACTION_IDS = (
     "input.stop",
     "input.pause",
     "input.resume",
-    "input.complete",
 )
 _COMMAND_IDS = ("input.refresh", "input.manual")
 
@@ -215,8 +216,8 @@ def _shift_intervals(
     for start, end in intervals:
         moved_start = max(0.0, float(start) + float(shift))
         moved_end = float(end) + float(shift)
-        if moved_end - moved_start > 0.5:
-            out.append([round(moved_start, 3), round(moved_end, 3)])
+        if moved_end > moved_start:
+            out.append([moved_start, moved_end])
     return out
 
 
@@ -298,9 +299,6 @@ class InputPlugin(Plugin):
         # Gap-fill pass state (see _fill_gaps): remaining recording parts.
         self._fill_queue: list[dict[str, Any]] = []
         self._fill_target = ""
-        self._fill_live_started = 0.0
-        self._fill_origin = 0.0
-        self._fill_media_begin = 0.0
         self._fill_course: dict[str, Any] = {}
 
         # ---- Register settings ----
@@ -370,30 +368,10 @@ class InputPlugin(Plugin):
             self._queue.clear()
             self._active_job = None
             self._processing = False
-        ctx = getattr(self, "_ctx", None)
-        if ctx is not None:
-            try:
-                current = ctx.streams.current
-                if (
-                    current.session_id != "boot"
-                    and current.ended_at is None
-                    and not current.input_done
-                ):
-                    # Flag before sources.stop()/end_session so the class
-                    # shows as interrupted (resumable) after a restart
-                    # instead of looking cleanly finished.
-                    current.meta["processing_cancelled"] = True
-            except Exception:  # noqa: BLE001 - shutdown is best effort
-                _log.exception("failed to mark interrupted session")
         try:
             self._sources.stop()
         except Exception:  # noqa: BLE001 - shutdown is best effort
             _log.exception("failed to stop input sources")
-        if ctx is not None:
-            try:
-                self._end_open_session("app stopped")
-            except Exception:  # noqa: BLE001
-                _log.exception("failed to close the open session")
         try:
             self._catalog.close()
         except Exception:  # noqa: BLE001
@@ -408,7 +386,10 @@ class InputPlugin(Plugin):
         # tabs, actions and commands (idempotent; the manager does the same on
         # unload, this keeps a bare teardown() self-sufficient).
         ui.set_context_provider(None, plugin_id=self.id)
-        for page_id in _PAGE_IDS:
+        for page_id in (
+            "input:manual",
+            *(self._class_page_id(cid) for cid in self._courses),
+        ):
             try:
                 ui.remove_page(page_id)
             except Exception:  # noqa: BLE001 - UI may already be gone
@@ -491,6 +472,7 @@ class InputPlugin(Plugin):
             self._last_error = str(event.get("message", "") or "输入源错误")
             with self._class_lock:
                 job = self._active_job
+                failed_fill = self._fill_target
                 if job is None:
                     course = self._courses.get(
                         self._fill_target or self._playback_class_id
@@ -500,6 +482,12 @@ class InputPlugin(Plugin):
             if job is not None:
                 threading.Thread(
                     target=self._fail_job, args=(job, self._last_error), daemon=True
+                ).start()
+            elif failed_fill and failed_fill == session_id:
+                threading.Thread(
+                    target=self._end_fill_or_playback,
+                    kwargs={"failed_fill": session_id},
+                    daemon=True,
                 ).start()
         elif event.type == "input.ended":
             self._record_part_duration(
@@ -517,21 +505,74 @@ class InputPlugin(Plugin):
         self._ctx.ui.refresh(f"input:{event.type}")
 
     def running_tasks(self) -> list[dict[str, Any]]:
-        """Task-queue entries with course name, time, total progress, status, and actions."""
+        """Return the active and queued input jobs."""
 
-        rows, _running, _pending = self._queue_rows()
+        with self._class_lock:
+            active = self._active_job
+            active_state = active.state if active is not None else ""
+            active_title = active.title() if active is not None else ""
+            active_started = active.started if active is not None else 0.0
+            legacy_busy = self._processing and self._active_job is None
+            legacy_label = ""
+            if legacy_busy:
+                legacy_label = str(
+                    self._fill_course.get("course_name")
+                    or self._ctx.streams.current.meta.get("title")
+                    or "手动播放"
+                )
+            queued = [
+                self._jobs[job_id]
+                for job_id in self._queue
+                if job_id in self._jobs and self._jobs[job_id].state == JobState.QUEUED
+            ]
+
+        session = self._ctx.streams.current
+        read_progress = (
+            f"音频已读取 {_fmt_clock(session.audio.duration)}"
+            f"，视频已读取 {_fmt_clock(session.video.duration)}"
+        )
         tasks: list[dict[str, Any]] = []
-        for row in rows:
-            task_id = (
-                f"queue:{row['id']}"
-                if row["state"] == TaskState.PENDING
-                else "input"
+        if legacy_busy:
+            tasks.append(
+                {
+                    "id": "input",
+                    "state": TaskState.RUNNING,
+                    "label": f"处理：{legacy_label}",
+                    "progress": read_progress,
+                    "started": self._processing_started,
+                }
+            )
+        if active is not None and active_state in {
+            JobState.PREPARING,
+            JobState.RUNNING,
+            JobState.PAUSED,
+        }:
+            subtitle = (
+                StatusLabel.PREPARING
+                if active_state == JobState.PREPARING
+                else StatusLabel.PAUSED
+                if active_state == JobState.PAUSED
+                else StatusLabel.RUNNING
             )
             tasks.append(
                 {
-                    **row,
-                    "id": task_id,
-                    "label": row["title"],
+                    "id": "input",
+                    "label": f"处理：{active_title}",
+                    "state": TaskState.RUNNING,
+                    "subtitle": subtitle,
+                    "progress": read_progress
+                    if active_state == JobState.RUNNING
+                    else "",
+                    "started": active_started,
+                }
+            )
+        for position, job in enumerate(queued, start=1):
+            tasks.append(
+                {
+                    "id": f"queue:{job.id}",
+                    "state": TaskState.PENDING,
+                    "label": f"排队 {position}：{job.title()}",
+                    "started": job.enqueued_at,
                 }
             )
         return tasks
@@ -585,18 +626,6 @@ class InputPlugin(Plugin):
     def _current_class_id(self) -> str:
         return current_navigation().class_id
 
-    def _has_results(self, sid: str) -> bool:
-        if not sid:
-            return False
-        directory = self._ctx.data_dir / "sessions" / sid
-        if any(
-            (directory / name).exists()
-            for name in ("transcript.jsonl", "visual.jsonl", "coverage.json")
-        ):
-            return True
-        vlm_dir = directory / "vlm"
-        return vlm_dir.is_dir() and any(vlm_dir.iterdir())
-
     def _session_meta_path(self, session_id: str) -> Path:
         return self._ctx.data_dir / "sessions" / session_id / "meta.json"
 
@@ -609,14 +638,14 @@ class InputPlugin(Plugin):
 
         if not session_id:
             return {}
+        return dict(self._session_record(session_id).get("meta") or {})
+
+    def _session_record(self, session_id: str) -> dict[str, Any]:
         try:
             data = json.loads(self._session_meta_path(session_id).read_text("utf-8"))
         except (OSError, ValueError):
             return {}
-        if not isinstance(data, dict):
-            return {}
-        meta = data.get("meta")
-        return dict(meta) if isinstance(meta, dict) else {}
+        return data if isinstance(data, dict) else {}
 
     def _on_session_event(self, event: Any) -> None:
         sid = str(event.get("session_id") or "")
@@ -630,8 +659,8 @@ class InputPlugin(Plugin):
             if course is not None:
                 course.session_id = sid
                 course.session_meta = meta
-                course.finished = event.type == "session.stopped" and not meta.get(
-                    "processing_cancelled"
+                course.finished = event.type == "session.stopped" and not (
+                    meta.get("processing_cancelled") or meta.get("input_failed")
                 )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -675,44 +704,13 @@ class InputPlugin(Plugin):
         except OSError:
             return
 
-    def _session_record(self, class_id: str) -> dict[str, Any] | None:
-        """Raw ``sessions/<id>/meta.json`` payload, or None when absent."""
-
-        try:
-            data = json.loads(self._session_meta_path(class_id).read_text("utf-8"))
-        except (OSError, ValueError):
-            return None
-        return data if isinstance(data, dict) else None
-
     def _find_finished_class(self, class_id: str) -> dict[str, Any] | None:
         data = self._session_record(class_id)
-        if data is None:
-            return None
         meta = data.get("meta") or {}
         if (
             data.get("ended_at")
             and not meta.get("processing_cancelled")
             and not meta.get("input_failed")
-        ):
-            return data
-        return None
-
-    def _interrupted_record(self, class_id: str) -> dict[str, Any] | None:
-        """Session record left behind by an interrupted processing run.
-
-        Either the app was killed before the session could end (no
-        ``ended_at``) or the session was ended while flagged cancelled /
-        failed.  Such a class can be resumed instead of started from zero.
-        """
-
-        data = self._session_record(class_id)
-        if data is None or not data.get("started_at"):
-            return None
-        meta = data.get("meta") or {}
-        if (
-            not data.get("ended_at")
-            or meta.get("processing_cancelled")
-            or meta.get("input_failed")
         ):
             return data
         return None
@@ -729,36 +727,37 @@ class InputPlugin(Plugin):
             course = self._courses.get(class_id)
             cls = dict(job.cls) if job else dict(course.cls) if course else None
         if cls is None:
+            meta = self._load_session_meta(class_id)
+            if meta:
+                cls = {
+                    **meta,
+                    "id": class_id,
+                    "course": str(meta.get("course_id") or ""),
+                    "name": str(meta.get("course_name") or ""),
+                    "label": str(meta.get("class_label") or ""),
+                    "videos": meta.get("recording_ids")
+                    or [
+                        str(part["video_id"])
+                        for part in meta.get("media_parts") or []
+                        if part.get("video_id")
+                    ]
+                    or ([str(meta["video_id"])] if meta.get("video_id") else []),
+                    "live_id": str(meta.get("live_id") or ""),
+                }
+            else:
 
-            def find(nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
-                for node in nodes:
-                    if node.get("id") == class_id:
-                        return dict(node.get("action", {}).get("value") or {})
-                    found = find(node.get("children", []))
-                    if found:
-                        return found
-                return None
+                def find(nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+                    for node in nodes:
+                        if node.get("id") == class_id:
+                            return dict(node.get("action", {}).get("value") or {})
+                        found = find(node.get("children", []))
+                        if found:
+                            return found
+                    return None
 
-            with self._tree_lock:
-                cls = find(self._tree["nodes"])
-            if cls is None:
-                meta = self._load_session_meta(class_id)
-                if meta:
-                    cls = {
-                        **meta,
-                        "id": class_id,
-                        "course": str(meta.get("course_id") or ""),
-                        "name": str(meta.get("course_name") or ""),
-                        "label": str(meta.get("class_label") or ""),
-                        "videos": [
-                            str(part["video_id"])
-                            for part in meta.get("media_parts") or []
-                            if part.get("video_id")
-                        ]
-                        or ([str(meta["video_id"])] if meta.get("video_id") else []),
-                        "live_id": str(meta.get("live_id") or ""),
-                    }
-                else:
+                with self._tree_lock:
+                    cls = find(self._tree["nodes"])
+                if cls is None:
                     self._load_tree()
                     with self._tree_lock:
                         cls = find(self._tree["nodes"])
@@ -769,7 +768,7 @@ class InputPlugin(Plugin):
 
     def _remember_class(self, cls: dict[str, Any]) -> None:
         class_id = str(cls["id"])
-        record = self._session_record(class_id)
+        record = self._find_finished_class(class_id)
         with self._class_lock:
             course = self._courses.get(class_id)
             if course is None:
@@ -778,16 +777,9 @@ class InputPlugin(Plugin):
             else:
                 course.cls = dict(cls)
             if record:
-                # Carry the persisted session over for finished and
-                # interrupted classes alike so progress/status stay visible.
-                meta = dict(record.get("meta") or {})
-                course.finished = bool(
-                    record.get("ended_at")
-                    and not meta.get("processing_cancelled")
-                    and not meta.get("input_failed")
-                )
+                course.finished = True
                 course.session_id = str(record.get("session_id") or class_id)
-                course.session_meta = meta
+                course.session_meta = dict(record.get("meta") or {})
             job = self._jobs.get(class_id)
             resolve = (
                 not course.finished
@@ -837,420 +829,198 @@ class InputPlugin(Plugin):
     # ------------------------------------------------------------------
     # Gap filling
     # ------------------------------------------------------------------
-    def _fill_gaps(self, live_session_id: str) -> bool:
-        """Process the class recording(s), skipping what the live pass covered.
-
-        The notes plugin calls this after a live class ends. Recording parts
-        share one session and one timeline. Return False if no recording exists.
-        """
-
+    def _fill_gaps(self, sid: str) -> bool:
+        """Replay the class recordings on the recognition timeline."""
         ctx = self._ctx
-        if ctx is None:
-            return False
-        try:
-            infos = self._ctx.streams.list_sessions()
-        except Exception:  # noqa: BLE001 - best effort
-            return False
-        info = next((s for s in infos if s.session_id == live_session_id), None)
-        meta: dict[str, Any]
-        if info is not None:
-            meta = dict(info.meta)
-            started = float(info.started_at or 0.0)
-            ended = float(info.ended_at or 0.0) or started
-        else:
-            # After a restart the session only exists on disk; fall back to
-            # its persisted meta so filling still works.
-            record = self._session_record(live_session_id)
-            if record is None:
-                return False
-            meta = dict(record.get("meta") or {})
-            started = float(record.get("started_at") or 0.0)
-            ended = float(record.get("ended_at") or 0.0)
-            if not ended or meta.get("processing_cancelled"):
-                ended = time.time()
-        kind = str(meta.get("kind") or "")
-        if (
-            kind != SourceKind.LIVE
-            and kind != SourceKind.RECORDING
-            and not meta.get("fill_for")
-        ):
-            return False
-        with self._class_lock:
-            busy = self._processing or self._active_job is not None
-        if busy or self._sources.status().get("state") not in {SourceState.IDLE, None}:
-            _log.info("gap fill skipped: a source is already running")
-            return False
-
+        record = self._session_record(sid)
+        session = ctx.streams.get_session(sid)
+        if session is not None and session.ended_at is None:
+            raise InputError("课次尚未结束，未开始补录．")
+        meta = dict(session.meta if session is not None else record.get("meta") or {})
+        kind = meta.get("kind")
         course_id = str(meta.get("course_id") or "")
-        if not course_id:
-            return False
-        try:
-            recordings = self._catalog.list_recordings(course_id, limit=50)
-        except InputError as exc:
-            _log.info("gap fill: no recordings for %s (%s)", course_id, exc)
-            recordings = []
-        # A fill session's persisted started/ended covers only the fill
-        # window itself, never the original class.  When ``media_begin`` is
-        # recorded, pick recordings against the media timeline instead.
-        pick_started, pick_ended = started, ended
-        media_begin = _epoch_seconds(meta.get("media_begin")) or float(
-            meta.get("media_begin") or 0.0
-        )
-        media_total = self._media_seconds(live_session_id, meta)
-        if media_begin and media_total > 0:
-            pick_started, pick_ended = media_begin, media_begin + media_total
-        parts = self._pick_recordings(recordings, pick_started, pick_ended)
-        if kind == SourceKind.RECORDING or meta.get("media_parts"):
-            # An interrupted recording pass fills from its own media parts:
-            # local files when present, catalog streams otherwise, each part
-            # keeping its absolute offset on the session timeline.
-            parts = self._fill_media_parts(live_session_id, meta, parts)
-        if not parts:
-            parts = self._fill_media_files(live_session_id, meta)
-        if not parts:
-            _log.info("gap fill: no recording overlaps the live window")
-            return False
-
-        self._fill_target = live_session_id
-        self._fill_media_begin = _epoch_seconds(
-            parts[0].get("begin") or parts[0].get("recording_begin")
-        )
-        if "offset" in parts[0]:
-            origin = (
-                _epoch_seconds(
-                    parts[0].get("recording_begin") or parts[0].get("begin")
-                )
-                - float(parts[0].get("offset") or 0.0)
-            )
-        else:
-            origin = float(meta.get("media_begin") or started)
-        self._fill_origin = origin
-        shift = origin - self._fill_media_begin if self._fill_media_begin else 0.0
-        if ctx.streams.consumers_busy():
-            return False
-        directory = ctx.data_dir / "sessions" / live_session_id
-        directory.mkdir(parents=True, exist_ok=True)
-        if shift:
-            for name in ("transcript.jsonl", "visual.jsonl"):
-                path = directory / name
-                if not path.exists():
-                    continue
-                records = [
-                    json.loads(line)
-                    for line in path.read_text("utf-8").splitlines()
-                    if line.strip()
-                ]
-                for record in records:
-                    for key in ("start", "end"):
-                        if record.get(key) is not None:
-                            record[key] = float(record[key]) + shift
-                path.write_text(
-                    "".join(
-                        json.dumps(record, ensure_ascii=False) + "\n"
-                        for record in records
-                    ),
-                    "utf-8",
-                )
-            coverage = CoverageStore(ctx.data_dir, live_session_id)
-            (directory / "coverage.json").write_text(
-                json.dumps(
-                    {
-                        kind.value: _shift_intervals(
-                            coverage.coverage(kind).intervals, shift
-                        )
-                        for kind in MediaKind
-                    }
-                ),
-                "utf-8",
-            )
-        self._fill_live_started = self._fill_media_begin
-        self._fill_queue = parts[1:]
-        self._fill_course = dict(meta)
+        if not course_id or kind not in (SourceKind.LIVE, SourceKind.RECORDING):
+            raise InputError("该课次没有可补录的来源．")
         with self._class_lock:
-            self._playback_class_id = ""
-            self._last_error = ""
-            course = self._courses.get(live_session_id)
+            if self._active_job or self._playback_class_id or self._fill_target:
+                raise InputError("输入源正在使用，未开始补录．")
+        if ctx.streams.consumers_busy():
+            raise InputError("语音转写或板书识别仍在运行，未开始补录．")
+
+        if kind == SourceKind.LIVE:
+            started = float(
+                meta.get("live_started_at")
+                or (session.started_at if session else record.get("started_at"))
+                or 0
+            )
+            ended = float(
+                meta.get("live_ended_at")
+                or (session.ended_at if session else record.get("ended_at"))
+                or _epoch_seconds(meta.get("class_end"))
+                or started
+            )
+            if not started:
+                raise InputError("缺少直播开始时间，无法匹配录播．")
+            parts = self._pick_recordings(
+                self._catalog.list_recordings(course_id),
+                _epoch_seconds(meta.get("class_begin")) or started,
+                _epoch_seconds(meta.get("class_end")) or ended,
+            )
+            if not parts:
+                return False
+            origin = float(meta.get("media_begin") or started)
+            begin = _epoch_seconds(parts[0].get("begin"))
+            shift = origin - begin
+            meta.update(live_started_at=started, live_ended_at=ended, media_begin=begin)
+            parts = [
+                {**part, "timeline_start": _epoch_seconds(part["begin"]) - begin}
+                for part in parts
+            ]
+        else:
+            parts = self._recordings_for_fill(sid, course_id, meta)
+            if not parts:
+                return False
+            shift = 0.0
+
+        saved_paths = {
+            str(part["video_id"]): part.get("path")
+            for part in meta.get("media_parts", ())
+            if part.get("video_id")
+        }
+        cache_dir = ctx.data_dir / "sessions" / sid / "media"
+        for part in parts:
+            video_id = str(part["video_id"])
+            local = saved_paths.get(video_id)
+            if not local or not Path(local).is_file():
+                candidates = [
+                    path
+                    for path in cache_dir.glob(f"{video_id}_*")
+                    if path.is_file()
+                    and path.suffix in {".mp4", ".mkv", ".m4a", ".flv"}
+                ]
+                local = str(candidates[0]) if len(candidates) == 1 else ""
+            if local:
+                part["url"] = local
+            else:
+                views = self._catalog.get_recording_streams(course_id, video_id)
+                part["url"] = _map_view_streams(views).get(StreamView.MAIN, "")
+            if not part["url"]:
+                raise InputError("已找到录播，但未取得播放地址．")
+
+        with self._class_lock:
+            if self._active_job or self._playback_class_id or self._fill_target:
+                raise InputError("输入源正在使用，未开始补录．")
+            if shift:
+                self._shift_live_results(sid, shift)
+                if session is not None:
+                    session.meta.update(meta)
+            self._fill_target = sid
+            self._fill_course = {**meta, "fill_for": sid}
+            self._fill_course.pop("input_failed", None)
+            self._fill_course.pop("processing_cancelled", None)
+            self._fill_course.pop("skip_ranges", None)
+            self._fill_queue = parts[1:]
+            self._jobs.pop(sid, None)
+            self._processing = True
+            self._processing_started = time.time()
+            course = self._courses.get(sid)
             if course is not None:
                 course.finished = False
                 course.download = {}
                 course.error = ""
-            self._processing = True
-            self._processing_started = time.time()
         self._jobs_changed("input.class.processing")
         if self._start_fill_part(parts[0], continue_session=False):
             return True
-        # First part failed: try the rest before giving up.
-        while self._fill_queue:
-            if self._start_fill_part(self._fill_queue.pop(0), continue_session=False):
-                return True
+        self._end_fill_or_playback(failed_fill=sid)
+        raise InputError("录播未能开始处理．")
+
+    def _recordings_for_fill(self, sid, course_id, meta):
         with self._class_lock:
-            self._processing = False
-            self._fill_target = ""
-            self._fill_queue = []
-        return False
-
-    def _fill_media_parts(
-        self,
-        session_id: str,
-        meta: dict[str, Any],
-        recordings: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Fill plan for an interrupted recording pass.
-
-        Catalog recordings (already time-ordered) get their absolute session
-        offset from persisted ``media_parts`` or cumulative durations, a local
-        file when one was downloaded, and are dropped when fully covered.
-        Returns a fallback built purely from ``media_parts`` when the catalog
-        is unreachable.
-        """
-
-        saved_parts = {
-            str(part.get("video_id") or ""): dict(part)
-            for part in meta.get("media_parts") or []
-            if part.get("video_id")
-        }
-        media_dir = self._ctx.data_dir / "sessions" / session_id / "media"
-        store = CoverageStore(self._ctx.data_dir, session_id)
-        audio_cov = store.coverage(MediaKind.AUDIO)
-        visual_errors = self._unresolved_visual_errors(session_id)
-
-        def part_covered(offset: float, duration: float) -> bool:
-            end = offset + duration
-            if not audio_cov.covers(offset, end):
-                return False
-            return not any(hi > offset and lo < end for lo, hi in visual_errors)
-
-        def local_path(video_id: str) -> str:
-            saved = saved_parts.get(video_id) or {}
-            path = str(saved.get("path") or "")
-            if path and Path(path).exists():
-                return path
-            matches = sorted(media_dir.glob(f"{video_id}_*")) if video_id else []
-            for candidate in matches:
-                if candidate.suffix != ".part" and candidate.is_file():
-                    return str(candidate)
-            return ""
-
-        def duration_of(item: dict[str, Any], saved: dict[str, Any]) -> float:
-            if saved.get("duration"):
-                return float(saved["duration"])
-            begin, end = _epoch_seconds(item.get("begin")), _epoch_seconds(
-                item.get("end")
-            )
-            return max(0.0, end - begin)
-
-        parts: list[dict[str, Any]] = []
-        cursor = 0.0
-        for item in recordings:
-            video_id = str(item.get("video_id") or "")
-            saved = saved_parts.get(video_id)
-            offset = float(saved["offset"]) if saved and saved.get("offset") is not None else cursor
-            duration = duration_of(item, saved or {})
-            cursor = offset + duration
-            if part_covered(offset, duration):
-                continue
-            parts.append(
-                {
-                    "video_id": video_id,
-                    "begin": item.get("begin"),
-                    "end": item.get("end"),
-                    "recording_begin": (saved or {}).get("recording_begin")
-                    or item.get("begin"),
-                    "recording_end": (saved or {}).get("recording_end")
-                    or item.get("end"),
-                    "offset": offset,
-                    "duration": duration,
-                    "path": local_path(video_id),
-                }
-            )
-        if parts or recordings:
-            return parts
-        # Catalog unreachable: fall back to whatever was persisted on disk.
-        for video_id, saved in saved_parts.items():
-            offset = float(saved.get("offset") or 0.0)
-            duration = float(saved.get("duration") or 0.0)
-            if part_covered(offset, duration):
-                continue
-            parts.append(
-                {
-                    "video_id": video_id,
-                    "begin": saved.get("recording_begin") or "",
-                    "end": saved.get("recording_end") or "",
-                    "recording_begin": saved.get("recording_begin") or "",
-                    "recording_end": saved.get("recording_end") or "",
-                    "offset": offset,
-                    "duration": duration,
-                    "path": local_path(video_id),
-                }
-            )
-        parts.sort(key=lambda part: float(part.get("offset") or 0.0))
-        return parts
-
-    def _fill_media_files(
-        self, session_id: str, meta: dict[str, Any]
-    ) -> list[dict[str, Any]]:
-        """Fill plan rebuilt from locally downloaded media files.
-
-        Fallback when the catalog window cannot be matched anymore (e.g. a
-        fill session overwrote the persisted started/ended window): files
-        under ``sessions/<id>/media`` are concatenated in name order, each
-        landing at its cumulative offset on the session timeline.  Parts
-        whose audio coverage is already complete are dropped.
-        """
-        media_dir = self._ctx.data_dir / "sessions" / session_id / "media"
-        if not media_dir.is_dir():
+            course = self._courses.get(sid)
+            parts = (course.cls.get("recording_parts") or ()) if course else ()
+        videos = meta.get("recording_ids") or [part["video_id"] for part in parts]
+        if not videos:
+            for group in merge_periods(self._catalog.list_recordings(course_id)):
+                if lecture_id(course_id, group["begin"]) == sid:
+                    return [
+                        dict(part) for part in group["parts"] if part.get("video_id")
+                    ]
             return []
-        covered = CoverageStore(self._ctx.data_dir, session_id).coverage(
-            MediaKind.AUDIO
-        )
-        visual_errors = self._unresolved_visual_errors(session_id)
-        media_begin = _epoch_seconds(meta.get("media_begin")) or float(
-            meta.get("media_begin") or 0.0
-        )
-        parts: list[dict[str, Any]] = []
-        cursor = 0.0
-        for path in sorted(media_dir.iterdir()):
-            if not path.is_file() or path.suffix == ".part":
+        by_id = {str(part["video_id"]): part for part in parts}
+        return [
+            {**by_id.get(str(video), {}), "video_id": str(video)} for video in videos
+        ]
+
+    def _shift_live_results(self, sid: str, shift: float) -> None:
+        directory = self._ctx.data_dir / "sessions" / sid
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ("transcript.jsonl", "visual.jsonl"):
+            path = directory / name
+            records = read_log(path)
+            if not records:
                 continue
-            try:
-                duration = probe_duration(str(path))
-            except OSError as exc:
-                _log.info("gap fill: cannot probe %s (%s)", path.name, exc)
-                continue
-            if duration <= 0:
-                continue
-            offset = cursor
-            cursor += duration
-            if covered.covers(offset, offset + duration) and not any(
-                hi > offset and lo < offset + duration for lo, hi in visual_errors
-            ):
-                continue
-            video_id = path.stem.split("_", 1)[0]
-            parts.append(
-                {
-                    "video_id": video_id,
-                    "begin": media_begin + offset if media_begin else "",
-                    "end": media_begin + offset + duration if media_begin else "",
-                    "recording_begin": media_begin + offset if media_begin else "",
-                    "recording_end": (
-                        media_begin + offset + duration if media_begin else ""
-                    ),
-                    "offset": offset,
-                    "duration": duration,
-                    "path": str(path),
-                }
+            for record in records:
+                for key in ("start", "end"):
+                    if record.get(key) is not None:
+                        record[key] = float(record[key]) + shift
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(
+                "".join(
+                    json.dumps(record, ensure_ascii=False) + "\n" for record in records
+                ),
+                "utf-8",
             )
-        return parts
+            temporary.replace(path)
+        coverage = CoverageStore(self._ctx.data_dir, sid)
+        path = directory / "coverage.json"
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(
+                {
+                    kind.value: _shift_intervals(
+                        coverage.coverage(kind).intervals, shift
+                    )
+                    for kind in MediaKind
+                }
+            ),
+            "utf-8",
+        )
+        temporary.replace(path)
 
     def _start_fill_part(
         self, recording: dict[str, Any], *, continue_session: bool
     ) -> bool:
-        """Start one recording part of a gap-fill pass."""
-
-        meta = dict(self._fill_course)
-        course_id = str(meta.get("course_id") or "")
-        video_id = str(recording.get("video_id") or "")
-        media_part = "offset" in recording
-        url = ""
-        if media_part:
-            url = str(recording.get("path") or "")
-            if url and not url.startswith(("file://", "/")):
-                url = ""
-        if not url:
-            try:
-                views = self._catalog.get_recording_streams(course_id, video_id)
-            except InputError as exc:
-                _log.info("gap fill: cannot resolve recording %s (%s)", video_id, exc)
-                return False
-            url = _map_view_streams(views).get(StreamView.MAIN, "")
-        if not url:
+        target = self._fill_target
+        if not target:
             return False
-
-        session = self._ctx.streams.current
-        offset = float(session.audio.duration) if continue_session else 0.0
-        spec_meta: dict[str, Any] = {"fill_for": self._fill_target}
-        if media_part:
-            # Recording parts keep their absolute session offset; persisted
-            # coverage is expressed in session time, so the part-local skip
-            # ranges are coverage shifted back by the part offset.
-            part_offset = float(recording.get("offset") or 0.0)
-            if offset < part_offset:
-                # Earlier parts missing/short: pad the timeline so this part
-                # still lands at its absolute position.
-                spec_meta["media_offset"] = part_offset
-                spec_meta["resume_started_at"] = self._fill_origin
-            store = CoverageStore(self._ctx.data_dir, self._fill_target)
-            skip = {
-                "audio": _shift_intervals(
-                    store.coverage(MediaKind.AUDIO).intervals, -part_offset
-                ),
-                "video": _shift_intervals(
-                    store.coverage(MediaKind.VIDEO).intervals, -part_offset
-                ),
-            }
-            spec_meta["media_begin"] = self._fill_media_begin
-            spec_meta["skip_ranges"] = skip
-            _log.info(
-                "gap fill media part %s for %s (part offset %.1fs, session %.1fs)",
-                video_id,
-                self._fill_target,
-                part_offset,
-                offset,
-            )
-        else:
-            begin = _epoch_seconds(recording.get("begin"))
-            shift = offset + (self._fill_live_started - begin if begin else 0.0)
-            store = CoverageStore(self._ctx.data_dir, self._fill_target)
-            skip = {
-                "audio": _shift_intervals(
-                    store.coverage(MediaKind.AUDIO).intervals, shift
-                ),
-                "video": _shift_intervals(
-                    store.coverage(MediaKind.VIDEO).intervals, shift
-                ),
-            }
-            _log.info(
-                "gap fill part %s for %s (offset %.1fs, skip audio=%s video=%s)",
-                video_id,
-                self._fill_target,
-                offset,
-                skip["audio"],
-                skip["video"],
-            )
-            spec_meta.update(
-                {
-                    # The first part's wall-clock start maps the whole fill
-                    # session (parts are back-to-back) onto the timeline.
-                    "media_begin": self._fill_media_begin,
-                    "skip_ranges": skip,
-                }
-            )
+        url = recording["url"]
+        meta = {
+            "recording_begin": recording.get("begin", ""),
+            "recording_end": recording.get("end", ""),
+        }
+        if not continue_session:
+            meta = {**self._fill_course, **meta}
         spec = SourceSpec(
             kind=SourceKind.RECORDING,
             url=url,
-            title=str(meta.get("title") or meta.get("class_label") or ""),
+            title=str(self._fill_course.get("class_label") or ""),
             continue_session=continue_session,
             realtime=False,
             download=not url.startswith(("file://", "/")),
             audio_buffer_limit=self._buffer_limit(MediaKind.AUDIO),
             video_buffer_limit=self._buffer_limit(MediaKind.VIDEO),
             final_part=not self._fill_queue,
-            meta=spec_meta,
-            course={
-                "class_id": self._fill_target,
-                "course_id": course_id,
-                "course_name": str(meta.get("course_name") or ""),
-                "class_label": str(meta.get("class_label") or ""),
-                "video_id": video_id,
-                "live_id": "",
-            },
+            timeline_start=recording.get("timeline_start"),
+            meta=meta,
+            course={"class_id": target, "video_id": str(recording["video_id"])},
         )
         try:
             self._start_source(spec)
-        except Exception:  # noqa: BLE001 - try the next part
-            _log.exception("gap fill source failed to start")
+        except Exception:
+            _log.exception("Recording fill failed for %s", target)
             return False
-        return True
+        session = self._ctx.streams.current
+        return session.session_id == target and not session.meta.get("input_failed")
 
     @staticmethod
     def _pick_recordings(
@@ -1262,7 +1032,7 @@ class InputPlugin(Plugin):
         for item in recordings:
             begin = _epoch_seconds(item.get("begin"))
             end = _epoch_seconds(item.get("end")) or begin
-            if not begin:
+            if not begin or not item.get("video_id"):
                 continue
             if min(end, ended + 600.0) - max(begin, started - 600.0) > 0:
                 picked.append(item)
@@ -1308,6 +1078,11 @@ class InputPlugin(Plugin):
 
             def resolve_class(self, class_id: str) -> dict[str, Any]:
                 return plugin._resolve_class(class_id)
+
+            def ensure_class_page(self, class_id: str) -> dict[str, Any]:
+                cls = plugin._resolve_class(class_id)
+                plugin._ensure_class_page(cls)
+                return cls
 
             def register_class_children(self, owner: str, provider: Any) -> None:
                 with plugin._class_lock:
@@ -1364,18 +1139,15 @@ class InputPlugin(Plugin):
             render=self._render_session_item,
             plugin_id=pid,
         )
+        ui.add_toolbox_item(
+            "session",
+            "input.queue",
+            "",
+            order=1,
+            render=self._render_queue_item,
+            plugin_id=pid,
+        )
 
-        ui.add_page(
-            "input:session",
-            "课次",
-            render=lambda: self._render_session(),
-            plugin_id=pid,
-        )
-        ui.register_page_factory(
-            "input:session:",
-            self._ensure_session_page,
-            plugin_id=pid,
-        )
         ui.add_page(
             "input:manual",
             "手动播放",
@@ -1387,6 +1159,7 @@ class InputPlugin(Plugin):
             ("input.refresh_courses", self._act_refresh_courses),
             ("input.open_class", self._act_open_class),
             ("input.start_processing", self._act_start_processing),
+            ("input.fill", self._act_fill),
             ("input.delete", self._act_delete),
             ("input.pause_processing", self._act_pause_processing),
             ("input.queue_pause", self._act_queue_pause),
@@ -1398,7 +1171,6 @@ class InputPlugin(Plugin):
             ("input.stop", self._act_stop),
             ("input.pause", self._act_pause),
             ("input.resume", self._act_resume),
-            ("input.complete", self._act_complete),
         ):
             ui.register_action(action_id, handler, plugin_id=pid)
 
@@ -1552,8 +1324,14 @@ class InputPlugin(Plugin):
             node_id = str(node.get("id", ""))
             if node.get("action"):
                 node["active"] = node_id == current
-                input_service = self._ctx.service("input") if self._ctx is not None else None
-                rows = input_service.class_children(node_id) if input_service is not None else []
+                input_service = (
+                    self._ctx.service("input") if self._ctx is not None else None
+                )
+                rows = (
+                    input_service.class_children(node_id)
+                    if input_service is not None
+                    else []
+                )
                 if rows:
                     node["children"] = list(node.get("children") or []) + rows
                 value = node["action"].get("value") or {}
@@ -1724,12 +1502,6 @@ class InputPlugin(Plugin):
             if standalone:
                 finished = False
                 job_state = JobState.RUNNING if self._processing else JobState.PAUSED
-            interrupted = (
-                not standalone
-                and job_state is None
-                and not finished
-                and self._interrupted_record(self._current_class_id) is not None
-            )
 
         if cls is None:
             return []
@@ -1738,8 +1510,6 @@ class InputPlugin(Plugin):
             state_label = _JOB_LABELS[job_state]
         elif finished:
             state_label = StatusLabel.FINISHED
-        elif interrupted:
-            state_label = StatusLabel.CANCELLED
         elif loading:
             state_label = StatusLabel.PREPARING
         else:
@@ -1752,59 +1522,33 @@ class InputPlugin(Plugin):
             JobState.DONE: "success",
             JobState.FAILED: "danger",
         }.get(
-            job_state,
-            "success"
-            if finished
-            else "warning"
-            if interrupted
-            else "primary"
-            if loading
-            else "secondary",
+            job_state, "success" if finished else "primary" if loading else "secondary"
         )
 
         details = []
-        if interrupted:
-            details.append("上次处理未完成，可从中断处继续")
         if error:
             details.append(error)
 
         buttons: list[dict[str, Any]] = []
         if standalone:
-            if self._processing:
-                buttons.extend(
-                    [
-                        {
-                            "label": "暂停处理",
-                            "action": "input.pause_processing",
-                            "class": "btn-solid theme-secondary",
-                        },
-                        {
-                            "label": "停止处理",
-                            "action": "input.stop",
-                            "class": "btn-solid theme-secondary",
-                        },
-                    ]
-                )
-            else:
-                buttons.extend(
-                    [
-                        {
-                            "label": "补完这节课",
-                            "action": "input.resume",
-                            "class": "btn-solid theme-primary",
-                        },
-                        {
-                            "label": "停止处理",
-                            "action": "input.stop",
-                            "class": "btn-solid theme-secondary",
-                        },
-                        {
-                            "label": "删除板书",
-                            "action": "input.delete",
-                            "class": "btn-solid theme-danger",
-                        },
-                    ]
-                )
+            buttons.extend(
+                [
+                    {
+                        "label": "暂停处理" if self._processing else "继续处理",
+                        "action": "input.pause_processing"
+                        if self._processing
+                        else "input.resume",
+                        "class": "btn-solid theme-secondary"
+                        if self._processing
+                        else "btn-solid theme-primary",
+                    },
+                    {
+                        "label": "停止处理",
+                        "action": "input.stop",
+                        "class": "btn-solid theme-secondary",
+                    },
+                ]
+            )
         elif job is not None and job_state == JobState.RUNNING:
             buttons.append(
                 {
@@ -1838,8 +1582,8 @@ class InputPlugin(Plugin):
         elif job is not None and job_state == JobState.PAUSED:
             buttons.append(
                 {
-                    "label": "补完这节课",
-                    "action": "input.complete",
+                    "label": "继续处理",
+                    "action": "input.start_processing",
                     "class": "btn-solid theme-primary",
                 }
             )
@@ -1850,35 +1594,26 @@ class InputPlugin(Plugin):
                     "class": "btn-solid theme-secondary",
                 }
             )
-            buttons.append(
-                {
-                    "label": "删除板书",
-                    "action": "input.delete",
-                    "class": "btn-solid theme-danger",
-                }
-            )
-        elif finished:
-            if self._class_has_missing(self._current_class_id):
+        elif (
+            finished
+            or (job is not None and job_state == JobState.FAILED)
+            or (
+                self._ctx.data_dir / "sessions" / str(cls["id"]) / "coverage.json"
+            ).is_file()
+        ):
+            if self._supports_fill(cls):
                 buttons.append(
                     {
-                        "label": "补完这节课",
-                        "action": "input.complete",
-                        "class": "btn-solid theme-primary",
+                        "label": "补录缺失内容",
+                        "action": "input.fill",
+                        "class": "btn-solid theme-secondary",
                     }
                 )
-            buttons.append(
-                {
-                    "label": "删除板书",
-                    "action": "input.delete",
-                    "class": "btn-solid theme-danger",
-                }
-            )
-        elif job is not None and job_state == JobState.FAILED:
-            if job.kind != SourceKind.LIVE:
+            if not finished and job is not None and job.session_id == "":
                 buttons.append(
                     {
-                        "label": "补完这节课",
-                        "action": "input.complete",
+                        "label": "开始处理",
+                        "action": "input.start_processing",
                         "class": "btn-solid theme-primary",
                     }
                 )
@@ -1892,19 +1627,12 @@ class InputPlugin(Plugin):
         else:
             buttons.append(
                 {
-                    "label": "补完这节课" if interrupted else "开始处理",
-                    "action": "input.complete" if interrupted else "input.start_processing",
+                    "label": "开始处理",
+                    "action": "input.start_processing",
                     "class": "btn-solid theme-primary",
                 }
             )
-            if interrupted and self._has_results(self._current_class_id):
-                buttons.append(
-                    {
-                        "label": "删除板书",
-                        "action": "input.delete",
-                        "class": "btn-solid theme-danger",
-                    }
-                )
+        open_class_value = escape(json.dumps({"id": cls["id"]}), quote=True)
         controls = "".join(
             f'<button type="button" class="{button["class"]}" '
             f'data-action="{button["action"]}" data-id="{escape(str(cls.get("id", "")), quote=True)}">{escape(button["label"])}</button>'
@@ -1913,43 +1641,28 @@ class InputPlugin(Plugin):
         detail_html = "".join(
             f'<p class="fg-2 mt-2 mb-0">{escape(detail)}</p>' for detail in details
         )
-        open_target = "input:session"
-        if self._current_class_id:
-            open_target = self._session_page_id(self._current_class_id)
-            self._ensure_session_page(open_target, cls=cls)
         return [
             {
                 "type": BlockType.HTML,
                 "html": f"""<section class="sidebar-section" aria-label="课次处理">
           <div class="d-flex align-items-center justify-content-between gap-2">
-            <h3 class="fs-md fw-semibold mb-0">课次处理</h3>
+            <h3 class="ui-title mb-0">课次处理</h3>
             <span class="badge theme-{state_theme}" role="status">{escape(state_label)}</span>
           </div>
           {detail_html}
           <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
-            <button type="button" class="btn-outline theme-primary" data-action="ui.open_page" data-value='{escape(json.dumps({"page_id": open_target}), quote=True)}'>打开课次</button>
+            <button type="button" class="btn-outline theme-primary" data-action="input.open_class" data-value="{open_class_value}">打开课次</button>
             {controls}
           </div>
         </section>""",
             }
         ]
 
-    def _queue_rows(self) -> tuple[list[dict[str, Any]], int, int]:
-        """Build unified queue/task rows with course name, time, total progress, status, and actions."""
+    def _render_queue_item(self) -> list[dict[str, Any]]:
+        """Right sidebar: the whole processing queue, independent of selection."""
 
         with self._class_lock:
             active = self._active_job
-            filling = (
-                self._processing
-                and active is None
-                and bool(self._fill_target or self._playback_class_id)
-            )
-            fill_title = str(
-                self._fill_course.get("course_name")
-                or self._ctx.streams.current.meta.get("title")
-                or "补录"
-            )
-            fill_time = str(self._fill_course.get("class_label") or "").strip()
             ordered: list[_Job] = []
             if active is not None:
                 ordered.append(active)
@@ -1961,35 +1674,9 @@ class InputPlugin(Plugin):
                     and job.state == JobState.QUEUED
                 ):
                     ordered.append(job)
-        if not ordered and not filling:
-            return [], 0, 0
+        if not ordered:
+            return []
         rows: list[dict[str, Any]] = []
-        if filling:
-            session = self._ctx.streams.current
-            rows.append(
-                {
-                    "id": f"fill:{self._fill_target or self._playback_class_id}",
-                    "title": fill_title,
-                    "detail": f"{fill_time} 补录缺失内容".strip(),
-                    "subtitle": _JOB_LABELS.get(JobState.RUNNING, "处理中"),
-                    "progress": (
-                        f"音频已读取 {_fmt_clock(session.audio.duration)}"
-                        f"，视频已读取 {_fmt_clock(session.video.duration)}"
-                    ),
-                    "theme": "primary",
-                    "state": TaskState.RUNNING,
-                    "started": self._processing_started,
-                    "actions": [
-                        {
-                            "action": "input.stop",
-                            "label": "终止",
-                            "icon": "x",
-                            "theme": "danger",
-                            "value": {},
-                        }
-                    ],
-                }
-            )
         for job in ordered:
             progress = ""
             state = _JOB_LABELS[job.state]
@@ -2018,9 +1705,8 @@ class InputPlugin(Plugin):
             actions.append(
                 {
                     "action": "input.queue_cancel",
-                    "label": "终止",
+                    "label": "取消",
                     "icon": "x",
-                    "theme": "danger",
                     "value": {"id": job.id},
                 }
             )
@@ -2038,25 +1724,13 @@ class InputPlugin(Plugin):
                     else "info"
                     if job.state == JobState.PREPARING
                     else "primary",
-                    "state": TaskState.PENDING
-                    if job.state == JobState.QUEUED
-                    else TaskState.RUNNING,
-                    "started": job.started if job is active else job.enqueued_at,
                     "actions": actions,
                 }
             )
         running = sum(
             job.state in {JobState.RUNNING, JobState.PREPARING} for job in ordered
-        ) + (1 if filling else 0)
+        )
         pending = sum(job.state == JobState.QUEUED for job in ordered)
-        return rows, running, pending
-
-    def _render_queue_item(self) -> list[dict[str, Any]]:
-        """Render the queue block (kept for compatibility; no longer mounted in sidebar)."""
-
-        rows, running, pending = self._queue_rows()
-        if not rows:
-            return []
         return [
             {
                 "type": BlockType.QUEUE,
@@ -2066,76 +1740,12 @@ class InputPlugin(Plugin):
             }
         ]
 
-    @staticmethod
-    def _session_page_id(class_id: str) -> str:
-        return f"input:session:{class_id}" if class_id else "input:session"
-
-    def _class_for(self, class_id: str) -> dict[str, Any] | None:
-        if not class_id:
-            return None
+    def _render_session(self) -> list[dict[str, Any]]:
         with self._class_lock:
-            course = self._courses.get(class_id)
-            if course is not None and course.cls:
-                return dict(course.cls)
-            job = self._jobs.get(class_id)
-            if job is not None and job.cls:
-                return dict(job.cls)
-        if class_id == self._current_class_id and self._current_class:
-            return dict(self._current_class)
-        try:
-            return self._resolve_class(class_id)
-        except KeyError:
-            pass
-        meta = self._load_session_meta(class_id)
-        if meta:
-            return {
-                "id": class_id,
-                "kind": str(meta.get("kind") or SourceKind.RECORDING),
-                "course": str(meta.get("course_id") or ""),
-                "name": str(meta.get("course_name") or ""),
-                "label": str(meta.get("class_label") or meta.get("title") or ""),
-            }
-        return None
-
-    def _ensure_session_page(
-        self, page_id: str, *, cls: dict[str, Any] | None = None
-    ) -> bool:
-        if not page_id.startswith("input:session:"):
-            return False
-        class_id = page_id.removeprefix("input:session:")
-        if not class_id:
-            return False
-        resolved = cls or self._class_for(class_id) or {}
-        name = str(resolved.get("name") or "").strip()
-        label = str(resolved.get("label") or "").strip()
-        title = f"{name} {label}".strip() or "课次"
-        if self._ctx.ui.has_page(page_id):
-            self._ctx.ui.set_page_title(page_id, title)
-            return True
-        self._ctx.ui.add_page(
-            page_id,
-            title,
-            render=lambda cid=class_id: self._render_session(cid),
-            plugin_id=self.id,
-        )
-        return True
-
-    def _render_session(self, class_id: str | None = None) -> list[dict[str, Any]]:
-        target_id = class_id if class_id is not None else self._current_class_id
-        resolved_cls = self._class_for(target_id) if class_id is not None else None
-        with self._class_lock:
-            cls = (
-                resolved_cls
-                if resolved_cls is not None
-                else (dict(self._current_class) if self._current_class and not class_id else None)
-            )
-            job = (
-                self._job_for_locked(target_id)
-                if class_id is not None
-                else self._selected_job_locked()
-            )
+            cls = dict(self._current_class) if self._current_class else None
+            job = self._selected_job_locked()
             active = job is not None and self._active_job is job
-            course = self._courses.get(target_id) or _Course(cls or {})
+            course = self._courses.get(self._current_class_id) or _Course(cls or {})
             index = job.input_part_index if job is not None else 0
             streams = dict(job.streams if job is not None else course.streams)
             loading = job.streams_loading if job is not None else course.streams_loading
@@ -2145,7 +1755,7 @@ class InputPlugin(Plugin):
             session_meta = dict(
                 job.session_meta if job is not None else course.session_meta
             )
-            standalone = target_id in {
+            standalone = self._current_class_id in {
                 self._fill_target,
                 self._playback_class_id,
             }
@@ -2184,14 +1794,6 @@ class InputPlugin(Plugin):
                 if job is not None
                 else float(session_meta.get("total_media_seconds") or 0.0)
             )
-            if standalone:
-                # Gap-fill replays local media files: the download bar is
-                # already done and the media span lives in coverage/probed
-                # files, not in the fill session's own meta.
-                if not download or download.get("status") != DownloadState.DONE:
-                    download = {"status": DownloadState.DONE}
-                if total <= 0 and session_id:
-                    total = self._media_seconds(session_id, session_meta)
 
         if cls is None:
             return [
@@ -2205,9 +1807,14 @@ class InputPlugin(Plugin):
         live = cls.get("kind") == SourceKind.LIVE
         title = str(cls.get("label", "") or cls.get("name", "") or "课次")
         name = str(cls.get("name", "") or "")
-        heading = f"### {name} {title}" if name else f"### {title}"
+        heading = f"{name} {title}" if name else title
         heading += "  直播" if live else "  录播"
-        blocks: list[dict[str, Any]] = [{"type": BlockType.MARKDOWN, "text": heading}]
+        blocks: list[dict[str, Any]] = [
+            {
+                "type": BlockType.HTML,
+                "html": f'<h3 class="ui-title mb-0">{escape(heading)}</h3>',
+            }
+        ]
 
         if job is not None and job_state == JobState.QUEUED and not active:
             with self._class_lock:
@@ -2252,7 +1859,7 @@ class InputPlugin(Plugin):
                     job=job,
                     active=active,
                     total=total,
-                    progress_only=True,
+                    progress_only=not session_meta.get("fill_for"),
                 )
             )
         else:
@@ -2377,11 +1984,6 @@ class InputPlugin(Plugin):
         total_seconds = float(total or meta.get("total_media_seconds") or 0.0)
         live = progress_only and total_seconds <= 0
         estimated = False
-        if total_seconds <= 0 and not live and session_id:
-            resolved = self._media_seconds(session_id, meta)
-            if resolved > 0:
-                total_seconds = resolved
-                self._persist_total_media_seconds(session_id, resolved)
         if total_seconds <= 0 and job is not None:
             durations = []
             for part in job.cls.get("recording_parts", []):
@@ -2401,15 +2003,11 @@ class InputPlugin(Plugin):
                 hub.text_progress(session_id, stream) if session is not None else None
             )
             cursor = progress.before if progress is not None else 0.0
-            if coverage is not None:
-                # Persisted coverage always counts: a gap-fill pass replays
-                # media whose earlier ranges were already processed, and the
-                # live consumer cursor alone would drop the bar to the fill's
-                # local position.
-                ranges = coverage.coverage(kind).intervals
-                cursor = max(cursor, max((end for _, end in ranges), default=0.0))
             if active:
                 cursor = max(cursor, self._consumer_cursor(kind))
+            elif coverage is not None:
+                ranges = coverage.coverage(kind).intervals
+                cursor = max(cursor, max((end for _, end in ranges), default=0.0))
             cursors[kind] = cursor
         if live and session is not None:
             stt = self._ctx.service("stt")
@@ -2489,9 +2087,7 @@ class InputPlugin(Plugin):
                 indeterminate = False
             elif size:
                 # Every part reported its size: show the whole class.
-                download_label = (
-                    f"下载进度 {_fmt_size(received)} / {_fmt_size(size)}"
-                )
+                download_label = f"下载进度 {_fmt_size(received)} / {_fmt_size(size)}"
                 download_value = min(1.0, received / size)
                 indeterminate = False
             else:
@@ -2503,7 +2099,9 @@ class InputPlugin(Plugin):
                 )
                 amount = f"{_fmt_size(part_received)} / {_fmt_size(part_total) if part_total else '获取大小中'}"
                 download_label = f"{prefix} {amount}"
-                download_value = min(1.0, part_received / part_total) if part_total else 0.0
+                download_value = (
+                    min(1.0, part_received / part_total) if part_total else 0.0
+                )
                 indeterminate = bool(part_received and not part_total)
             block = {
                 "type": BlockType.PROGRESS,
@@ -2547,9 +2145,7 @@ class InputPlugin(Plugin):
         if notes:
             messages = []
             if notes.get("error"):
-                messages.append(
-                    f"笔记生成失败：{notes['error']}．删除笔记后可重新生成．"
-                )
+                messages.append(f"笔记生成失败：{notes['error']}")
             for error in notes.get("errors", []):
                 message = str(error.get("error") or error.get("message") or "")
                 if not message or message == notes.get("error"):
@@ -2609,6 +2205,35 @@ class InputPlugin(Plugin):
         self._ensure_tree(force=True)
         return {"ok": True, "message": "正在刷新课程"}
 
+    @staticmethod
+    def _class_page_id(class_id: str) -> str:
+        return f"input:session:{class_id}"
+
+    def _ensure_class_page(self, cls: dict[str, Any]) -> str:
+        class_id = str(cls["id"])
+        page_id = self._class_page_id(class_id)
+        title = " · ".join(
+            dict.fromkeys(str(cls[key]) for key in ("name", "label") if cls.get(key))
+        )
+        ui = self._ctx.ui
+        with self._class_lock:
+            if not ui.has_page(page_id):
+                ui.add_page(
+                    page_id,
+                    title or class_id,
+                    render=self._render_session,
+                    plugin_id=self.id,
+                )
+        return page_id
+
+    def _open_class_page(self, cls: dict[str, Any]) -> str:
+        page_id = self._ensure_class_page(cls)
+        navigation = current_navigation()
+        navigation.class_id = str(cls["id"])
+        navigation.class_meta = cls
+        self._ctx.ui.open_page(page_id)
+        return page_id
+
     def _act_open_class(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Change request navigation without changing the processing engine."""
 
@@ -2641,18 +2266,14 @@ class InputPlugin(Plugin):
                 "course": str(payload.get("course", "")),
                 "name": str(payload.get("name", "")),
                 "label": str(payload.get("label", "")),
+                "class_begin": str(payload.get("class_begin") or ""),
+                "class_end": str(payload.get("class_end") or ""),
                 "videos": videos,
                 "recording_parts": list(payload.get("recording_parts") or []),
                 "live_id": live_id,
             }
             self._remember_class(cls)
-        navigation = current_navigation()
-        navigation.class_id = class_id
-        navigation.class_meta = cls
-        page_id = self._session_page_id(class_id)
-        self._ensure_session_page(page_id, cls=cls)
-        self._ctx.ui.open_page(page_id)
-        return {"ok": True, "open_page": page_id}
+        return {"ok": True, "open_page": self._open_class_page(cls)}
 
     def _end_open_session(self, reason: str) -> None:
         hub = self._ctx.streams
@@ -2847,6 +2468,7 @@ class InputPlugin(Plugin):
         live = job.kind == SourceKind.LIVE
         label = job.label
         videos = cls.get("videos") or []
+        parts = cls.get("recording_parts") or ()
         spec = SourceSpec(
             kind=SourceKind.LIVE if live else SourceKind.RECORDING,
             url=url,
@@ -2857,6 +2479,13 @@ class InputPlugin(Plugin):
             download=not live and not url.startswith(("file://", "/")),
             audio_buffer_limit=self._buffer_limit(MediaKind.AUDIO),
             video_buffer_limit=self._buffer_limit(MediaKind.VIDEO) if not live else 0.0,
+            meta={
+                "recording_ids": list(videos),
+                "class_begin": cls.get("class_begin")
+                or (parts[0].get("begin", "") if parts else ""),
+                "class_end": cls.get("class_end")
+                or (parts[-1].get("end", "") if parts else ""),
+            },
             course={
                 "class_id": job.id,
                 "course_id": str(cls.get("course", "")),
@@ -2866,15 +2495,6 @@ class InputPlugin(Plugin):
                 "live_id": str(cls.get("live_id", "")),
             },
         )
-        if live and not continue_session:
-            # Resuming a class whose earlier session ended mid-processing:
-            # keep the original wall-clock start and skip the elapsed span so
-            # new media lands on the same timeline as persisted results.
-            record = self._interrupted_record(job.id)
-            if record is not None and record.get("started_at"):
-                offset = max(0.0, time.time() - float(record["started_at"]))
-                spec.meta["media_offset"] = offset
-                spec.meta["resume_started_at"] = float(record["started_at"])
         if not live:
             recording_parts = {
                 str(part.get("video_id")): part
@@ -2929,10 +2549,6 @@ class InputPlugin(Plugin):
                     if job.total_seconds:
                         session.meta["total_media_seconds"] = job.total_seconds
                     job.session_meta = dict(session.meta)
-                if job.total_seconds:
-                    self._persist_total_media_seconds(
-                        session.session_id, job.total_seconds
-                    )
             except Exception as exc:  # noqa: BLE001 - surface startup failures
                 self._ctx.events.emit(
                     "input.error",
@@ -3030,17 +2646,7 @@ class InputPlugin(Plugin):
                 record = {"session_id": sid, "meta": {}}
             record["ended_at"] = 0
             meta = record.get("meta") or {}
-            for key in (
-                "processing_cancelled",
-                "input_failed",
-                "total_media_seconds",
-                "media_parts",
-                "media_path",
-                "media_name",
-                "video_id",
-                "download_progress",
-                "mode",
-            ):
+            for key in ("processing_cancelled", "input_failed"):
                 meta.pop(key, None)
             record["meta"] = meta
             temporary = path.with_suffix(".tmp")
@@ -3057,6 +2663,40 @@ class InputPlugin(Plugin):
             self._courses[sid] = _Course(cls=dict(cls))
         self._jobs_changed("input.results.deleted")
         return {"ok": True, "message": "已删除板书"}
+
+    @staticmethod
+    def _supports_fill(cls):
+        return bool(cls.get("course")) and cls.get("kind") in (
+            SourceKind.LIVE,
+            SourceKind.RECORDING,
+        )
+
+    def _act_fill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        cls = self._class_from_payload(payload)
+        if not cls or not self._supports_fill(cls):
+            return {"ok": False, "message": "该课次没有可补录的来源．"}
+        sid = str(cls["id"])
+        if self._ctx.ui.has_action("notes.fill_again"):
+            result = self._ctx.ui.dispatch_action(
+                "notes.fill_again", {"session_id": sid}
+            )
+            return {"ok": result.ok, "message": result.message, "refresh": True}
+
+        def fill():
+            try:
+                if self._fill_gaps(sid):
+                    return
+                message = "未能补录．请检查录播地址和处理状态．"
+            except InputError as exc:
+                message = str(exc)
+            with self._class_lock:
+                course = self._courses.get(sid)
+                if course is not None:
+                    course.error = message
+            self._ctx.ui.refresh("input.fill")
+
+        threading.Thread(target=fill, name=f"input-fill-{sid}", daemon=True).start()
+        return {"ok": True, "message": "正在查询录播．"}
 
     def _act_start_processing(self, payload: dict[str, Any]) -> dict[str, Any]:
         resume = False
@@ -3211,6 +2851,8 @@ class InputPlugin(Plugin):
         job = self._job_from_payload(payload)
         if job is None:
             return {"ok": False, "message": "任务记录已清理"}
+        if job.session_id and self._supports_fill(job.cls):
+            return self._act_fill({"id": job.id})
         return self._act_start_processing({"id": job.id})
 
     def _act_queue_clear(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -3229,11 +2871,6 @@ class InputPlugin(Plugin):
         service = self._ctx.service("stt")
         return bool(service is not None and service.enabled())
 
-    def _vlm_enabled(self) -> bool:
-        service = self._ctx.service("vlm")
-        enabled = getattr(service, "enabled", None)
-        return True if not callable(enabled) else bool(enabled())
-
     def _buffer_limit(self, kind: MediaKind) -> float:
         """Return the buffer limit published by registered media consumers."""
 
@@ -3249,28 +2886,34 @@ class InputPlugin(Plugin):
     def _continue_fill(self, recording: dict[str, Any]) -> None:
         """Start the next recording part of a gap-fill pass."""
 
-        if self._start_fill_part(recording, continue_session=True):
-            return
-        while self._fill_queue:
-            if self._start_fill_part(self._fill_queue.pop(0), continue_session=True):
-                return
-        self._end_fill_or_playback()
+        sid = self._fill_target
+        if not self._start_fill_part(recording, continue_session=True):
+            self._end_fill_or_playback(failed_fill=sid)
 
-    def _end_fill_or_playback(self) -> None:
+    def _end_fill_or_playback(self, *, failed_fill: str | None = None) -> None:
         with self._class_lock:
-            self._processing = False
+            if failed_fill is not None and self._fill_target != failed_fill:
+                return
             class_id = self._fill_target or self._playback_class_id
+            if not class_id:
+                return
+            session = self._ctx.streams.current
+            if failed_fill and session.session_id == class_id:
+                session.meta["input_failed"] = True
+            self._processing = False
             course = self._courses.get(class_id)
-            if course is not None:
-                session = self._ctx.streams.current
-                course.finished = True
-                course.session_id = session.session_id
+            if course is not None and session.session_id == class_id:
+                course.finished = not session.meta.get("input_failed")
+                course.session_id = class_id
                 course.session_meta = dict(session.meta)
+            self._sources.stop()
+            if session.session_id == class_id:
+                self._end_open_session(
+                    "processing failed" if failed_fill else "playback finished"
+                )
             self._playback_class_id = ""
             self._fill_queue = []
             self._fill_target = ""
-        self._sources.stop()
-        self._end_open_session("playback finished")
         self._prune_media()
         self._ctx.ui.refresh("input.finished")
         self._dispatch_jobs()
@@ -3298,43 +2941,6 @@ class InputPlugin(Plugin):
             session = self._ctx.streams.get_session(job.session_id)
             if session is not None and total:
                 session.meta["total_media_seconds"] = total
-        if total and job.session_id:
-            self._persist_total_media_seconds(job.session_id, total)
-
-    def _persist_total_media_seconds(self, sid: str, total: float) -> None:
-        if not sid or total <= 0:
-            return
-        session = self._ctx.streams.get_session(sid)
-        if session is not None:
-            session.meta["total_media_seconds"] = total
-        with self._class_lock:
-            course = self._courses.get(sid)
-            if course is not None:
-                course.session_meta["total_media_seconds"] = total
-        path = self._session_meta_path(sid)
-        if not path.exists():
-            return
-        try:
-            data = json.loads(path.read_text("utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
-        meta = data.get("meta")
-        if not isinstance(meta, dict):
-            meta = {}
-            data["meta"] = meta
-        if float(meta.get("total_media_seconds") or 0.0) == total:
-            return
-        meta["total_media_seconds"] = total
-        temporary = path.with_suffix(".tmp")
-        try:
-            temporary.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), "utf-8"
-            )
-            temporary.replace(path)
-        except OSError:
-            pass
 
     def _act_pause_processing(self, payload: dict[str, Any]) -> dict[str, Any]:
         job = self._job_from_payload(payload)
@@ -3351,9 +2957,12 @@ class InputPlugin(Plugin):
                 self._playback_class_id,
             }:
                 return {"ok": True, "message": "当前没有处理任务"}
-            kind = self._ctx.streams.current.meta.get("kind")
+            live = (
+                not self._fill_target
+                and self._ctx.streams.current.meta.get("kind") == SourceKind.LIVE
+            )
             self._processing = False
-        if kind == SourceKind.LIVE:
+        if live:
             # A live stream cannot be paused: stop our ingestion and resume at
             # the live edge later.
             with self._class_lock:
@@ -3535,12 +3144,7 @@ class InputPlugin(Plugin):
             }
             course = _Course(cls=cls, streams={StreamView.MAIN: url})
             self._courses[class_id] = course
-        navigation = current_navigation()
-        navigation.class_id = class_id
-        navigation.class_meta = dict(cls)
-        page_id = self._session_page_id(class_id)
-        self._ensure_session_page(page_id, cls=dict(cls))
-        self._ctx.ui.open_page(page_id)
+        page_id = self._open_class_page(cls)
 
         def _run() -> None:
             try:
@@ -3614,202 +3218,6 @@ class InputPlugin(Plugin):
             self._processing = True
         self._sources.resume()
         return {"ok": True, "message": "已继续"}
-
-    # ------------------------------------------------------------------
-    # One-shot "finish everything missing" action
-    # ------------------------------------------------------------------
-
-    def _media_seconds(self, sid: str, meta: dict[str, Any]) -> float:
-        """Total class media span in seconds (session timeline).
-
-        Sources, best first: persisted ``media_parts`` offsets + durations,
-        then locally downloaded files under ``sessions/<id>/media`` (probed —
-        the only reliable source after a restart), then the in-memory
-        session's consumed audio seconds.
-        """
-        total = float(meta.get("total_media_seconds") or 0.0)
-        end = total
-        for part in meta.get("media_parts") or []:
-            try:
-                end = max(end, float(part.get("offset") or 0.0) + float(part.get("duration") or 0.0))
-            except (TypeError, ValueError):
-                continue
-        if end > 0:
-            return end
-        media_dir = self._ctx.data_dir / "sessions" / sid / "media"
-        probed = 0.0
-        if media_dir.is_dir():
-            for path in sorted(media_dir.iterdir()):
-                if not path.is_file() or path.suffix == ".part":
-                    continue
-                try:
-                    probed += probe_duration(str(path))
-                except OSError:
-                    continue
-        if probed > 0:
-            return probed
-        try:
-            for info in self._ctx.streams.list_sessions():
-                if info.session_id == sid:
-                    return float(info.audio_seconds or 0.0)
-        except Exception:  # noqa: BLE001 - best effort
-            pass
-        return 0.0
-
-    def _unresolved_visual_errors(self, sid: str) -> list[tuple[float, float]]:
-        """Return VLM error windows in ``visual.jsonl`` not yet covered."""
-        if not sid or not self._vlm_enabled():
-            return []
-        path = self._ctx.data_dir / "sessions" / sid / "visual.jsonl"
-        if not path.is_file():
-            return []
-        try:
-            video_cov = CoverageStore(self._ctx.data_dir, sid).coverage(MediaKind.VIDEO)
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return []
-        unresolved: list[tuple[float, float]] = []
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict) or not row.get("error"):
-                continue
-            start, end = row.get("start"), row.get("end")
-            if start is None or end is None:
-                continue
-            try:
-                lo, hi = float(start), float(end)
-            except (TypeError, ValueError):
-                continue
-            if hi > lo and not video_cov.covers(lo, hi):
-                unresolved.append((lo, hi))
-        return unresolved
-
-    def _uncovered_seconds(self, sid: str, meta: dict[str, Any]) -> float:
-        """Seconds of class media not yet processed by STT or failed in VLM.
-
-        Audio coverage is the completeness signal for STT (contiguous); VLM
-        samples sparse windows and records failed windows in ``visual.jsonl``
-        without marking video coverage until a later pass succeeds.
-        """
-        visual_missing = sum(
-            max(0.0, hi - lo) for lo, hi in self._unresolved_visual_errors(sid)
-        )
-        total = self._media_seconds(sid, meta)
-        if total <= 0:
-            return float(visual_missing)
-        try:
-            coverage = CoverageStore(self._ctx.data_dir, sid)
-            audio_missing = sum(
-                max(0.0, high - low)
-                for low, high in coverage.gaps(MediaKind.AUDIO, 0.0, total)
-            )
-            return float(audio_missing + visual_missing)
-        except Exception:  # noqa: BLE001 - coverage is best effort
-            return float(visual_missing)
-
-    def _class_has_missing(self, sid: str) -> bool:
-        """True when a finished class still has uncovered media or notes."""
-        record = self._session_record(sid)
-        meta = dict(record.get("meta") or {}) if record else {}
-        if meta and self._uncovered_seconds(sid, meta) > 1.0:
-            return True
-        notes = self._gap_fill_notes or self._ctx.service("notes")
-        status_fn = getattr(notes, "status", None) if notes is not None else None
-        if not callable(status_fn):
-            return True  # cannot verify: let the click decide
-        try:
-            status = status_fn(sid)
-        except Exception:  # noqa: BLE001
-            return True
-        if not isinstance(status, dict):
-            return True  # cannot verify: let the click decide
-        phase = str(status.get("phase") or "")
-        generation = str(status.get("generation_state") or "")
-        return phase not in ("", "published") or generation == "generating"
-
-    def _act_complete(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Finish everything unfinished for a class, in one step.
-
-        Order matters: input first (paused/interrupted jobs), then media gap
-        fill (replays uncovered ranges), then notes — so notes finalize only
-        after every source of material has been drained.
-        """
-        try:
-            cls = self._class_from_payload(payload)
-        except KeyError:
-            return {"ok": False, "message": "未选择课次"}
-        if cls is None:
-            return {"ok": False, "message": "未选择课次"}
-        sid = str(cls.get("id", ""))
-        notes = self._gap_fill_notes or self._ctx.service("notes")
-        started: list[str] = []
-
-        # 1) Resume unfinished input work (paused or interrupted jobs).
-        job = None
-        with self._class_lock:
-            job = self._jobs.get(sid)
-            if job is not None and job.state in {JobState.PAUSED, JobState.FAILED}:
-                job.error = ""
-                self._last_error = ""
-                course = self._courses.get(sid)
-                if course is not None:
-                    course.error = ""
-                if self._active_job is job:
-                    job.state = JobState.RUNNING
-                    self._processing = True
-                else:
-                    job.state = JobState.QUEUED
-                    if job.id not in self._queue:
-                        self._queue.insert(0, job.id)
-        if job is not None and job.state == JobState.RUNNING and self._active_job is job:
-            self._sources.resume()
-            self._jobs_changed("input.class.resumed")
-            started.append("继续处理")
-            self._kick_notes(notes, sid, started)
-            return {"ok": True, "refresh": True, "message": "；".join(started)}
-        if job is not None and job.state == JobState.QUEUED:
-            self._dispatch_jobs()
-            started.append("处理排队")
-
-        # 2) Interrupted session without a live job: enqueue it for resume.
-        record = self._interrupted_record(sid)
-        if job is None and record is not None:
-            self._act_start_processing(payload)
-            started.append("续跑处理")
-            self._kick_notes(notes, sid, started)
-            return {"ok": True, "refresh": True, "message": "；".join(started)}
-
-        # 3) Media coverage gaps: replay uncovered ranges synchronously so the
-        # fill session opens before notes can finalize on a shorter timeline.
-        meta = dict(record.get("meta") or {}) if record else dict(
-            (self._session_record(sid) or {}).get("meta") or {}
-        )
-        if meta and self._uncovered_seconds(sid, meta) > 1.0:
-            if self._fill_gaps(sid):
-                started.append("补录缺失内容")
-            else:
-                _log.info("complete: no fillable media gaps for %s", sid)
-
-        # 4) Notes: revive or start whatever is still unfinished.
-        self._kick_notes(notes, sid, started)
-        if not started:
-            return {"ok": True, "refresh": True, "message": "这节课没有未完成的内容"}
-        return {"ok": True, "refresh": True, "message": "；".join(started)}
-
-    def _kick_notes(self, notes: Any, sid: str, started: list[str]) -> None:
-        """Start or resume note generation; no-op when notes are up to date."""
-        if notes is None:
-            return
-        try:
-            if notes.start(sid):
-                started.append("补完笔记")
-        except Exception as exc:  # noqa: BLE001 - notes must not block input
-            _log.info("complete: notes start failed for %s (%s)", sid, exc)
 
 
 # ---------------------------------------------------------------------------

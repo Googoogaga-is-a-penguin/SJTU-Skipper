@@ -351,6 +351,7 @@
         if (version !== state.navigationVersion) return;
         if (JSON.stringify(navigationFromUrl()) !== JSON.stringify(navigation)) return;
         if (navigationVersion === null && state.navigationPending) return;
+        syncNavigation(ui.navigation, HISTORY_MODE.REPLACE);
         const previousPage = state.ui?.active_page;
         state.ui = ui;
         state.lastLoad = Date.now();
@@ -407,6 +408,7 @@
           }),
         HISTORY_MODE.REPLACE,
       );
+      scrollToFragment(location.hash, $("#page-content"));
     } catch (err) {
       toast(`加载状态失败：${err.message}`, TOAST_KIND.ERR);
     }
@@ -489,7 +491,7 @@
     const details =
       existing ||
       el("details", { class: "disclosure" }, [
-        el("summary"),
+        el("summary", { class: "ui-title mb-0" }),
         el("div", { class: "disclosure-body" }),
       ]);
     if (!existing) details.open = Boolean(block.open);
@@ -566,7 +568,7 @@
         if (sharedEditor) {
           const button = el("button", {
             type: "button",
-            class: "btn-text btn-icon theme-secondary btn-sm",
+            class: "btn-solid btn-icon theme-secondary btn-sm",
             "aria-label": `编辑 ${rowObj.title || rowObj.model || rowObj.role || key}`,
             title: `编辑 ${rowObj.title || rowObj.model || rowObj.role || key}`,
             "aria-pressed": String(key === selectedKey),
@@ -588,7 +590,13 @@
           const baseClass = action.class || "btn-solid theme-secondary btn-sm";
           const btnClass =
             action.icon && !baseClass.includes("btn-icon") ? `${baseClass} btn-icon` : baseClass;
-          const button = actionButton(action.label || "执行", action.action, value, btnClass);
+          const button = actionButton(
+            action.label || "执行",
+            action.action,
+            value,
+            btnClass,
+            Boolean(action.disabled),
+          );
           if (action.icon) {
             const label = `${action.label || "执行"} ${rowObj.model || rowObj.title || key}`;
             button.setAttribute("aria-label", label);
@@ -814,7 +822,7 @@
       }
       const [head, body, actions] = card.children;
       head.replaceChildren();
-      if (item.title) head.appendChild(el("h3", { class: "h5 mb-1", text: item.title }));
+      if (item.title) head.appendChild(el("h3", { class: "ui-title mb-1", text: item.title }));
       if (item.subtitle)
         head.appendChild(el("p", { class: "small fg-2 mb-0", text: item.subtitle }));
       if (item.meta) {
@@ -860,16 +868,21 @@
     const submitSpec = block.submit || {};
     const action = block.action || submitSpec.action || "";
     const form = el("form", { class: "settings-form" });
-    if (block.title)
-      form.appendChild(el("h3", { class: "settings-form-title", text: block.title }));
+    if (block.title) form.appendChild(el("h3", { class: "ui-title mb-0", text: block.title }));
     if (block.description)
       form.appendChild(el("p", { class: "form-description", text: block.description }));
     const sections = new Map();
     const sectionFor = (name = "") => {
       if (!sections.has(name)) {
-        const section = el("fieldset", { class: "form-section" });
-        if (name) section.appendChild(el("legend", { text: name }));
-        form.appendChild(section);
+        const card = el("div", { class: "form-section" });
+        let section = card;
+        if (name) {
+          section = el("fieldset", { class: "form-section-fields" }, [
+            el("legend", { class: "ui-title", text: name }),
+          ]);
+          card.appendChild(section);
+        }
+        form.appendChild(card);
         sections.set(name, section);
       }
       return sections.get(name);
@@ -895,7 +908,11 @@
       }
       const id = `f-${Math.random().toString(36).slice(2)}`;
       const fieldName = field.name || field.key;
-      const label = el("label", { for: id, text: field.label || fieldName });
+      const label = el("label", {
+        class: "ui-title mb-0",
+        for: id,
+        text: field.label || fieldName,
+      });
       row.appendChild(label);
       if (field.type === SETTING_TYPE.ACTION || field.input === FIELD_INPUT.BUTTON) {
         const button = actionButton(
@@ -1151,7 +1168,7 @@
       }
       if (schema["x-hidden"]) return { node: null, read: () => value };
       const box = el("fieldset", { class: "schema-field", dataset: { path } });
-      const legend = el("legend", { text: schema.title || title });
+      const legend = el("legend", { class: "ui-title mb-0", text: schema.title || title });
       box.appendChild(legend);
       const body = el("fieldset", { class: "schema-field-body" });
       const booleanField = schema.type === "boolean";
@@ -1159,7 +1176,7 @@
       box.classList.toggle("schema-scalar", !grouped);
       if (optional && grouped) {
         const details = el("details", { class: "disclosure", dataset: { path } }, [
-          el("summary", { text: schema.title || title }),
+          el("summary", { class: "ui-title mb-0", text: schema.title || title }),
         ]);
         details.open = disclosureStates.get(path) || false;
         const content = el("div", { class: "disclosure-body" });
@@ -1179,7 +1196,10 @@
           holder.hidden = !enabled.checked;
         };
         content.append(
-          el("label", { class: "schema-option" }, [enabled, document.createTextNode("启用")]),
+          el("label", { class: "schema-option ui-title" }, [
+            enabled,
+            document.createTextNode("启用"),
+          ]),
           holder,
         );
         details.appendChild(content);
@@ -1204,7 +1224,7 @@
       if (optional && !booleanField) {
         omitted = el("input", { type: "checkbox", class: "check" });
         omitted.checked = grouped ? value !== undefined : value === undefined;
-        const label = el("label", { class: "schema-option" }, [
+        const label = el("label", { class: "schema-option ui-title" }, [
           omitted,
           document.createTextNode(grouped ? "启用" : "使用默认值"),
         ]);
@@ -1314,7 +1334,10 @@
           if (!Object.hasOwn(properties, key)) addEntry(key, entryValue);
         if (schema.additionalProperties !== false || rows.length) {
           body.append(
-            el("h4", { class: "fs-md", text: Object.keys(properties).length ? "扩展参数" : title }),
+            el("h4", {
+              class: "ui-title",
+              text: Object.keys(properties).length ? "扩展参数" : title,
+            }),
             list,
           );
           body.appendChild(localButton("添加参数", () => addEntry("", seed(additional))));
@@ -1455,8 +1478,7 @@
           omitted && (grouped ? !omitted.checked : omitted.checked) ? undefined : read(),
       };
     };
-    if (block.title)
-      form.appendChild(el("h3", { class: "settings-form-title", text: block.title }));
+    if (block.title) form.appendChild(el("h3", { class: "ui-title mb-0", text: block.title }));
     if (block.description)
       form.appendChild(el("p", { class: "form-description", text: block.description }));
     const editor = field(rootSchema, block.value, block.title || "配置", false, "");
@@ -1625,20 +1647,7 @@
             data.show(id);
             return;
           }
-          try {
-            await changeNavigation(() =>
-              api("/api/ui/navigate", {
-                method: "POST",
-                body: JSON.stringify({
-                  ...navigationFromUrl(),
-                  page: meta.page_id,
-                  doc: meta.doc_key,
-                }),
-              }),
-            );
-          } catch (err) {
-            toast(`打开页面失败：${err.message}`, TOAST_KIND.ERR);
-          }
+          await navigateDocument(meta.page_id, meta.doc_key);
         });
         button.addEventListener("keydown", (event) => {
           const vertical = data.bar.getAttribute("aria-orientation") === "vertical";
@@ -1799,7 +1808,7 @@
       const pane = el("div", { class: "card player-pane min-w-0" });
       pane.appendChild(
         el("div", {
-          class: "card-header",
+          class: "card-header ui-title mb-0",
           text: source.label || source.key || "",
         }),
       );
@@ -1837,7 +1846,7 @@
 
     if (block.screen_missing) {
       const emptyPane = el("div", { class: "card player-pane min-w-0" }, [
-        el("div", { class: "card-header", text: "屏幕画面" }),
+        el("div", { class: "card-header ui-title mb-0", text: "屏幕画面" }),
         el("div", { class: "player-stage-empty", text: "该课次没有屏幕流" }),
       ]);
       grid.appendChild(emptyPane);
@@ -1878,7 +1887,7 @@
       postAction(block.action, { enabled: input.checked });
     });
     const content = el("div", { class: "form-field-content" }, [
-      el("label", { for: id, text: block.label || "" }),
+      el("label", { class: "ui-title mb-0", for: id, text: block.label || "" }),
       block.hint ? el("small", { class: "form-text", text: block.hint }) : null,
     ]);
     return el("div", { class: "block form-field" }, [
@@ -2186,12 +2195,17 @@
           if (
             !(node.contains(focused) && ["INPUT", "TEXTAREA", "SELECT"].includes(focused.tagName))
           ) {
+            const messages = node.querySelector(".conv-messages");
+            const top = messages?.scrollTop ?? 0;
+            const atEnd = !messages || messages.scrollHeight - messages.clientHeight - top <= 8;
             destroyPlayers(node);
             const replacement = renderBlock(block);
             if (replacement) {
               if (block.type === BLOCK_TYPE.FORM)
                 retainFormDraft(node.firstElementChild, replacement.firstElementChild);
               node.replaceWith(replacement);
+              const next = replacement.querySelector(".conv-messages");
+              if (next) next.scrollTop = atEnd ? next.scrollHeight : top;
               node = replacement;
             }
           } else deferred = true;
@@ -2216,6 +2230,10 @@
         destroyPlayers(node);
         node.remove();
       }
+    }
+    for (const node of wanted) {
+      const form = node.firstElementChild;
+      if (form?._resultPanel) syncFormFallback(form);
     }
     parent._deferred = deferred;
     return !deferred;
@@ -2246,7 +2264,7 @@
   const pageSurfaces = new Map();
 
   function agentDraft(view, target = view.target) {
-    const key = JSON.stringify([view.key, target]);
+    const key = JSON.stringify([view.key, view.sendToAgent ? target : null]);
     if (!agentDrafts.has(key))
       agentDrafts.set(key, {
         value: "",
@@ -2318,7 +2336,7 @@
   function updateAgentSend(view) {
     const pending = agentDraft(view).pending;
     view.send.disabled = pending;
-    view.send.textContent = pending ? "发送中…" : "发送";
+    view.send.textContent = pending ? "发送中…" : view.sendLabel;
   }
 
   async function sendAgentMessage(view) {
@@ -2327,19 +2345,20 @@
     const draft = agentDraft(view, target);
     if (draft.pending || draft.composing || !draft.value.trim()) return;
     const sessionId = view.targets.get(target)?.session_id;
-    if (!sessionId || !view.sendAction) {
+    if (!view.sendAction || (view.sendToAgent && !sessionId)) {
       toast("会话记录不可用", TOAST_KIND.ERR);
       return;
     }
     const message = draft.value;
     const revision = draft.revision;
     const action = view.sendAction;
-    const values = { ...view.sendValues, agent_session_id: sessionId, message };
+    const values = { ...view.sendValues, message };
+    if (view.sendToAgent) values.agent_session_id = sessionId;
     draft.pending = true;
     updateAgentSend(view);
     try {
       const result = await postAction(action, values, view.page, null, true);
-      if (view.target === target) saveAgentEditor(view);
+      if (!view.sendToAgent || view.target === target) saveAgentEditor(view);
       if (result?.ok && draft.revision === revision && draft.composing)
         draft.clearRevision = revision;
       if (result?.ok && draft.revision === revision && !draft.composing) {
@@ -2347,11 +2366,11 @@
         draft.start = draft.end = draft.top = draft.left = 0;
         draft.direction = "none";
         draft.revision += 1;
-        if (view.target === target) restoreAgentEditor(view);
+        if (!view.sendToAgent || view.target === target) restoreAgentEditor(view);
       }
     } finally {
       draft.pending = false;
-      if (view.target === target) updateAgentSend(view);
+      if (!view.sendToAgent || view.target === target) updateAgentSend(view);
       settleQaEditor(view);
     }
   }
@@ -2377,8 +2396,9 @@
   function disposeAgentView(key) {
     const view = agentViews.get(key);
     view?.dispose();
-    if (view)
+    if (view?.sendToAgent) {
       for (const target of view.targets.keys()) agentDrafts.delete(JSON.stringify([key, target]));
+    } else agentDrafts.delete(JSON.stringify([key, null]));
     agentViews.delete(key);
     agentSelections.delete(key);
   }
@@ -2526,12 +2546,12 @@
     const body = el("div", { class: "execution-body p-3" });
     if (block.kind === EXECUTION_BLOCK_KIND.TOOL) {
       body.append(
-        el("h4", { class: "h6", text: "Arguments" }),
+        el("h4", { class: "ui-title", text: "Arguments" }),
         el("pre", { text: executionText(block.arguments) || "Unavailable" }),
       );
       if (block.result !== undefined)
         body.append(
-          el("h4", { class: "h6", text: "Result" }),
+          el("h4", { class: "ui-title", text: "Result" }),
           el("pre", { text: executionText(block.result) }),
         );
     } else if (block.kind === EXECUTION_BLOCK_KIND.REVIEW) {
@@ -2631,7 +2651,6 @@
         role: "listbox",
         "aria-label": "选择会话",
       });
-      document.body.appendChild(menu);
       const metrics = el("div", {
         class: "d-flex flex-wrap justify-content-end ms-auto gap-2 small fg-2",
         "aria-label": "Execution metrics",
@@ -2644,27 +2663,26 @@
       const input = el("textarea", {
         class: "form-control flex-grow-1 min-w-0",
         rows: "2",
-        "aria-label": "发送给 Agent",
-        placeholder: "输入消息给 Agent（Shift+Enter 发送）",
       });
       const send = el("button", {
         type: FIELD_INPUT.BUTTON,
         class: "btn-solid theme-primary flex-shrink-0 text-nowrap",
-        text: "发送",
       });
       const composer = el(
         "div",
-        { class: "execution-composer d-flex align-items-end gap-2 flex-shrink-0" },
+        { class: "execution-composer align-items-end gap-2 flex-shrink-0" },
         [input, send],
       );
-      root.append(
-        el("div", { class: "agent-toolbar d-flex flex-wrap align-items-center gap-2" }, [
-          select,
-          metrics,
-        ]),
-        log,
-        composer,
-      );
+      if (!block.composer_only) document.body.appendChild(menu);
+      if (!block.composer_only)
+        root.append(
+          el("div", { class: "agent-toolbar flex-wrap align-items-center gap-2" }, [
+            select,
+            metrics,
+          ]),
+          log,
+        );
+      root.append(composer);
       view = {
         key,
         page: state.ui.active_page,
@@ -2683,31 +2701,32 @@
         agents: [],
         composer,
       };
-      const menuController = bindMenu(select, menu);
-      const close = () => menuController.hide();
-      view.close = close;
-      menu.addEventListener("click", (event) => {
-        const option = event.target.closest("[data-target]");
-        if (!option) return;
-        if (agentDraft(view).composing) {
-          view.deferredTarget = option.dataset.target;
-          close();
-          return;
-        }
-        agentSelections.set(key, option.dataset.target);
-        close();
-        showAgentExecution(view, key);
-        select.focus();
-      });
+      const menuController = block.composer_only ? null : bindMenu(select, menu);
+      view.close = () => menuController?.hide();
+      if (menuController) {
+        menu.addEventListener("click", (event) => {
+          const option = event.target.closest("[data-target]");
+          if (!option) return;
+          if (agentDraft(view).composing) {
+            view.deferredTarget = option.dataset.target;
+            view.close();
+            return;
+          }
+          agentSelections.set(key, option.dataset.target);
+          view.close();
+          showAgentExecution(view, key);
+          select.focus();
+        });
+        log.addEventListener("scroll", () => {
+          if (!view.updating) view.positions.set(view.target, executionPosition(view));
+        });
+      }
       view.dispose = () => {
-        menuController.dispose();
+        menuController?.dispose();
         menu.remove();
         root.remove();
         view.revision = (view.revision || 0) + 1;
       };
-      log.addEventListener("scroll", () => {
-        if (!view.updating) view.positions.set(view.target, executionPosition(view));
-      });
       for (const type of ["input", "select", "keyup", "scroll"])
         input.addEventListener(type, () => {
           if (type !== "scroll" || !view.editorRestoring) saveAgentEditor(view);
@@ -2766,8 +2785,18 @@
     }
     view.sendAction = block.send_action;
     view.sendValues = block.send_values || {};
-    // No channel means the run is closed: keep the log, hide the composer.
+    view.sendToAgent = block.send_to_agent !== false;
     view.composer.hidden = !view.sendAction;
+    view.input.setAttribute("aria-label", block.input_label || "发送给 Agent");
+    view.input.placeholder = block.input_label
+      ? `输入${block.input_label}`
+      : "输入消息给 Agent（Shift+Enter 发送）";
+    view.sendLabel = block.send_label || "发送";
+    if (block.composer_only) {
+      view.target = null;
+      updateAgentSend(view);
+      return view.root;
+    }
     view.agents = Array.isArray(block.agents) ? block.agents : [];
     const targets = new Map();
     view.agents.forEach((agent, index) => {
@@ -2787,10 +2816,12 @@
         view.labels.set(target, { base: label, number });
       }
     });
-    for (const [target, agent] of view.targets) {
-      const draft = agentDraft(view, target);
-      if (!targets.has(target) && (target === view.target || draft.value.length || draft.pending))
-        targets.set(target, { ...agent, closed: true });
+    if (view.sendToAgent) {
+      for (const [target, agent] of view.targets) {
+        const draft = agentDraft(view, target);
+        if (!targets.has(target) && (target === view.target || draft.value.length || draft.pending))
+          targets.set(target, { ...agent, closed: true });
+      }
     }
     if (!targets.size) targets.set("legacy:unavailable", {});
     view.targets = targets;
@@ -2800,7 +2831,7 @@
         label &&
         Array.from(view.labels.values()).filter((entry) => entry.base === label.base).length > 1;
       const text = label
-        ? `${label.base}${duplicates ? ` ${label.number}` : ""}${agent.role === EXECUTION_ROLE.REVIEWER ? (agent.review_passed ? "（已通过）" : "（未通过）") : ""}${agent.closed ? "（已关闭）" : ""}`
+        ? `${label.base}${duplicates ? ` ${label.number}` : ""}${agent.role === EXECUTION_ROLE.REVIEWER ? (agent.status === EXECUTION_BLOCK_STATUS.RUNNING ? "（审阅中）" : agent.review_passed ? "（已通过）" : "（未通过）") : ""}${agent.closed ? "（已关闭）" : ""}`
         : "查看会话";
       let option = view.options.get(value);
       if (!option) {
@@ -2820,6 +2851,10 @@
         option.remove();
         view.options.delete(value);
         agentDrafts.delete(JSON.stringify([key, value]));
+        if (!view.sendToAgent) {
+          view.labels.delete(value);
+          view.positions.delete(value);
+        }
       }
     }
     showAgentExecution(view, key);
@@ -2859,16 +2894,36 @@
         ? `${((100 * latest.context_tokens) / latest.context_window).toFixed(1)}%/${executionTokens(latest.context_window)}`
         : "unavailable";
     const seconds = (value) => (executionNumber(value) ? `${value.toFixed(1)}s` : "unavailable");
+    const main = view.agents[0];
+    select.parentElement.hidden = !view.sendToAgent && !main?.operation;
     metrics.replaceChildren(
-      ...[
-        `${latest.model || "unavailable"}:${latest.thinking || "unavailable"}`,
-        `上下文 ${context}`,
-        `LLM ${seconds(latest.llm_seconds)}`,
-        `工具调用 ${seconds(latest.tool_seconds)}`,
-        executionNumber(latest.tokens_per_second)
-          ? `${latest.tokens_per_second.toFixed(1)} tok/s`
-          : "tok/s unavailable",
-      ].map((text) => el("span", { class: "execution-metric", text })),
+      ...(main?.operation
+        ? [
+            el("span", {
+              class: "execution-metric",
+              role: "status",
+              text: `${main.operation} · ${
+                {
+                  running: "进行中",
+                  completed: "已完成",
+                  failed: STATUS_LABEL.FAILED,
+                  cancelled: STATUS_LABEL.CANCELLED,
+                }[main.status]
+              }`,
+            }),
+          ]
+        : []),
+      ...(view.sendToAgent || latest.model
+        ? [
+            `${latest.model || "unavailable"}:${latest.thinking || "unavailable"}`,
+            `上下文 ${context}`,
+            `LLM ${seconds(latest.llm_seconds)}`,
+            `工具调用 ${seconds(latest.tool_seconds)}`,
+            executionNumber(latest.tokens_per_second)
+              ? `${latest.tokens_per_second.toFixed(1)} tok/s`
+              : "tok/s unavailable",
+          ].map((text) => el("span", { class: "execution-metric", text }))
+        : []),
     );
     const rows = [];
     for (const agent of agents) {
@@ -2893,13 +2948,14 @@
         rows.push(cached.node);
       }
     }
-    if (!rows.length)
+    if (!rows.length && (view.sendToAgent || main?.status === EXECUTION_BLOCK_STATUS.RUNNING))
       rows.push(
         el("p", {
           class: "fg-2",
-          text: "Waiting for execution blocks",
+          text: view.sendToAgent ? "Waiting for execution blocks" : "等待 Agent 输出",
         }),
       );
+    log.hidden = rows.length === 0;
     for (const child of Array.from(log.children)) if (!rows.includes(child)) child.remove();
     rows.forEach((row, index) => {
       if (log.children[index] !== row) log.insertBefore(row, log.children[index] || null);
@@ -2948,45 +3004,59 @@
       const signature = JSON.stringify(item);
       if (row.dataset.signature !== signature) {
         row.dataset.signature = signature;
-        row.title = item.subtitle || "";
         const content = el("div", { class: "flex-grow-1 min-w-0" }, [
           el("div", { class: "d-flex align-items-center gap-2 flex-wrap" }, [
             el("span", { class: "text-break", text: item.title }),
             item.subtitle
               ? el("span", {
-                  class: `badge theme-${item.theme || "secondary"} flex-shrink-0`,
+                  class: `badge theme-${item.theme || "secondary"}`,
                   role: "status",
                   text: item.subtitle,
                 })
               : null,
           ]),
           item.detail ? el("div", { class: "fg-2 text-break", text: item.detail }) : null,
-          item.progress ? el("div", { class: "fg-2 mt-1", text: item.progress }) : null,
+          item.progress ? el("div", { class: "fg-2 mt-1 text-break", text: item.progress }) : null,
         ]);
-        row.replaceChildren(
-          el("span", {
-            class: `position-absolute start-0 top-0 bottom-0 my-4 border-start border-3 border-${item.theme || "secondary"}`,
-            "aria-hidden": "true",
-          }),
-          content,
-        );
-        if (item.actions?.length) {
-          const actions = el("div", {
-            class: "queue-actions d-flex flex-row flex-shrink-0 ms-auto",
-          });
-          for (const action of item.actions) {
-            const button = actionButton(
-              action.label,
-              action.action,
-              action.value,
-              `btn-text theme-${action.theme || "secondary"} btn-sm p-2 border-0`,
-            );
-            button.title = action.label;
-            button.setAttribute("aria-label", action.label);
-            button.innerHTML = `<svg width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true"><path d="${icons[action.icon]}"/></svg>`;
-            actions.appendChild(button);
+        const stripe = el("span", {
+          class: `position-absolute start-0 top-0 bottom-0 my-4 border-start border-3 border-${item.theme || "secondary"}`,
+          "aria-hidden": "true",
+        });
+        if (row.firstChild) {
+          row.firstChild.replaceWith(stripe);
+          stripe.nextSibling.replaceWith(content);
+        } else {
+          row.append(stripe, content);
+        }
+        const currentActions = row.children[2];
+        if (!item.actions?.length) {
+          currentActions?.remove();
+        } else {
+          const actionSignature = JSON.stringify(item.actions);
+          if (currentActions?.dataset.signature !== actionSignature) {
+            const actions = el("div", {
+              class: "d-flex flex-row flex-shrink-0 ms-auto gap-2",
+              dataset: { signature: actionSignature },
+            });
+            for (const action of item.actions) {
+              const button = actionButton(
+                action.label,
+                action.action,
+                action.value,
+                `btn-solid theme-${action.theme || "secondary"} btn-sm${action.icon ? " btn-icon" : ""}`,
+                Boolean(action.disabled),
+              );
+              const icon = icons[action.icon];
+              if (typeof icon === "string") {
+                button.title = action.label;
+                button.setAttribute("aria-label", action.label);
+                button.innerHTML = `<svg width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true"><path d="${icon}"/></svg>`;
+              }
+              actions.appendChild(button);
+            }
+            if (currentActions) currentActions.replaceWith(actions);
+            else row.appendChild(actions);
           }
-          row.appendChild(actions);
         }
       }
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
@@ -2997,47 +3067,53 @@
 
   function renderTaskQueue(existing = null) {
     const tasks = state.ui.tasks || [];
-    const pending = tasks.filter((task) => task.state === TASK_STATE.PENDING).length;
     const root =
       existing ||
       el("section", { class: "block card task-queue", "aria-label": "任务队列" }, [
-        el("div", { class: "card-header d-flex flex-row align-items-center justify-content-between gap-2" }, [
-          el("h3", { class: "fs-md fw-semibold mb-0", text: "任务队列" }),
-          el("span", { class: "queue-summary small fg-2" }),
-        ]),
+        el(
+          "div",
+          { class: "card-header d-flex flex-row align-items-center justify-content-between gap-2" },
+          [
+            el("h3", { class: "ui-title mb-0", text: "任务队列" }),
+            el("span", { class: "queue-summary small fg-2" }),
+          ],
+        ),
         el("div", { class: "card-body p-2" }, [renderQueue([])]),
       ]);
+    let running = 0;
+    let pending = 0;
+    const items = tasks.map((task, index) => {
+      const isPending = task.state === TASK_STATE.PENDING;
+      const isRunning = task.state === TASK_STATE.RUNNING;
+      if (isPending) pending++;
+      if (isRunning) running++;
+      const actions = task.actions?.length
+        ? task.actions
+        : task.cancel?.action
+          ? [
+              {
+                action: task.cancel.action,
+                label: task.cancel.label || "取消",
+                icon: "x",
+                value: task.cancel.payload,
+              },
+            ]
+          : [];
+      return {
+        id: task.id ?? index,
+        title: task.title || task.label || "任务",
+        detail: task.detail,
+        progress: task.progress ?? (task.session_id ? `处理会话：${task.session_id}` : ""),
+        subtitle:
+          task.subtitle ||
+          (isPending ? STATUS_LABEL.QUEUED : isRunning ? STATUS_LABEL.RUNNING : ""),
+        theme: task.theme || (isRunning ? "primary" : "secondary"),
+        actions,
+      };
+    });
     $(".queue-summary", root).textContent =
-      `${STATUS_LABEL.RUNNING} ${tasks.length - pending} 个，${STATUS_LABEL.QUEUED} ${pending} 个`;
-    renderQueue(
-      tasks.map((task, index) => {
-        const actions = task.actions?.length
-          ? task.actions
-          : task.cancel
-            ? [
-                {
-                  action: task.cancel.action,
-                  label: "终止",
-                  icon: "x",
-                  theme: "danger",
-                  value: task.cancel.payload || {},
-                },
-              ]
-            : [];
-        return {
-          id: task.id ?? index,
-          title: task.title || task.label || "任务",
-          detail: task.detail,
-          progress: task.progress ?? (task.session_id ? `会话：${task.session_id}` : ""),
-          subtitle:
-            task.subtitle ||
-            (task.state === TASK_STATE.PENDING ? STATUS_LABEL.QUEUED : STATUS_LABEL.RUNNING),
-          theme: task.theme || (task.state === TASK_STATE.PENDING ? "secondary" : "primary"),
-          actions,
-        };
-      }),
-      $(".queue-list", root),
-    );
+      `${STATUS_LABEL.RUNNING} ${running} 个，${STATUS_LABEL.QUEUED} ${pending} 个`;
+    renderQueue(items, $(".queue-list", root));
     return root;
   }
 
@@ -3059,17 +3135,21 @@
     if (type === BLOCK_TYPE.AGENT_ACTIVITY) return renderAgentActivity(block);
     if (type === BLOCK_TYPE.TASK_QUEUE) return renderTaskQueue();
     if (type === BLOCK_TYPE.QUEUE)
-      return el("section", { class: "block sidebar-section queue-panel", "aria-label": block.title }, [
-        el(
-          "div",
-          { class: "d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" },
-          [
-            el("h3", { class: "fs-md fw-semibold mb-0", text: block.title }),
-            el("span", { class: "small fg-2", text: block.summary }),
-          ],
-        ),
-        renderQueue(block.items),
-      ]);
+      return el(
+        "section",
+        { class: "block sidebar-section queue-panel", "aria-label": block.title },
+        [
+          el(
+            "div",
+            { class: "d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3" },
+            [
+              el("h3", { class: "ui-title mb-0", text: block.title }),
+              el("span", { class: "small fg-2", text: block.summary }),
+            ],
+          ),
+          renderQueue(block.items),
+        ],
+      );
     if (type === BLOCK_TYPE.HTML)
       return openLinksInNewTab(el("div", { class: "block", html: block.html || "" }));
     if (type === BLOCK_TYPE.MARKDOWN) {
@@ -3137,7 +3217,12 @@
       }
       return row;
     }
-    if (type === BLOCK_TYPE.FORM) return el("div", { class: "block" }, [renderForm(block)]);
+    if (type === BLOCK_TYPE.FORM) {
+      const form = renderForm(block);
+      if (!block.result) return el("div", { class: "block" }, [form]);
+      form._resultPanel = el("div", { "aria-live": "polite" });
+      return el("div", { class: "block" }, [form, form._resultPanel]);
+    }
     if (type === BLOCK_TYPE.SCHEMA_FORM)
       return el("div", { class: "block" }, [renderSchemaForm(block)]);
     if (type === BLOCK_TYPE.LOG) return el("div", { class: "block" }, [renderLog(block)]);
@@ -3182,9 +3267,7 @@
           [
             el("div", {
               class: `progress-bar${indeterminate ? " progress-bar-indeterminate" : ""}`,
-              style: indeterminate
-                ? "width:100%"
-                : `width:${Math.max(0, Math.min(100, pct))}%`,
+              style: indeterminate ? "width:100%" : `width:${Math.max(0, Math.min(100, pct))}%`,
             }),
           ],
         ),
@@ -3226,8 +3309,7 @@
   }
 
   const THEME_ICON_PATH = Object.freeze({
-    [THEME_MODE.SYSTEM]:
-      '<path d="M8 15A7 7 0 1 0 8 1zm0 1A8 8 0 1 1 8 0a8 8 0 0 1 0 16"/>',
+    [THEME_MODE.SYSTEM]: '<path d="M8 15A7 7 0 1 0 8 1zm0 1A8 8 0 1 1 8 0a8 8 0 0 1 0 16"/>',
     [THEME_MODE.LIGHT]:
       '<path d="M8 11a3 3 0 1 1 0-6 3 3 0 0 1 0 6m0 1a4 4 0 1 0 0-8 4 4 0 0 0 0 8M8 0a.5.5 0 0 1 .5.5v2a.5.5 0 0 1-1 0v-2A.5.5 0 0 1 8 0m0 13a.5.5 0 0 1 .5.5v2a.5.5 0 0 1-1 0v-2A.5.5 0 0 1 8 13m8-5a.5.5 0 0 1-.5.5h-2a.5.5 0 0 1 0-1h2a.5.5 0 0 1 .5.5M3 8a.5.5 0 0 1-.5.5h-2a.5.5 0 0 1 0-1h2A.5.5 0 0 1 3 8m10.657-5.657a.5.5 0 0 1 0 .707l-1.414 1.415a.5.5 0 1 1-.707-.708l1.414-1.414a.5.5 0 0 1 .707 0m-9.193 9.193a.5.5 0 0 1 0 .707L3.05 13.657a.5.5 0 0 1-.707-.707l1.414-1.414a.5.5 0 0 1 .707 0m9.193 2.121a.5.5 0 0 1-.707 0l-1.414-1.414a.5.5 0 0 1 .707-.707l1.414 1.414a.5.5 0 0 1 0 .707M4.464 4.465a.5.5 0 0 1-.707 0L2.343 3.05a.5.5 0 1 1 .707-.707l1.414 1.414a.5.5 0 0 1 0 .708"/>',
     [THEME_MODE.DARK]:
@@ -3319,6 +3401,8 @@
    *
    */
   const COMMAND_ICONS = Object.freeze({
+    "graph-up":
+      '<path fill-rule="evenodd" d="M0 0h1v15h15v1H0zm14.817 3.113a.5.5 0 0 1 .07.704l-4.5 5.5a.5.5 0 0 1-.74.037L7.06 6.767l-3.656 5.027a.5.5 0 0 1-.808-.588l4-5.5a.5.5 0 0 1 .758-.06l2.609 2.61 4.15-5.073a.5.5 0 0 1 .704-.07"/>',
     "list-task":
       '<path fill-rule="evenodd" d="M2 2.5a.5.5 0 0 0-.5.5v1a.5.5 0 0 0 .5.5h1a.5.5 0 0 0 .5-.5V3a.5.5 0 0 0-.5-.5zM3 3H2v1h1z"/>\n  <path d="M5 3.5a.5.5 0 0 1 .5-.5h9a.5.5 0 0 1 0 1h-9a.5.5 0 0 1-.5-.5M5.5 7a.5.5 0 0 0 0 1h9a.5.5 0 0 0 0-1zm0 4a.5.5 0 0 0 0 1h9a.5.5 0 0 0 0-1z"/>\n  <path fill-rule="evenodd" d="M1.5 7a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5H2a.5.5 0 0 1-.5-.5zM2 7h1v1H2zm0 3.5a.5.5 0 0 0-.5.5v1a.5.5 0 0 0 .5.5h1a.5.5 0 0 0 .5-.5v-1a.5.5 0 0 0-.5-.5zm1 .5H2v1h1z"/>',
     gear: '<path d="M8 4.754a3.246 3.246 0 1 0 0 6.492 3.246 3.246 0 0 0 0-6.492M5.754 8a2.246 2.246 0 1 1 4.492 0 2.246 2.246 0 0 1-4.492 0"/>\n  <path d="M9.796 1.343c-.527-1.79-3.065-1.79-3.592 0l-.094.319a.873.873 0 0 1-1.255.52l-.292-.16c-1.64-.892-3.433.902-2.54 2.541l.159.292a.873.873 0 0 1-.52 1.255l-.319.094c-1.79.527-1.79 3.065 0 3.592l.319.094a.873.873 0 0 1 .52 1.255l-.16.292c-.892 1.64.901 3.434 2.541 2.54l.292-.159a.873.873 0 0 1 1.255.52l.094.319c.527 1.79 3.065 1.79 3.592 0l.094-.319a.873.873 0 0 1 1.255-.52l.292.16c1.64.893 3.434-.902 2.54-2.541l-.159-.292a.873.873 0 0 1 .52-1.255l.319-.094c1.79-.527 1.79-3.065 0-3.592l-.319-.094a.873.873 0 0 1-.52-1.255l.16-.292c.893-1.64-.902-3.433-2.541-2.54l-.292.159a.873.873 0 0 1-1.255-.52zm-2.633.283c.246-.835 1.428-.835 1.674 0l.094.319a1.873 1.873 0 0 0 2.693 1.115l.291-.16c.764-.415 1.6.42 1.184 1.185l-.159.292a1.873 1.873 0 0 0 1.116 2.692l.318.094c.835.246.835 1.428 0 1.674l-.319.094a1.873 1.873 0 0 0-1.115 2.693l.16.291c.415.764-.42 1.6-1.185 1.184l-.291-.159a1.873 1.873 0 0 0-2.693 1.116l-.094.318c-.246.835-1.428.835-1.674 0l-.094-.319a1.873 1.873 0 0 0-2.692-1.115l-.292.16c-.764.415-1.6-.42-1.184-1.185l.159-.291A1.873 1.873 0 0 0 1.945 8.93l-.319-.094c-.835-.246-.835-1.428 0-1.674l.319-.094A1.873 1.873 0 0 0 3.06 4.377l-.16-.292c-.415-.764.42-1.6 1.185-1.184l.292.159a1.873 1.873 0 0 0 2.692-1.115z"/>',
@@ -3782,7 +3866,7 @@
     editor.append(
       el("div", { class: "card-header flex-row align-items-center gap-2" }, [
         el("span", { class: "badge theme-primary", text: "问" }),
-        el("span", { text: "提问" }),
+        el("span", { class: "ui-title mb-0", text: "提问" }),
       ]),
       form,
     );
@@ -3899,10 +3983,8 @@
             })
           : null,
         el("div", { class: "min-w-0 flex-grow-1" }, [
-          el("div", { class: "fw-semibold text-break", text: context.title || "" }),
-          context.subtitle
-            ? el("div", { class: "small fg-2 mt-1", text: context.subtitle })
-            : null,
+          el("div", { class: "ui-title mb-0 text-break", text: context.title || "" }),
+          context.subtitle ? el("div", { class: "small fg-2 mt-1", text: context.subtitle }) : null,
         ]),
       ]),
     );
@@ -3982,7 +4064,7 @@
       const title = item.title && item.title !== current.title ? item.title : "";
       if (title || item.description || pageId) {
         const head = el("div", { class: "d-flex flex-wrap align-items-center gap-2 mb-2" }, [
-          title ? el("h3", { class: "h6 mb-0", text: title }) : null,
+          title ? el("h3", { class: "ui-title mb-0", text: title }) : null,
           item.description ? el("small", { class: "fg-2", text: item.description }) : null,
         ]);
         if (pageId) {
@@ -4065,7 +4147,7 @@
       '<defs><linearGradient id="empty-logo-grad" x1="16" y1="3.5" x2="16" y2="28.5" gradientUnits="userSpaceOnUse"><stop offset="0%" class="brand-logo-stop-1"/><stop offset="50%" class="brand-logo-stop-2"/><stop offset="100%" class="brand-logo-stop-3"/></linearGradient></defs><g class="brand-logo-cloud"><circle cx="8.8" cy="18.8" r="5.6"/><circle cx="16" cy="13.8" r="6.8"/><circle cx="23.2" cy="18.8" r="5.4"/><rect x="8.4" y="15.2" width="15.2" height="9.2" rx="4.6"/></g><path d="M22.2 5.4C20.2 3.4 17.6 4.4 17 8.6L15 23.4C14.4 27.6 11.8 28.6 9.8 26.6" stroke="url(#empty-logo-grad)" stroke-width="3.2" stroke-linecap="round"/>';
     return el("div", { class: "welcome-empty" }, [
       el("div", { class: "welcome-emblem", "aria-hidden": "true" }, [logo]),
-      el("h2", { text: "未选择课次" }),
+      el("h2", { class: "ui-title mb-0", text: "未选择课次" }),
       el("p", { text: "从左侧课程列表选择一节课次，或按 Ctrl+P 打开命令面板" }),
     ]);
   }
@@ -4073,10 +4155,8 @@
   function renderPageContent() {
     const container = $("#page-content");
     const active = state.ui.active_page || "";
-    container.classList.toggle(
-      "conversation-page",
-      active.startsWith("conversation:") || active.startsWith("teaching:"),
-    );
+    const conversationPage = active.startsWith("conversation:");
+    container.classList.toggle("conversation-page", conversationPage);
     const blocks = active ? state.ui.page_content?.[active] : null;
     const previousPage = container.dataset.pageId;
     const samePage = previousPage === active;
@@ -4100,6 +4180,7 @@
     if (
       samePage &&
       sameDocument &&
+      !conversationPage &&
       !activityPage &&
       container.contains(focused) &&
       ["INPUT", "TEXTAREA", "SELECT"].includes(focused?.tagName)
@@ -4119,7 +4200,7 @@
       for (const view of agentViews.values()) {
         if (!container.contains(view.root)) continue;
         saveAgentEditor(view);
-        view.positions.set(view.target, executionPosition(view));
+        if (view.log.isConnected) view.positions.set(view.target, executionPosition(view));
         if (focused === view.input || view.wasFocused) view.restoreFocus = true;
         view.editorSuspended = true;
         view.close();
@@ -4140,6 +4221,10 @@
     } else complete = updateBlocks(container, blocks);
     state.pageKey = complete ? key : null;
     container.scrollTop = samePage ? scrollTop : pageSurfaces.get(active)?.scrollTop || 0;
+    if (!samePage && !pageSurfaces.has(active) && conversationPage) {
+      const history = $(".conv-messages", container);
+      if (history) history.scrollTop = history.scrollHeight;
+    }
     if (!samePage) {
       for (const view of agentViews.values()) {
         if (!container.contains(view.root)) continue;
@@ -4241,6 +4326,19 @@
         api(`/api/ui/pages/${encodeURIComponent(pageId)}/open`, {
           method: "POST",
           body: JSON.stringify({ navigation: navigationFromUrl() }),
+        }),
+      );
+    } catch (err) {
+      toast(`打开页面失败：${err.message}`, TOAST_KIND.ERR);
+    }
+  }
+
+  async function navigateDocument(page, doc) {
+    try {
+      return await changeNavigation(() =>
+        api("/api/ui/navigate", {
+          method: "POST",
+          body: JSON.stringify({ ...navigationFromUrl(), page, doc }),
         }),
       );
     } catch (err) {
@@ -4366,50 +4464,45 @@
     postAction(input.dataset.changeAction, values);
   });
 
+  function syncFormFallback(form) {
+    const block = form.parentElement?._block;
+    const fallbackId = block?.result?.fallback_id;
+    if (!fallbackId) return;
+    const siblings = form.parentElement.parentElement?.children ?? [];
+    for (const node of siblings) {
+      if (node._block?.id === fallbackId) {
+        node.hidden = form._resultPanel.childElementCount > 0;
+        break;
+      }
+    }
+  }
+
+  async function submitResultForm(form, values) {
+    const request = (form._resultRequest ?? 0) + 1;
+    form._resultRequest = request;
+    const result = await postAction(form.dataset.action, values, null, null, true);
+    const blocks = result?.data?.blocks;
+    if (
+      !result?.ok ||
+      !form.isConnected ||
+      form._resultRequest !== request ||
+      (blocks !== null && !Array.isArray(blocks))
+    )
+      return;
+    form._resultPanel.replaceChildren(renderBlocks(blocks));
+    syncFormFallback(form);
+  }
+
   document.addEventListener("submit", async (event) => {
     const form = event.target.closest("form[data-action]");
     if (!form) return;
     event.preventDefault();
-    const result = await postAction(form.dataset.action, formValues(form));
-    if (form.classList.contains("conv-composer") && result?.ok) {
-      const textarea = form.querySelector("textarea");
-      if (textarea) {
-        textarea.value = "";
-        textarea.style.height = "";
-        textarea.style.overflowY = "hidden";
-      }
-    }
-  });
-
-  document.addEventListener("keydown", (event) => {
-    const textarea = event.target.closest?.(".conv-composer textarea");
-    if (!textarea) return;
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-      event.preventDefault();
-      textarea.closest("form")?.requestSubmit();
-    }
-  });
-
-  document.addEventListener("input", (event) => {
-    const textarea = event.target.closest?.(".conv-composer textarea");
-    if (!textarea) return;
-    textarea.style.height = "auto";
-    const height = Math.min(textarea.scrollHeight, 160);
-    textarea.style.height = `${height}px`;
-    textarea.style.overflowY = textarea.scrollHeight > 160 ? "auto" : "hidden";
-  });
-
-  document.addEventListener("click", (event) => {
-    const plus = event.target.closest?.(".conv-plus");
-    if (plus) {
-      event.preventDefault();
-      const wrap = plus.closest(".conv-plus-wrap");
-      wrap?.classList.toggle("open");
+    const values = formValues(form);
+    if (form._resultPanel) {
+      await submitResultForm(form, values);
       return;
     }
-    if (!event.target.closest?.(".conv-plus-wrap")) {
-      for (const wrap of $$(".conv-plus-wrap.open")) wrap.classList.remove("open");
-    }
+    await postAction(form.dataset.action, values);
   });
 
   let refreshTimer = null;
@@ -4435,10 +4528,7 @@
         if (data.type === WS_MESSAGE_TYPE.REFRESH) scheduleRefresh();
         else if (data.type === WS_MESSAGE_TYPE.NOTIFY && data.topic === "qa.live") {
           applyQaLive(data.payload || {});
-        } else if (
-          data.type === WS_MESSAGE_TYPE.NOTIFY &&
-          data.topic === "ui.toast"
-        ) {
+        } else if (data.type === WS_MESSAGE_TYPE.NOTIFY && data.topic === "ui.toast") {
           const message = String((data.payload || {}).message || "");
           if (message) toast(message);
         }
@@ -4472,32 +4562,17 @@
     }, 4000);
   }
 
-  document.addEventListener("click", (event) => {
-    const filler = event.target?.closest?.("[data-fill-text]");
-    if (filler) {
-      const text = filler.getAttribute("data-fill-text") || "";
-      const root = filler.closest(".block")?.parentElement || document;
-      const target = root.querySelector("form textarea, form input[type=text]");
-      if (target) {
-        target.value = text;
-        target.dispatchEvent(new Event("input", { bubbles: true }));
-        target.focus();
-        event.preventDefault();
-        return;
-      }
-    }
-    const link = event.target?.closest?.('a[href^="#"]');
-    if (!link) return;
-    const href = link.getAttribute("href") || "";
-    let id = href.slice(1);
+  function scrollToFragment(fragment, root = document) {
+    if (!fragment) return false;
+    let id = fragment.slice(1);
     try {
       id = decodeURIComponent(id);
     } catch (_) {
-      // keep the raw fragment
+      // Use the fragment as written if it is not URL-encoded.
     }
-    const target = id ? document.getElementById(id) : null;
-    if (!target) return;
-    event.preventDefault();
+    const target =
+      id && $$(`#${CSS.escape(id)}`, root).find((node) => node.getClientRects().length);
+    if (!target) return false;
     // Scroll only the nearest content scroller; scrollIntoView() could also
     // walk up to the document and shift the whole shell off its bottom edge.
     const scroller = target.closest(".page-content, .drawer-body, .dialog-body");
@@ -4509,6 +4584,35 @@
       scroller.scrollTo({ top: Math.max(0, top - 12), behavior: "smooth" });
     } else {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    return true;
+  }
+
+  document.addEventListener("click", async (event) => {
+    const link = event.target?.closest?.('a[href^="#"], a.doc-toc-link[href^="?"]');
+    if (
+      !link ||
+      event.defaultPrevented ||
+      event.button ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.altKey
+    )
+      return;
+    const href = link.getAttribute("href");
+    if (href.startsWith("#")) {
+      if (scrollToFragment(href)) event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    const url = new URL(href, location.href);
+    const page = url.searchParams.get("page");
+    const doc = url.searchParams.get("doc");
+    if (await navigateDocument(page, doc)) {
+      const navigation = navigationFromUrl();
+      if (navigation.page === page && navigation.doc === doc)
+        scrollToFragment(url.hash, $("#page-content"));
     }
   });
 

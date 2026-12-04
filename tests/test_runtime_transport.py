@@ -1,15 +1,15 @@
+import json
 import queue
 import subprocess
 import sys
 import threading
-from types import SimpleNamespace
 
 import pytest
 
 from agent_runtime.client import RuntimeClient
-from core.agent_types import IpcMethod
+from agent_runtime.usage import UsageStore
+from core.agent_types import IpcMethod, RuntimeFrameType
 from plugins.settings.store import SettingsStore
-from core.runtime import LLMProxy
 
 
 TRANSPORT_SCRIPT = """
@@ -29,6 +29,9 @@ for line in sys.stdin:
         selectors = request["params"]["selectors"]
         print(json.dumps({"type": "persistence", "settings": {"roles": selectors}}), flush=True)
         response = dict(id=request["id"], type="result", result=request["params"])
+    elif "usage" in request["params"]:
+        print(json.dumps(request["params"]["usage"]), flush=True)
+        response = dict(id=request["id"], type="result", result={"nested": True})
     elif request["params"].get("callback"):
         callback_id = request["id"] + "-callback"
         pending[callback_id] = request["id"]
@@ -64,6 +67,91 @@ def client(tmp_path, monkeypatch):
         runtime.close()
         process.stdout.close()
         process.stderr.close()
+
+
+@pytest.mark.parametrize("store_unavailable", [False, True])
+def test_usage_frame_does_not_enter_request_stream(client, caplog, store_unavailable):
+    if store_unavailable:
+        client.usage.path.write_text("Not a directory", encoding="utf-8")
+    usage = {
+        "type": "usage",
+        "class_id": "class-1",
+        "role": "ask",
+        "provider": "provider",
+        "model": "model",
+        "input_tokens": 50,
+        "output_tokens": 10,
+        "cache_read_tokens": 20,
+        "cache_write_tokens": 5,
+        "cost_usd": None,
+    }
+    frames = list(client.stream(IpcMethod.INFO, usage=usage))
+    assert [(frame["type"], frame["result"]) for frame in frames] == [
+        (RuntimeFrameType.RESULT, {"nested": True})
+    ]
+    if store_unavailable:
+        assert "Failed to save model usage" in caplog.text
+        assert client.usage_write_failed
+    else:
+        [(class_id, [total])] = UsageStore(client.data_dir).totals()
+        assert class_id == "class-1"
+        assert total.input_tokens == 50
+        assert total.cache_read_tokens == 20
+        assert total.cost_usd is None
+        assert total.counted_calls == 1 and not total.has_uncounted_calls
+        client.call(IpcMethod.INFO, usage={**usage, "cost_usd": 0.03})
+        client.call(IpcMethod.INFO, usage={**usage, "class_id": None, "cost_usd": 0.01})
+        client.call(
+            IpcMethod.INFO, usage={**usage, "role": "note_review", "cost_usd": 0.04}
+        )
+        groups = dict(UsageStore(client.data_dir).totals())
+        ask, reviewer = groups["class-1"]
+        assert (ask.input_tokens, ask.output_tokens) == (100, 20)
+        assert (ask.cache_read_tokens, ask.cache_write_tokens) == (40, 10)
+        assert ask.cost_usd == 0.03 and ask.has_unknown_price
+        assert reviewer.cost_usd == 0.04 and not reviewer.has_unknown_price
+        assert ask.counted_calls == 2 and not ask.has_uncounted_calls
+        assert reviewer.counted_calls == 1 and not reviewer.has_uncounted_calls
+        assert groups[None][0].input_tokens == 50
+
+
+def test_legacy_usage_retains_known_call_count_across_writes(client):
+    store = client.usage
+    store.path.mkdir()
+    (store.path / "class-class-1.json").write_text(
+        json.dumps(
+            [
+                {
+                    "role": "ask",
+                    "provider": "provider",
+                    "model": "model",
+                    "input_tokens": 900,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    [(_, [legacy])] = store.totals()
+    assert legacy.counted_calls == 0 and legacy.has_uncounted_calls
+
+    usage = {
+        "type": "usage",
+        "class_id": "class-1",
+        "role": "ask",
+        "provider": "provider",
+        "model": "model",
+        "input_tokens": 50,
+        "output_tokens": 10,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "cost_usd": None,
+    }
+    for _ in range(2):
+        client.call(IpcMethod.INFO, usage=usage)
+
+    [(_, [mixed])] = UsageStore(client.data_dir).totals()
+    assert mixed.input_tokens == 1000
+    assert mixed.counted_calls == 2 and mixed.has_uncounted_calls
 
 
 def call_callback(client):
@@ -155,16 +243,6 @@ def test_close_releases_call_before_callback_finishes(client):
         for worker in workers:
             worker.join(3)
             assert not worker.is_alive()
-
-
-def test_proxy_sets_callback_handler():
-    handlers = []
-    service = SimpleNamespace(set_callback_handler=handlers.append)
-    proxy = LLMProxy(SimpleNamespace(get=lambda name: service))
-    handler = lambda request: request
-    proxy.set_callback_handler(handler)
-    proxy.set_callback_handler(None)
-    assert handlers == [handler, None]
 
 
 def test_role_bootstrap_preserves_saved_selectors(tmp_path):
@@ -289,21 +367,6 @@ def test_role_ownership_and_descriptor_copies(tmp_path):
     assert runtime.list_roles()[-1]["id"] == "custom"
     runtime.unregister_roles("one")
     assert [role["id"] for role in runtime.list_roles()] == ["default", "compaction"]
-
-
-def test_proxy_forwards_role_registry():
-    calls = []
-    roles = [{"id": "custom", "title": "Custom", "input": ["image"]}]
-    service = SimpleNamespace(
-        register_role=lambda *args, **kwargs: calls.append((args, kwargs)),
-        unregister_roles=lambda owner: calls.append(owner),
-        list_roles=lambda: roles,
-    )
-    proxy = LLMProxy(SimpleNamespace(get=lambda name: service))
-    proxy.register_role("plugin", "custom", "Custom", input=("image",))
-    assert proxy.list_roles() == roles
-    proxy.unregister_roles("plugin")
-    assert calls == [(("plugin", "custom", "Custom"), {"input": ("image",)}), "plugin"]
 
 
 def test_unload_removes_owned_roles(tmp_path):

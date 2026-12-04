@@ -13,9 +13,12 @@ import time
 import webbrowser
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import reduce
+from pathlib import Path
 from typing import Any, Mapping
 
 from agent_runtime.client import RuntimeClient
+from agent_runtime.usage import UsageTotal
 from core.agent_types import IpcMethod
 from core.plugin import Plugin, PluginContext
 from core.ui import BlockType
@@ -25,7 +28,6 @@ from integrations.opencode_go import (
     start_device_flow,
 )
 
-from .ledger import CostLedger, format_cost, part_label
 from .settings_view import (
     PAGE_ID,
     PRESETS,
@@ -37,7 +39,21 @@ from .settings_view import (
 
 logger = logging.getLogger("lecture_agent.plugin.llm")
 
-COST_PAGE = "cost:main"
+_USAGE_PAGE = "llm:usage"
+_USAGE_COMMAND = "llm.usage"
+_USAGE_TITLE = "模型用量与费用"
+_USAGE_COLUMNS = (
+    ("class_id", "课次"),
+    ("role", "角色"),
+    ("provider", "提供方"),
+    ("model", "模型"),
+    ("counted_calls", "调用次数"),
+    ("input_tokens", "输入词元"),
+    ("output_tokens", "输出词元"),
+    ("cache_read_tokens", "缓存读取词元"),
+    ("cache_write_tokens", "缓存写入词元"),
+    ("cost", "费用估算（美元）"),
+)
 
 _ACTIONS = (
     "llm.configure",
@@ -52,7 +68,6 @@ _ACTIONS = (
     "llm.model.add_all",
     "llm.definition.save",
     "llm.model.remove",
-    "llm.model.cost",
     "llm.role.save",
 )
 
@@ -92,7 +107,7 @@ class LoginFlow:
 class LLMPlugin(Plugin):
     id = "llm"
     requires = ("settings",)
-    provides = ("llm", "cost")
+    provides = ("llm",)
 
     def __init__(self) -> None:
         self._settings: Any = None
@@ -103,7 +118,6 @@ class LLMPlugin(Plugin):
         self._login_status = ""
         # Last endpoint check per provider: {"models": [...], "error": str}.
         self._checks: dict[str, dict[str, Any]] = {}
-        self.ledger: CostLedger | None = None
 
     def setup(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -111,8 +125,6 @@ class LLMPlugin(Plugin):
         runtime = RuntimeClient(ctx.data_dir, settings=self._settings)
         self._runtime = runtime
         ctx.register_service("llm", runtime)
-        self.ledger = CostLedger(ctx.data_dir / "cost")
-        ctx.register_service("cost", self.ledger)
         handlers = (
             self._handle_configure,
             self._handle_credentials,
@@ -126,28 +138,21 @@ class LLMPlugin(Plugin):
             self._handle_model_add_all,
             self._handle_definition_save,
             self._handle_model_remove,
-            self._handle_model_cost,
             self._handle_role_save,
         )
         for action, handler in zip(_ACTIONS, handlers):
             ctx.ui.register_action(action, handler, plugin_id=self.id)
         self._settings.register_section("llm", "LLM", self._render_settings)
         ctx.ui.add_page(
-            COST_PAGE,
-            "计费",
-            render=self._render_cost_page,
-            order=810,
-            plugin_id=self.id,
+            _USAGE_PAGE, _USAGE_TITLE, render=self._render_usage, plugin_id=self.id
         )
         ctx.ui.register_command(
-            "cost.open",
-            "计费",
-            icon="receipt",
-            description="查看按课次与部分的模型用量和费用",
+            _USAGE_COMMAND,
+            _USAGE_TITLE,
+            icon="graph-up",
             category="视图",
-            order=20,
-            page_id=COST_PAGE,
-            keywords="cost billing usage 计费 用量 费用",
+            page_id=_USAGE_PAGE,
+            keywords="llm usage cost tokens",
             plugin_id=self.id,
         )
 
@@ -156,124 +161,17 @@ class LLMPlugin(Plugin):
         if self._settings is not None:
             self._settings.unregister_section("llm")
         if self._ctx is not None:
+            self._ctx.ui.unregister_command(_USAGE_COMMAND)
+            self._ctx.ui.remove_page(_USAGE_PAGE)
             for action in _ACTIONS:
                 self._ctx.ui.unregister_action(action)
-            try:
-                self._ctx.ui.unregister_command("cost.open")
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self._ctx.ui.remove_page(COST_PAGE)
-            except Exception:  # noqa: BLE001
-                pass
         if self._runtime is not None:
             self._runtime.close()
         self._runtime = None
-        self.ledger = None
 
     def _refresh(self) -> None:
         if self._ctx is not None:
             self._ctx.ui.refresh(PAGE_ID)
-
-    def _render_cost_page(self):
-        ledger = self.ledger
-        if ledger is None:
-            return [{"type": BlockType.TEXT, "text": "计费记账尚未就绪。"}]
-        rows = ledger.scopes(limit=40)
-        if not rows:
-            return [
-                {
-                    "type": BlockType.TEXT,
-                    "text": "还没有模型调用记录。听完一节课或生成一次笔记后，这里会显示用量和费用。",
-                }
-            ]
-        blocks: list[dict[str, Any]] = [
-            {
-                "type": BlockType.MARKDOWN,
-                "text": (
-                    "### 计费\n\n"
-                    "费用由运行时按模型编辑页填写的单价计算；没有填写单价的模型记为 0。"
-                ),
-            }
-        ]
-        overview = []
-        details: list[dict[str, Any]] = []
-        for row in rows:
-            summary = ledger.summary(row["scope"])
-            totals = summary["totals"]
-            label = self._scope_label(row["scope"])
-            overview.append(
-                {
-                    "class": label,
-                    "calls": str(totals["calls"]),
-                    "input": str(totals["input"]),
-                    "output": str(totals["output"]),
-                    "cost": format_cost(totals["cost"]),
-                }
-            )
-            part_rows = [
-                {
-                    "part": part_label(part),
-                    "calls": str(bucket["calls"]),
-                    "input": str(bucket["input"]),
-                    "output": str(bucket["output"]),
-                    "cost": format_cost(bucket["cost"]),
-                }
-                for part, bucket in sorted(
-                    summary["parts"].items(), key=lambda item: -item[1]["cost"]
-                )
-            ]
-            details.append(
-                {
-                    "type": BlockType.MARKDOWN,
-                    "text": f"#### {label} 的分项",
-                }
-            )
-            details.append(
-                {
-                    "type": BlockType.TABLE,
-                    "id": f"cost:parts:{row['scope']}",
-                    "columns": [
-                        {"key": "part", "label": "部分"},
-                        {"key": "calls", "label": "调用"},
-                        {"key": "input", "label": "输入"},
-                        {"key": "output", "label": "输出"},
-                        {"key": "cost", "label": "费用"},
-                    ],
-                    "rows": part_rows,
-                }
-            )
-        blocks.append(
-            {"type": BlockType.MARKDOWN, "text": "#### 按课次"}
-        )
-        blocks.append(
-            {
-                "type": BlockType.TABLE,
-                "id": "cost:overview",
-                "columns": [
-                    {"key": "class", "label": "课次"},
-                    {"key": "calls", "label": "调用"},
-                    {"key": "input", "label": "输入"},
-                    {"key": "output", "label": "输出"},
-                    {"key": "cost", "label": "费用"},
-                ],
-                "rows": overview,
-            }
-        )
-        blocks.extend(details[:10])
-        return blocks
-
-    def _scope_label(self, scope: str) -> str:
-        if self._ctx is None:
-            return scope
-        directory = self._ctx.data_dir / "sessions" / scope
-        try:
-            meta = json.loads((directory / "meta.json").read_text("utf-8")).get("meta") or {}
-        except (OSError, json.JSONDecodeError):
-            return scope
-        course = str(meta.get("course_name") or meta.get("course_id") or "")
-        title = str(meta.get("class_label") or meta.get("title") or scope)
-        return f"{course} {title}".strip() if course else title
 
     def _call(self, method: IpcMethod, **params: Any) -> dict[str, Any]:
         if self._runtime is None:
@@ -294,16 +192,111 @@ class LLMPlugin(Plugin):
 
     # ------------------------------------------------------------------ view
 
+    def _render_usage(self) -> list[dict[str, Any]]:
+        assert self._runtime is not None
+        blocks: list[dict[str, Any]] = []
+        if self._runtime.usage_write_failed:
+            blocks.append(
+                {
+                    "type": BlockType.TEXT,
+                    "text": "模型用量保存失败，统计可能不完整．请查看服务日志．",
+                }
+            )
+        try:
+            groups = self._runtime.usage.totals()
+        except (OSError, ValueError, TypeError):
+            logger.exception("Failed to read model usage")
+            return [
+                *blocks,
+                {
+                    "type": BlockType.TEXT,
+                    "text": "无法读取模型用量．请查看服务日志后重新打开页面．",
+                },
+            ]
+        titles = {role["id"]: role["title"] for role in self._runtime.list_roles()}
+        rows = []
+        for class_id, totals in groups:
+            class_label = self._usage_class_label(class_id)
+            subtotal = reduce(UsageTotal.add, totals, UsageTotal())
+            for total in (subtotal, *totals):
+                rows.append(
+                    {
+                        "class_id": class_label,
+                        "role": titles.get(total.role, total.role)
+                        if total.role
+                        else "合计",
+                        "provider": total.provider,
+                        "model": total.model,
+                        "counted_calls": self._usage_calls(total),
+                        "input_tokens": total.input_tokens,
+                        "output_tokens": total.output_tokens,
+                        "cache_read_tokens": total.cache_read_tokens,
+                        "cache_write_tokens": total.cache_write_tokens,
+                        "cost": self._usage_cost(total),
+                    }
+                )
+        blocks.append(
+            {
+                "type": BlockType.TABLE,
+                "id": _USAGE_PAGE,
+                "columns": [
+                    {"key": key, "label": label} for key, label in _USAGE_COLUMNS
+                ],
+                "rows": rows,
+            }
+        )
+        return blocks
+
+    def _usage_class_label(self, class_id: str | None) -> str:
+        if class_id is None:
+            return "未归属课次"
+        if self._ctx is None or Path(class_id).name != class_id or class_id == "..":
+            return class_id
+
+        session = self._ctx.streams.get_session(class_id)
+        meta = session.meta if session is not None else {}
+        name = str(meta.get("course_name") or "").strip()
+        label = str(meta.get("class_label") or "").strip()
+        if not name or not label:
+            path = self._ctx.data_dir / "sessions" / class_id / "meta.json"
+            try:
+                stored = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                stored = None
+            if isinstance(stored, dict) and isinstance(
+                meta := stored.get("meta"), dict
+            ):
+                name = name or str(meta.get("course_name") or "").strip()
+                label = label or str(meta.get("class_label") or "").strip()
+        return " ".join(part for part in (name, label) if part) or class_id
+
+    @staticmethod
+    def _usage_calls(total: UsageTotal) -> int | str:
+        if total.has_uncounted_calls:
+            if total.counted_calls:
+                return f"{total.counted_calls}（早期记录未计数）"
+            return "未计数"
+        return total.counted_calls
+
+    @staticmethod
+    def _usage_cost(total: UsageTotal) -> str:
+        if total.cost_usd is None:
+            return "费用未知"
+        if total.has_unknown_price:
+            return f"{total.cost_usd:.6g}（部分费用未知）"
+        return f"{total.cost_usd:.6g}"
+
     def _render_settings(self) -> list[dict[str, Any]]:
         try:
             catalog = self._catalog()
         except Exception as exc:
             logger.exception("failed to read the LLM catalog")
             return [
+                {"type": BlockType.HTML, "html": '<h3 class="ui-title mb-0">LLM</h3>'},
                 {
-                    "type": BlockType.MARKDOWN,
-                    "text": f"### LLM\n\n运行时不可用：{exc}．修改配置前请先解决启动问题．",
-                }
+                    "type": BlockType.TEXT,
+                    "text": f"运行时不可用：{exc}．修改配置前请先解决启动问题．",
+                },
             ]
         view = SettingsView(
             catalog,
@@ -501,8 +494,6 @@ class LLMPlugin(Plugin):
         values = _values(payload)
         try:
             definitions = self._catalog()["definitions"]
-            models = definitions["models"]
-            roles = definitions["roles"]
             scope = values.get("scope")
             definition = dict(values["definition"])
             provider = str(values.get("provider") or "")
@@ -511,10 +502,10 @@ class LLMPlugin(Plugin):
                     provider = str(definition.pop("_provider_id", "")).strip()
                 if not provider:
                     raise ValueError("Provider ID is required")
-                models["providers"][provider] = definition
+                self._call(IpcMethod.PROVIDER_SET, id=provider, definition=definition)
                 self._checks.pop(provider, None)
             elif scope == "model":
-                rows = models["providers"][provider]["models"]
+                rows = definitions["models"]["providers"][provider]["models"]
                 index = int(values["index"])
                 if index == -1:
                     rows.append(definition)
@@ -522,71 +513,24 @@ class LLMPlugin(Plugin):
                     rows[index] = definition
                 else:
                     raise ValueError("Model index is invalid")
+                self._write_models(provider, rows)
             elif scope == "overrides":
-                models["providers"][provider]["modelOverrides"] = definition
+                provider_definition = definitions["models"]["providers"][provider]
+                provider_definition["modelOverrides"] = definition
+                self._call(
+                    IpcMethod.PROVIDER_SET, id=provider, definition=provider_definition
+                )
             elif scope == "models_extensions":
-                models = {**definition, "providers": models["providers"]}
-            elif scope == "roles":
-                roles = definition
-            elif scope == "models":
-                models = definition
+                models = {**definition, "providers": definitions["models"]["providers"]}
+                self._call(
+                    IpcMethod.CONFIGURE, models=models, roles=definitions["roles"]
+                )
             else:
                 raise ValueError("Definition scope is invalid")
-            self._call(
-                IpcMethod.CONFIGURE,
-                models=models,
-                roles=roles,
-                validate_roles=(scope == "roles"),
-            )
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "message": str(exc), "refresh": False}
         self._refresh()
         return {"ok": True, "message": "", "refresh": True}
-
-    def _handle_model_cost(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        provider = str(values.get("provider") or "")
-        model_id = str(values.get("model") or "")
-        models = self._models_for(self._catalog(), provider)
-        target = next((item for item in models if item.get("id") == model_id), None)
-        if target is None:
-            return {"ok": False, "message": "模型不存在．", "refresh": True}
-        rates: dict[str, float] = {}
-        for field, key, label in (
-            ("input", "input", "输入"),
-            ("output", "output", "输出"),
-            ("cache_read", "cacheRead", "缓存读取"),
-            ("cache_write", "cacheWrite", "缓存写入"),
-        ):
-            raw = str(values.get(field) or "").strip()
-            if not raw:
-                rates[key] = 0.0
-                continue
-            try:
-                amount = float(raw)
-            except (TypeError, ValueError):
-                return {
-                    "ok": False,
-                    "message": f"{label}单价需要数字．",
-                    "refresh": False,
-                }
-            if amount < 0:
-                return {
-                    "ok": False,
-                    "message": f"{label}单价不能为负数．",
-                    "refresh": False,
-                }
-            rates[key] = amount
-        if all(amount == 0 for amount in rates.values()):
-            target.pop("cost", None)
-        else:
-            target["cost"] = rates
-        try:
-            self._write_models(provider, models)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "message": f"保存价格失败：{exc}．", "refresh": False}
-        self._refresh()
-        return {"ok": True, "message": "已保存模型单价", "refresh": True}
 
     def _handle_model_remove(self, payload: dict[str, Any]) -> dict[str, Any]:
         values = _values(payload)

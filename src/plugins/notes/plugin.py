@@ -41,9 +41,6 @@ class NotesService:
     def source_path(self, session_id=None):
         return self.pipeline.source_path(session_id)
 
-    def previous_notes(self, session_id=None):
-        return self.pipeline.previous_notes(session_id)
-
     def note_files(self, kind=NotePublication.FINAL):
         return self.pipeline.note_files(kind)
 
@@ -63,7 +60,7 @@ class NotesService:
 class NotesPlugin(Plugin):
     id = "notes"
     requires = ("settings", "agent", "reader")
-    optional_requires = ("stt", "vlm", "llm")
+    optional_requires = ("stt", "vlm")
     provides = ("notes",)
 
     def setup(self, ctx):
@@ -71,8 +68,11 @@ class NotesPlugin(Plugin):
         self.pipeline.setup(ctx)
         self.view = NotesView()
         self.view.setup(ctx, self.pipeline)
+        self.reader = ctx.require("reader")
+        self.reader.set_toc_provider(self.view.toc_documents)
         ctx.register_service(self.id, NotesService(self.pipeline, self.view))
 
     def teardown(self):
+        self.reader.set_toc_provider(None)
         self.view.teardown()
         self.pipeline.teardown()

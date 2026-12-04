@@ -14,6 +14,7 @@ import {
   ipcRequestSchema,
   validate,
   runtimeBootstrapSchema,
+  type ModelUsage,
   type PersistenceSnapshot,
   type RoleDefinition,
 } from "./schemas";
@@ -60,15 +61,12 @@ test("default configuration persists once", async () => {
   try {
     await runtime.dispatch(IpcMethod.PING, {}, () => {});
     await runtime.dispatch(IpcMethod.INFO, {}, () => {});
-    expect(snapshots).toHaveLength(1);
-    expect(snapshots[0].settings?.models.providers.deepseek.models[0].id).toBe("deepseek-flash");
-    expect(snapshots[0].settings?.roles.default).toBe("deepseek/deepseek-flash:high");
     const catalog = await runtime.dispatch(IpcMethod.CATALOG, {}, () => {});
-    for (const role of [AgentRole.COMPACTION]) {
-      expect(snapshots[0].settings?.roles[role]).toBe("@default");
-      expect(catalog.roles[role]).toEqual(catalog.roles.default);
-    }
-    expect(catalog.roles.default.thinkingLevel).toBe(Effort.High);
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0].settings?.roles.default).toBe(catalog.selectors.default);
+    expect(catalog.roles.default).toBeDefined();
+    expect(snapshots[0].settings?.roles.compaction).toBe("@default");
+    expect(catalog.roles.compaction).toEqual(catalog.roles.default);
     expect((await stat(path.join(root, "roles.yml"))).mode & 0o777).toBe(0o600);
   } finally {
     await runtime.close();
@@ -292,15 +290,19 @@ test("bootstrap preserves accounts without emitting secrets", async () => {
   const fixture = await persistenceFixture(credentials);
   try {
     const catalog = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
-    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
-    // biome-ignore lint/style/noNonNullAssertion: The catalog request initializes authentication.
-    const auth = fixture.runtime["auth"]!;
-    expect(auth.credentials.all()).toEqual(credentials);
-    expect(catalog).toHaveProperty("selectors.default", "local/proof:off");
     expect(fixture.snapshots).toEqual([]);
     expect(fixture.events).toEqual([]);
     expect(JSON.stringify(catalog)).not.toContain("bootstrap-key");
     expect(JSON.stringify(catalog)).not.toContain("first-refresh");
+    await fixture.runtime.dispatch(
+      IpcMethod.CREDENTIALS,
+      { provider: "another", key: "another-key" },
+      fixture.emit,
+    );
+    expect(fixture.snapshots.at(-1)?.credentials).toEqual({
+      ...credentials,
+      another: { type: "api_key", key: "another-key" },
+    });
   } finally {
     await fixture.close();
   }
@@ -559,6 +561,7 @@ test("credential persistence errors fail requests", async () => {
 test("generation honors disabled thinking", async () => {
   let body: Record<string, unknown> | undefined;
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       body = (await request.json()) as Record<string, unknown>;
@@ -604,19 +607,6 @@ test("generation honors disabled thinking", async () => {
   }
 });
 
-test("cancel after generation cleanup is idempotent", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "runtime-cancel-"));
-  const runtime = new Runtime(root);
-  try {
-    await expect(
-      runtime.dispatch(IpcMethod.CANCEL, { session_id: "completed" }, () => {}),
-    ).resolves.toEqual({ ok: true });
-  } finally {
-    await runtime.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 interface ModelRequest {
   messages: { role: string; content?: unknown }[];
 }
@@ -642,11 +632,16 @@ function nativeSteeringText(text: string) {
     throw new Error("Native steering did not return user text");
   return message.content;
 }
-function modelText(content: string) {
-  return modelDelta({ content }, "stop");
+const reportedUsage = {
+  prompt_tokens: 100,
+  completion_tokens: 8,
+  prompt_tokens_details: { cached_tokens: 20, cache_write_tokens: 4 },
+};
+function modelText(content: string, usage?: typeof reportedUsage) {
+  return modelDelta({ content }, "stop", usage);
 }
-function modelDelta(delta: Record<string, unknown>, reason: string) {
-  return `data: ${JSON.stringify({ id: "proof", choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "proof", choices: [{ index: 0, delta: {}, finish_reason: reason }] })}\n\ndata: [DONE]\n\n`;
+function modelDelta(delta: Record<string, unknown>, reason: string, usage?: typeof reportedUsage) {
+  return `data: ${JSON.stringify({ id: "proof", usage, choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "proof", choices: [{ index: 0, delta: {}, finish_reason: reason }] })}\n\ndata: [DONE]\n\n`;
 }
 function modelTool(name: string, args: Record<string, unknown>, id: string) {
   return modelDelta(
@@ -664,15 +659,17 @@ function sse(text: string) {
 async function localRuntime(
   respond: (body: ModelRequest) => Response | Promise<Response>,
   callback?: RuntimeCallback,
+  options?: { onUsage?: (usage: ModelUsage) => void; priced?: boolean },
 ) {
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       return respond((await request.json()) as ModelRequest);
     },
   });
   const root = await mkdtemp(path.join(tmpdir(), "runtime-live-"));
-  const runtime = new Runtime(root, undefined, callback, registeredRoles);
+  const runtime = new Runtime(root, undefined, callback, registeredRoles, options?.onUsage);
   await runtime.dispatch(
     IpcMethod.CONFIGURE,
     {
@@ -690,6 +687,9 @@ async function localRuntime(
                 input: ["text", "image"],
                 contextWindow: 128000,
                 maxTokens: 4096,
+                ...(options?.priced && {
+                  cost: { input: 2, output: 4, cacheRead: 1, cacheWrite: 3 },
+                }),
               },
             ],
           },
@@ -709,6 +709,125 @@ async function localRuntime(
     },
   };
 }
+
+test("usage reports priced turns once across runs and manual compaction", async () => {
+  const usage: ModelUsage[] = [];
+  const calls: string[] = [];
+  let role = "note_writer";
+  const fixture = await localRuntime(
+    () => {
+      calls.push(role);
+      return sse(modelText("Result", reportedUsage));
+    },
+    undefined,
+    { onUsage: (record) => usage.push(record), priced: true },
+  );
+  try {
+    const { runtime } = fixture;
+    const emit = () => {};
+    const session = {
+      id: "priced",
+      class_id: "lecture-1",
+      role: "note_writer",
+      compaction: { "compaction.keepRecentTokens": 16, "compaction.methodOrder": ["soft"] },
+    };
+    const run = { session_id: session.id, instruction: "Explain this example. ".repeat(8) };
+    await runtime.dispatch(IpcMethod.CREATE_SESSION, session, emit);
+    await runtime.dispatch(IpcMethod.RUN, run, emit);
+    expect(usage.map(({ role }) => role)).toEqual(["note_writer"]);
+    await runtime.dispatch(IpcMethod.RUN, run, emit);
+    await runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: session.id }, emit);
+    await runtime.dispatch(IpcMethod.REOPEN_SESSION, session, emit);
+    await runtime.dispatch(IpcMethod.RUN, run, emit);
+    expect(usage.map((record) => record.role)).toEqual([
+      "note_writer",
+      "note_writer",
+      "note_writer",
+    ]);
+    role = "compaction";
+    await runtime.dispatch(IpcMethod.COMPACT, { session_id: session.id }, emit);
+    expect(calls).toContain("compaction");
+    expect(usage.map((record) => record.role)).toEqual(calls);
+    for (const record of usage) {
+      expect(record).toEqual({
+        class_id: "lecture-1",
+        role: expect.any(String),
+        provider: "local",
+        model: "proof",
+        input_tokens: 100,
+        output_tokens: 8,
+        cache_read_tokens: 20,
+        cache_write_tokens: 4,
+        cost_usd: expect.any(Number),
+      });
+      expect(record.cost_usd).toBeCloseTo(0.000216, 10);
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("usage reports settled board retries and skips requests without reported usage", async () => {
+  const usage: ModelUsage[] = [];
+  let requests = 0;
+  const loop = String.raw`\lambda_1 = \frac{1-\lambda\beta}{1-\lambda}\quad \rho=\lambda_1-\gamma^2`;
+  const fixture = await localRuntime(
+    () => {
+      ++requests;
+      if (requests === 1) return sse(modelText(loop.repeat(40), reportedUsage));
+      return sse(modelText("Result", requests === 3 ? undefined : reportedUsage));
+    },
+    undefined,
+    { onUsage: (record) => usage.push(record) },
+  );
+  try {
+    const result = await fixture.runtime.dispatch(
+      IpcMethod.GENERATE,
+      {
+        class_id: "lecture-2",
+        role: "board_recognition",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Read board" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+            ],
+          },
+        ],
+        loop_max_attempts: 2,
+      },
+      () => {},
+    );
+    expect(result).toHaveProperty("content", "Result");
+    const record = {
+      class_id: "lecture-2",
+      role: "board_recognition",
+      provider: "local",
+      model: "proof",
+      input_tokens: 100,
+      output_tokens: 8,
+      cache_read_tokens: 20,
+      cache_write_tokens: 4,
+      cost_usd: null,
+    };
+    expect(usage).toEqual([record, record]);
+    await fixture.runtime.dispatch(
+      IpcMethod.GENERATE,
+      { messages: [{ role: "user", content: "No reported usage" }] },
+      () => {},
+    );
+    expect(usage).toEqual([record, record]);
+    await fixture.runtime.dispatch(
+      IpcMethod.GENERATE,
+      { messages: [{ role: "user", content: "Unassigned usage" }] },
+      () => {},
+    );
+    expect(usage).toEqual([record, record, { ...record, class_id: null, role: "default" }]);
+  } finally {
+    await fixture.close();
+  }
+});
 
 test("configured instructions remain ordered user messages", async () => {
   const requests: ModelRequest[] = [];
@@ -757,6 +876,122 @@ test("configured instructions remain ordered user messages", async () => {
   }
 });
 
+test("request context changes without changing conversation history", async () => {
+  const requests: ModelRequest[] = [];
+  const events: unknown[] = [];
+  let context = "ASK_ONLY_A";
+  const fixture = await localRuntime(
+    (body) => {
+      requests.push(body);
+      if (requests.length === 1) return sse(modelTool("lookup", {}, "first-lookup"));
+      return sse(modelText("Answer"));
+    },
+    async (request) => {
+      if (request.kind === "tool") {
+        context = "ASK_ONLY_B";
+        return { content: [{ type: "text", text: "Found" }], details: {} };
+      }
+      expect(request).toEqual({
+        session_id: "ask-context",
+        role: "ask_instant",
+        kind: "context",
+        name: "context",
+        arguments: {},
+      });
+      return context;
+    },
+  );
+  try {
+    const { runtime } = fixture;
+    const emit = (event: string, data: unknown) => events.push({ event, data });
+    const session = {
+      id: "ask-context",
+      role: "ask_instant",
+      compaction: {
+        "compaction.methodOrder": ["soft"],
+        "compaction.keepRecentTokens": 1,
+      },
+      extensions: {
+        context: true,
+        tools: [
+          {
+            name: "lookup",
+            description: "Find a value.",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+      },
+    };
+    await runtime.dispatch(IpcMethod.CREATE_SESSION, session, emit);
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      {
+        session_id: session.id,
+        instruction: "Actual student question",
+        follow_ups: ["Actual follow-up"],
+      },
+      emit,
+    );
+    expect(requests).toHaveLength(3);
+    const firstMessages = userTexts(requests[0]).map(taskWithoutReminder);
+    expect(firstMessages).toHaveLength(2);
+    expect(firstMessages[0].trimEnd().endsWith("ASK_ONLY_A")).toBe(true);
+    expect(firstMessages[1]).toBe("Actual student question");
+    for (const request of requests.slice(1)) {
+      const payload = JSON.stringify(request.messages);
+      expect(payload).not.toContain("ASK_ONLY_A");
+      expect(payload.match(/ASK_ONLY_B/g)).toHaveLength(1);
+      expect(payload).toContain("Actual student question");
+    }
+    expect(JSON.stringify(requests[2].messages)).toContain("Actual follow-up");
+    await runtime.dispatch(
+      IpcMethod.CREATE_SESSION,
+      { id: "note-context", role: "note_chunk" },
+      emit,
+    );
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      { session_id: "note-context", instruction: "Write notes" },
+      emit,
+    );
+    expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain("ASK_ONLY_");
+
+    const beforeCompaction = requests.length;
+    await runtime.dispatch(IpcMethod.COMPACT, { session_id: session.id }, emit);
+    expect(requests.length).toBeGreaterThan(beforeCompaction);
+    expect(JSON.stringify(requests.slice(beforeCompaction))).not.toContain("ASK_ONLY_");
+    await runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: session.id }, emit);
+    const { path: transcriptPath } = (await runtime.dispatch(
+      IpcMethod.SESSION_TRANSCRIPT,
+      { session_id: session.id },
+      emit,
+    )) as { path: string | null };
+    if (!transcriptPath) throw new Error("Missing saved transcript");
+    const transcript = await Bun.file(transcriptPath).text();
+    expect(transcript).toContain("Actual student question");
+    expect(transcript).toContain("Actual follow-up");
+    expect(transcript).not.toContain("ASK_ONLY_");
+
+    await runtime.dispatch(IpcMethod.REOPEN_SESSION, session, emit);
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      { session_id: session.id, instruction: "Question after reopening" },
+      emit,
+    );
+    expect(JSON.stringify(requests.at(-1)?.messages)).toContain("ASK_ONLY_B");
+    context = "";
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      { session_id: session.id, instruction: "New question" },
+      emit,
+    );
+    expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain("ASK_ONLY_");
+    expect(JSON.stringify(events)).not.toContain("ASK_ONLY_");
+  } finally {
+    await fixture.close();
+  }
+});
+
 const reviewScope = {
   role: "note_review",
   targets: ["note_knowledge.md", "note_gossip.md", "note_notice.md"],
@@ -766,28 +1001,34 @@ const reviewScope = {
 test("writer cannot complete before a passing review", async () => {
   let writerCalls = 0;
   let reviewerCalls = 0;
-  const fixture = await localRuntime((body) => {
-    if (JSON.stringify(body.messages).includes("REQUIRED_REVIEW")) {
-      ++reviewerCalls;
-      return sse(
-        modelText(
-          JSON.stringify({
-            correct: true,
-            explanation: "Checked",
-            confidence: 1,
-            findings: [],
-          }),
-        ),
-      );
-    }
-    ++writerCalls;
-    if (writerCalls === 1) return sse(modelText("Premature completion"));
-    if (writerCalls === 2) {
-      expect(userTexts(body).at(-1)).toContain("do not have a passing review");
-      return sse(modelTool("review_notes", {}, "required-review"));
-    }
-    return sse(modelText("Reviewed completion"));
-  });
+  const usage: ModelUsage[] = [];
+  const fixture = await localRuntime(
+    (body) => {
+      if (JSON.stringify(body.messages).includes("REQUIRED_REVIEW")) {
+        ++reviewerCalls;
+        return sse(
+          modelText(
+            JSON.stringify({
+              correct: true,
+              explanation: "Checked",
+              confidence: 1,
+              findings: [],
+            }),
+            reportedUsage,
+          ),
+        );
+      }
+      ++writerCalls;
+      if (writerCalls === 1) return sse(modelText("Premature completion", reportedUsage));
+      if (writerCalls === 2) {
+        expect(userTexts(body).at(-1)).toContain("The saved files do not have a passing review.");
+        return sse(modelTool("request_review", {}, "required-review"));
+      }
+      return sse(modelText("Reviewed completion", reportedUsage));
+    },
+    undefined,
+    { onUsage: (record) => usage.push(record) },
+  );
   try {
     const files: Record<string, string> = {};
     for (const name of [
@@ -803,6 +1044,8 @@ test("writer cannot complete before a passing review", async () => {
       IpcMethod.CREATE_SESSION,
       {
         id: "required",
+        class_id: "review-class",
+        role: "note_writer",
         files,
         meta: {
           review: { system: "REQUIRED_REVIEW", prompt: "Review", maxRounds: 1, ...reviewScope },
@@ -821,6 +1064,11 @@ test("writer cannot complete before a passing review", async () => {
     expect(result).toHaveProperty("final_message", "Reviewed completion");
     expect(result).toHaveProperty("review_passed", true);
     expect(reviewerCalls).toBe(1);
+    expect(usage.map(({ class_id, role, cost_usd }) => ({ class_id, role, cost_usd }))).toEqual([
+      { class_id: "review-class", role: "note_writer", cost_usd: null },
+      { class_id: "review-class", role: "note_review", cost_usd: null },
+      { class_id: "review-class", role: "note_writer", cost_usd: null },
+    ]);
   } finally {
     await fixture.close();
   }
@@ -840,7 +1088,7 @@ test.each([false, undefined])("writer cannot finish without approval (%s)", asyn
       );
     }
     return ++writerCalls === 1
-      ? sse(modelTool("review_notes", {}, "review-rejected"))
+      ? sse(modelTool("request_review", {}, "review-rejected"))
       : sse(modelText("Premature completion"));
   });
   try {
@@ -874,7 +1122,7 @@ test.each([false, undefined])("writer cannot finish without approval (%s)", asyn
             events.push(data);
         },
       ),
-    ).rejects.toThrow("Review round limit reached without approval");
+    ).rejects.toThrow("The saved files did not pass review within the round limit.");
     expect(events.map((event) => event.finished)).toEqual([false, true]);
     if (correct === undefined) expect(events[1]).not.toHaveProperty("content");
     else expect(JSON.parse(String(events[1]?.content)).correct).toBe(false);
@@ -887,8 +1135,19 @@ test("an accepted review survives a harmless user message", async () => {
   const writerStarted = Promise.withResolvers<void>();
   let reviews = 0;
   let writers = 0;
+  const projected: RuntimeCallback = async ({ role, session_id }) => {
+    if (session_id === "accepted-review") {
+      expect(role).toBe("note_review");
+      return "REVIEW_CONTEXT";
+    }
+    expect(session_id).toBe("accepted");
+    expect(role).toBe("note_writer");
+    return "WRITER_CONTEXT";
+  };
   const fixture = await localRuntime((body) => {
     if (JSON.stringify(body.messages).includes("ACCEPTED_REVIEW")) {
+      expect(JSON.stringify(body.messages)).toContain("REVIEW_CONTEXT");
+      expect(JSON.stringify(body.messages)).not.toContain("WRITER_CONTEXT");
       ++reviews;
       return sse(
         modelText(
@@ -901,8 +1160,11 @@ test("an accepted review survives a harmless user message", async () => {
         ),
       );
     }
+    const payload = JSON.stringify(body.messages);
+    expect(payload.match(/WRITER_CONTEXT/g)).toHaveLength(1);
+    expect(payload).not.toContain("REVIEW_CONTEXT");
     ++writers;
-    if (writers === 1) return sse(modelTool("review_notes", {}, "accepted-review"));
+    if (writers === 1) return sse(modelTool("request_review", {}, "accepted-review"));
     if (writers === 2)
       return new Response(
         new ReadableStream({
@@ -918,8 +1180,9 @@ test("an accepted review survives a harmless user message", async () => {
         { headers: { "Content-Type": "text/event-stream" } },
       );
     expect(userTexts(body).at(-1)).toBe(nativeSteeringText("Keep the accepted notes unchanged"));
+    expect(payload.match(/Keep the accepted notes unchanged/g)).toHaveLength(1);
     return sse(modelText("Finished"));
-  });
+  }, projected);
   try {
     const files: Record<string, string> = {};
     for (const name of [
@@ -935,6 +1198,8 @@ test("an accepted review survives a harmless user message", async () => {
       IpcMethod.CREATE_SESSION,
       {
         id: "accepted",
+        role: "note_writer",
+        extensions: { context: true, reviewer: { context: true } },
         files,
         meta: {
           review: { system: "ACCEPTED_REVIEW", prompt: "Review", maxRounds: 1, ...reviewScope },
@@ -994,7 +1259,7 @@ test("message admitted during the final review check is delivered", async () => 
       delivered.push(last);
       return sse(modelText("Delivered"));
     }
-    if (writers === 1) return sse(modelTool("review_notes", {}, "late-review"));
+    if (writers === 1) return sse(modelTool("request_review", {}, "late-review"));
     return sse(modelText("Reviewed"));
   });
   try {
@@ -1052,7 +1317,7 @@ test("message admitted during the final review check is delivered", async () => 
 });
 
 for (const maxAttempts of [1, 2, 3]) {
-  for (const exhausted of [false, true]) {
+  for (const exhausted of maxAttempts === 1 ? [true] : [false, true]) {
     test(`board loop ${maxAttempts} attempts ${exhausted ? "exhaustion" : "recovery"} keeps failed text private`, async () => {
       let requests = 0;
       const loop = String.raw`\lambda_1 = \frac{1-\lambda\beta}{1-\lambda}\quad \rho=\lambda_1-\gamma^2`;
@@ -1223,20 +1488,45 @@ test("non-board generation preserves streamed deltas", async () => {
   }
 });
 
+for (const [status, message, recoverable] of [
+  [503, "Recognition service unavailable", true],
+  [401, "Invalid API key", false],
+  [429, "Insufficient credits. Add more credit to continue.", false],
+] as const) {
+  test(`board generation handles provider HTTP ${status}`, async () => {
+    const env = await localRuntime(() =>
+      Response.json({ error: { message } }, { status, headers: { "x-should-retry": "false" } }),
+    );
+    try {
+      const result = env.runtime.dispatch(
+        IpcMethod.GENERATE,
+        {
+          messages: [
+            {
+              role: "user",
+              content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }],
+            },
+          ],
+        },
+        () => {},
+      );
+      if (recoverable) {
+        expect(await result).toMatchObject({
+          content: "",
+          error: { code: "transient_provider", attempts: 1 },
+        });
+      } else {
+        await expect(result).rejects.toThrow(message);
+      }
+    } finally {
+      await env.close();
+    }
+  });
+}
+
 test("cancel interrupts an active board stream", async () => {
   let requests = 0;
   const started = Promise.withResolvers<void>();
-  const originalFetch = globalThis.fetch;
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
-    Object.assign(
-      async (...args: Parameters<typeof fetch>) => {
-        const response = await originalFetch(...args);
-        started.resolve();
-        return response;
-      },
-      { preconnect: originalFetch.preconnect },
-    ),
-  );
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
   const env = await localRuntime(() => {
     ++requests;
@@ -1249,6 +1539,7 @@ test("cancel interrupts an active board stream", async () => {
               'data: {"id":"proof","choices":[{"index":0,"delta":{"role":"assistant","content":"Partial board"},"finish_reason":null}]}\n\n',
             ),
           );
+          started.resolve();
         },
       }),
       { headers: { "Content-Type": "text/event-stream" } },
@@ -1274,14 +1565,16 @@ test("cancel interrupts an active board stream", async () => {
         if (name === RuntimeEvent.LLM_DELTA) deltas.push(data.text);
       },
     );
-    const rejected = expect(result).rejects.toThrow();
+    const outcome = result.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
     await started.promise;
     await env.runtime.dispatch(IpcMethod.CANCEL, { session_id: "active-board" }, () => {});
-    await rejected;
+    expect(await outcome).toMatchObject({ name: "AbortError" });
     expect(requests).toBe(1);
     expect(deltas).toEqual([]);
   } finally {
-    fetchSpy.mockRestore();
     try {
       streamController?.close();
     } catch {
@@ -1400,24 +1693,36 @@ test("messages interrupt a stream within one run", async () => {
 
 test("cancel rejects messages without continuation", async () => {
   const started = Promise.withResolvers<void>();
+  const usage: ModelUsage[] = [];
   let calls = 0;
-  const fixture = await localRuntime(() => {
-    ++calls;
-    return new Response(
-      new ReadableStream({
-        start(controller) {
-          controller.enqueue(
-            new TextEncoder().encode(
-              'data: {"id":"proof","choices":[{"index":0,"delta":{"role":"assistant","content":"Working"},"finish_reason":null}]}\n\n',
-            ),
-          );
-        },
-      }),
-      { headers: { "Content-Type": "text/event-stream" } },
-    );
-  });
+  const fixture = await localRuntime(
+    () => {
+      ++calls;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            const partial = {
+              id: "proof",
+              usage: reportedUsage,
+              choices: [
+                { index: 0, delta: { role: "assistant", content: "Working" }, finish_reason: null },
+              ],
+            };
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(partial)}\n\n`));
+          },
+        }),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    },
+    undefined,
+    { onUsage: (record) => usage.push(record) },
+  );
   try {
-    await fixture.runtime.dispatch(IpcMethod.CREATE_SESSION, { id: "cancel" }, () => {});
+    await fixture.runtime.dispatch(
+      IpcMethod.CREATE_SESSION,
+      { id: "cancel", class_id: "cancel-class" },
+      () => {},
+    );
     const run = fixture.runtime.dispatch(
       IpcMethod.RUN,
       { session_id: "cancel", instruction: "Start" },
@@ -1441,6 +1746,19 @@ test("cancel rejects messages without continuation", async () => {
     await cancel;
     expect(String(await outcome)).toContain("cancelled");
     expect(calls).toBe(1);
+    expect(usage).toEqual([
+      {
+        class_id: "cancel-class",
+        role: "default",
+        provider: "local",
+        model: "proof",
+        input_tokens: 100,
+        output_tokens: 8,
+        cache_read_tokens: 20,
+        cache_write_tokens: 4,
+        cost_usd: null,
+      },
+    ]);
     await fixture.runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "cancel" }, () => {});
     await fixture.runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "cancel" }, () => {});
   } finally {
@@ -1529,7 +1847,7 @@ test("writer messages preserve acceptance for unchanged files", async () => {
       );
     }
     ++writerCalls;
-    if (writerCalls === 1) return sse(modelTool("review_notes", {}, "review-1"));
+    if (writerCalls === 1) return sse(modelTool("request_review", {}, "review-1"));
     if (writerCalls === 2) correctionStarted.resolve();
     return sse(modelText(writerCalls === 2 ? "Correction applied" : "Final answer"));
   });
@@ -1779,12 +2097,13 @@ test("reviewer retains history and refreshes notes across rounds", async () => {
       return sse(modelText(call === 2 ? firstReport : finalReport));
     }
     ++writers;
-    if (writers === 1) return sse(modelTool("review_notes", {}, "review-first"));
+    if (writers === 1) return sse(modelTool("request_review", {}, "review-first"));
     if (writers === 2)
       return sse(
         modelTool("write", { path: "note_knowledge.md", content: corrected }, "correct-note"),
       );
-    if (writers === 3) return sse(modelTool("review_notes", { message: feedback }, "review-again"));
+    if (writers === 3)
+      return sse(modelTool("request_review", { message: feedback }, "review-again"));
     return sse(modelText("Reviewed correction"));
   });
   try {
@@ -1896,7 +2215,7 @@ test("reviewer messages change only the reviewer turn", async () => {
       );
     }
     return sse(
-      ++writers === 1 ? modelTool("review_notes", {}, "review-target") : modelText("Reviewed"),
+      ++writers === 1 ? modelTool("request_review", {}, "review-target") : modelText("Reviewed"),
     );
   });
   try {
@@ -1968,7 +2287,7 @@ test("explicit stop cancels parent and reviewer without delivery", async () => {
   const lifecycle: Record<string, unknown>[] = [];
   const fixture = await localRuntime((body) => {
     if (!JSON.stringify(body.messages).includes("REVIEW_STOP"))
-      return sse(modelTool("review_notes", {}, "review-stop"));
+      return sse(modelTool("request_review", {}, "review-stop"));
     return new Response(
       new ReadableStream({
         start(controller) {
@@ -2077,7 +2396,7 @@ test("reviewer corrects malformed reports in the same round", async () => {
     return sse(
       body.messages.some((message) => message.role === "tool")
         ? modelText("Complete")
-        : modelTool("review_notes", {}, "invalid-review"),
+        : modelTool("request_review", {}, "invalid-review"),
     );
   });
   try {
@@ -2141,10 +2460,14 @@ test("IPC controls require exact message and reopen parameters", () => {
   expect(
     validate(
       ipcRequestSchema,
-      { id: "r", method: IpcMethod.REOPEN_SESSION, params: { id: "writer", files: {} } },
+      {
+        id: "r",
+        method: IpcMethod.REOPEN_SESSION,
+        params: { id: "writer", class_id: "class-1", files: {} },
+      },
       "request",
     ),
-  ).toHaveProperty("method", IpcMethod.REOPEN_SESSION);
+  ).toHaveProperty("params.class_id", "class-1");
   expect(() =>
     validate(
       ipcRequestSchema,
@@ -2184,6 +2507,7 @@ test("IPC accepts registered role identifiers and open tool names", () => {
 
 async function catalogFixture() {
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const { pathname } = new URL(request.url);
@@ -2334,8 +2658,8 @@ test("discover reads the endpoint model list", async () => {
         id: "plain",
         contextWindow: 64_000,
         maxTokens: 4_000,
-        input: ["text", "image"],
-        reasoning: true,
+        input: ["text"],
+        reasoning: false,
       },
       {
         id: "proof",
@@ -2350,7 +2674,7 @@ test("discover reads the endpoint model list", async () => {
   }
 });
 
-test("provider_set creates a provider from the endpoint and provider_remove remaps roles", async () => {
+test("provider edits and removal preserve selectors", async () => {
   const fixture = await catalogFixture();
   try {
     const added = await fixture.runtime.dispatch(
@@ -2376,26 +2700,30 @@ test("provider_set creates a provider from the endpoint and provider_remove rema
       ),
     ).rejects.toThrow("端点没有返回任何模型");
 
+    await expect(
+      fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "local" }, () => {}),
+    ).rejects.toThrow("请先把默认角色切换到其他模型");
+
     const removed = await fixture.runtime.dispatch(
       IpcMethod.PROVIDER_REMOVE,
       { provider: "second" },
       () => {},
     );
     expect(removed.providers.map((provider) => provider.id)).toEqual(["local", "third"]);
-    expect(removed.selectors.note_writer).toBe("@default");
+    expect(removed.selectors.note_writer).toBe("second/plain:high");
+    expect(removed.role_errors.note_writer).toMatchObject({
+      selector: "second/plain:high",
+      error: "No configured model matches the selector.",
+    });
   } finally {
     await fixture.close();
   }
 });
 
-test("provider_set remaps roles left dangling by the last provider removal", async () => {
+test("adding a different provider does not rebind saved selectors", async () => {
   const fixture = await catalogFixture();
   try {
-    await fixture.runtime.dispatch(
-      IpcMethod.PROVIDER_REMOVE,
-      { provider: "second" },
-      () => {},
-    );
+    await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "second" }, () => {});
     await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "local" }, () => {});
     const added = await fixture.runtime.dispatch(
       IpcMethod.PROVIDER_SET,
@@ -2408,13 +2736,10 @@ test("provider_set remaps roles left dangling by the last provider removal", asy
       () => {},
     );
     expect(added.providers.map((provider) => provider.id)).toEqual(["third"]);
-    expect(added.selectors.default).toBe("third/plain");
-    expect(added.roles.default).toMatchObject({ provider: "third", model: "plain" });
-    for (const [role, selector] of Object.entries(added.selectors)) {
-      if (role === AgentRole.DEFAULT) continue;
-      expect(selector).toBe("@default");
-      expect(added.roles[role as string]).toEqual(added.roles.default);
-    }
+    expect(added.selectors.default).toBe("local/proof:off");
+    expect(added.selectors.note_writer).toBe("second/plain:high");
+    expect(added.roles).toEqual({});
+    expect(added.role_errors.default).toMatchObject({ selector: "local/proof:off" });
     // An unresolvable selector passed explicitly still fails.
     await expect(
       fixture.runtime.dispatch(
@@ -2423,6 +2748,13 @@ test("provider_set remaps roles left dangling by the last provider removal", asy
         () => {},
       ),
     ).rejects.toThrow();
+    const assigned = await fixture.runtime.dispatch(
+      IpcMethod.ROLE_SET,
+      { role: AgentRole.DEFAULT, selector: "third/plain" },
+      () => {},
+    );
+    expect(assigned.roles.default).toMatchObject({ provider: "third", model: "plain" });
+    expect(assigned.role_errors.note_writer.selector).toBe("second/plain:high");
   } finally {
     await fixture.close();
   }
@@ -2448,6 +2780,158 @@ test("role_set rewrites one selector and keeps the rest", async () => {
     expect(
       (await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, () => {})).selectors.note_writer,
     ).toBe("local/proof:high");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a text-only provider stays usable across role registration and restart", async () => {
+  const fixture = await persistenceFixture();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname.endsWith("/models")) return Response.json({ data: [{ id: "proof" }] });
+      if (pathname.endsWith("/chat/completions")) return sse(modelText("Text works"));
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const board = "board_recognition";
+  const generateParams = { messages: [{ role: "user", content: "Read" }] };
+  const extraRole: RoleDefinition = { id: "image_check", title: "Image check", input: ["image"] };
+  let restored: Runtime | undefined;
+  try {
+    await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "local" }, fixture.emit);
+    const staged = await fixture.runtime.dispatch(
+      IpcMethod.PROVIDER_SET,
+      {
+        id: "local",
+        base_url: `http://127.0.0.1:${server.port}/v1`,
+        api: "openai-completions",
+        auth: "none",
+      },
+      fixture.emit,
+    );
+    expect(staged.roles.default.model).toBe("proof");
+    expect(staged.roles[board]).toBeUndefined();
+    expect(staged.role_errors[board]).toEqual({
+      selector: "@default",
+      error: "Model local/proof does not support image input.",
+    });
+    await expect(
+      fixture.runtime.dispatch(IpcMethod.CONFIGURE, staged.definitions, fixture.emit),
+    ).rejects.toThrow(/board_recognition.*image input/);
+    const synced = await fixture.runtime.dispatch(
+      IpcMethod.ROLES_SYNC,
+      {
+        roles: [...registeredRoles, extraRole],
+        selectors: { ...staged.selectors, compaction: "local/retired" },
+      },
+      fixture.emit,
+    );
+    expect(synced.role_errors.image_check).toEqual(staged.role_errors[board]);
+    const edited = await fixture.runtime.dispatch(
+      IpcMethod.ROLE_SET,
+      { role: "note_writer", selector: "local/proof" },
+      fixture.emit,
+    );
+    expect(edited.roles.note_writer.model).toBe("proof");
+    const provider = {
+      id: "local",
+      definition: { ...edited.definitions.models.providers.local, headers: { "X-Test": "staged" } },
+    };
+    validate(
+      ipcRequestSchema,
+      { id: "provider", method: IpcMethod.PROVIDER_SET, params: provider },
+      "provider definition edit",
+    );
+    await fixture.runtime.dispatch(IpcMethod.PROVIDER_SET, provider, fixture.emit);
+    const settings = fixture.snapshots.at(-1)?.settings;
+    if (!settings) throw new Error("Missing staged settings");
+    await fixture.runtime.close();
+    restored = new Runtime(fixture.root, { ...settings, save: () => {} }, undefined, [
+      ...registeredRoles,
+      extraRole,
+    ]);
+    const info = await restored.dispatch(IpcMethod.INFO, {}, fixture.emit);
+    expect(info.roles).toEqual(edited.roles);
+    expect(info.role_errors).toEqual(edited.role_errors);
+    await expect(
+      restored.dispatch(IpcMethod.GENERATE, { ...generateParams, role: board }, fixture.emit),
+    ).rejects.toThrow(/board_recognition.*@default.*image input/);
+    const generated = await restored.dispatch(IpcMethod.GENERATE, generateParams, fixture.emit);
+    expect(generated).toHaveProperty("content", "Text works");
+    const opened = await restored.dispatch(IpcMethod.CREATE_SESSION, { id: "text" }, fixture.emit);
+    expect(opened).toMatchObject({ model: "proof" });
+    await expect(
+      restored.dispatch(IpcMethod.COMPACT, { session_id: "text" }, fixture.emit),
+    ).rejects.toThrow(/compaction.*local\/retired.*No configured model/);
+    const withVision = await restored.dispatch(
+      IpcMethod.MODELS_SET,
+      {
+        provider: "local",
+        models: [...staged.providers[0].models, { id: "vision", input: ["text", "image"] }],
+      },
+      fixture.emit,
+    );
+    expect(withVision.selectors[board]).toBe("@default");
+    expect(withVision.role_errors[board]).toEqual(staged.role_errors[board]);
+    const bound = await restored.dispatch(
+      IpcMethod.ROLE_SET,
+      { role: board, selector: "local/vision" },
+      fixture.emit,
+    );
+    expect(bound.roles[board]).toMatchObject({ provider: "local", model: "vision" });
+    expect(bound.role_errors[board]).toBeUndefined();
+    expect(bound.role_errors.image_check).toEqual(staged.role_errors[board]);
+  } finally {
+    await restored?.close();
+    await fixture.close();
+    server.stop(true);
+  }
+});
+
+test("role edits reject invalid branches and protect runnable alias dependents", async () => {
+  const fixture = await catalogFixture();
+  const emit = () => {};
+  const edit = (role: string, selector: string) =>
+    fixture.runtime.dispatch(IpcMethod.ROLE_SET, { role, selector }, emit);
+  try {
+    await fixture.runtime.dispatch(
+      IpcMethod.MODELS_SET,
+      { provider: "second", models: [{ id: "plain", input: ["text"] }] },
+      emit,
+    );
+    await edit("note_writer", "local/proof");
+    await edit("note_chunk", "@note_writer");
+    const before = await edit("board_recognition", "@note_chunk");
+    await expect(edit("note_writer", "second/plain")).rejects.toThrow(
+      /board_recognition.*@note_chunk.*image input/,
+    );
+    await expect(edit("note_writer", "local/proof, @note_chunk")).rejects.toThrow(
+      "Invalid role alias cycle",
+    );
+    await expect(edit("note_writer", "local/proof, pi/missing:high")).rejects.toThrow(
+      /Invalid role alias.*pi\/missing:high/,
+    );
+    await expect(edit("note_writer", "local/proof, ")).rejects.toThrow("Invalid selector");
+    await expect(edit("note_writer", "local/proof, local/proof:oops")).rejects.toThrow(
+      "Invalid thinking level",
+    );
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.ROLES_SYNC,
+        {
+          roles: registeredRoles,
+          selectors: { ...before.selectors, ask_instant: "local/proof, @missing" },
+        },
+        emit,
+      ),
+    ).rejects.toThrow(/Invalid role alias.*ask_instant.*@missing/);
+    const after = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, emit);
+    expect(after.selectors).toEqual(before.selectors);
+    expect(after.roles.board_recognition).toEqual(before.roles.board_recognition);
   } finally {
     await fixture.close();
   }
@@ -2479,7 +2963,7 @@ test("review extensions enforce tools and ordered hooks", async () => {
       if (!review) {
         expect(JSON.stringify(body)).not.toContain("audit_document");
         return sse(
-          ++writers === 1 ? modelTool("review_notes", {}, "extension-review") : modelText("Done"),
+          ++writers === 1 ? modelTool("request_review", {}, "extension-review") : modelText("Done"),
         );
       }
       expect(JSON.stringify(body.messages)).toContain("Review extension criterion");
@@ -2698,84 +3182,6 @@ test("registered roles prune stale settings and preserve custom assignments", as
         fixture.emit,
       ),
     ).rejects.toThrow("Unknown role");
-  } finally {
-    await fixture.close();
-  }
-});
-
-test("saving provider and models skips role validation until roles are configured", async () => {
-  const fixture = await catalogFixture();
-  try {
-    await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "second" }, () => {});
-    await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "local" }, () => {});
-
-    // Adding a text-only provider with validate_roles=false succeeds even though
-    // board_recognition requires image input and default points to a removed model.
-    const info = await fixture.runtime.dispatch(
-      IpcMethod.CONFIGURE,
-      {
-        models: {
-          providers: {
-            textonly: {
-              baseUrl: `${fixture.base}/v1`,
-              api: "openai-completions",
-              auth: "none",
-              models: [{ id: "plain", input: ["text"] }],
-            },
-          },
-        },
-        roles: { default: "local/proof:off", board_recognition: "@default" },
-        validate_roles: false,
-      },
-      () => {},
-    );
-    expect(info).toMatchObject({
-      providers: [{ id: "textonly" }],
-      roles: {},
-    });
-
-    // Updating models on that provider also succeeds without role validation.
-    const updated = await fixture.runtime.dispatch(
-      IpcMethod.MODELS_SET,
-      {
-        provider: "textonly",
-        models: [
-          { id: "plain", input: ["text"] },
-          { id: "vision", input: ["text", "image"] },
-        ],
-      },
-      () => {},
-    );
-    expect(updated.providers[0].models.map((m) => m.id)).toEqual(["plain", "vision"]);
-
-    // Configuring default role validates that role, without blocking on board_recognition.
-    const configuredDefault = await fixture.runtime.dispatch(
-      IpcMethod.ROLE_SET,
-      { role: "default", selector: "textonly/plain" },
-      () => {},
-    );
-    expect(configuredDefault.roles.default).toMatchObject({ provider: "textonly", model: "plain" });
-    expect(configuredDefault.roles.board_recognition).toBeUndefined();
-
-    // Configuring board_recognition to a text-only model is rejected.
-    await expect(
-      fixture.runtime.dispatch(
-        IpcMethod.ROLE_SET,
-        { role: "board_recognition", selector: "textonly/plain" },
-        () => {},
-      ),
-    ).rejects.toThrow("requires image input");
-
-    // Configuring board_recognition to the vision model succeeds.
-    const configuredBoard = await fixture.runtime.dispatch(
-      IpcMethod.ROLE_SET,
-      { role: "board_recognition", selector: "textonly/vision" },
-      () => {},
-    );
-    expect(configuredBoard.roles.board_recognition).toMatchObject({
-      provider: "textonly",
-      model: "vision",
-    });
   } finally {
     await fixture.close();
   }

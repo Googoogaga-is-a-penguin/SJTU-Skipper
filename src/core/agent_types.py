@@ -99,6 +99,7 @@ class FinishReason(StrEnum):
 class GenerationErrorCode(StrEnum):
     THINKING_LOOP = "thinking_loop"
     TOKEN_LIMIT = "token_limit"
+    TRANSIENT_PROVIDER = "transient_provider"
 
 
 class AgentToolName(StrEnum):
@@ -160,7 +161,6 @@ class AgentRunResult:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_miss_tokens: int = 0
-    cost: float = 0.0
     review_passed: bool = False
 
 

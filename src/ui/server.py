@@ -230,7 +230,20 @@ def create_app(runtime: Runtime) -> FastAPI:
             "plugin_order": runtime.plugins.order,
         }
 
-    def prepare_page(page: str, doc: str = "") -> str:
+    class_page_prefix = "input:session:"
+
+    def prepare_class_page(page: str) -> tuple[str, dict[str, Any]]:
+        class_id = page.removeprefix(class_page_prefix)
+        if (
+            not class_id
+            or class_id in {".", "..", "boot"}
+            or any(char in class_id for char in "/\\\0")
+        ):
+            raise ValueError("Invalid class ID")
+        service = runtime.services.require("input")
+        return class_id, service.ensure_class_page(class_id)
+
+    def prepare_page(page: str, doc: str = "", *, active: bool = True) -> str | None:
         notes = page.startswith("reader:notes:") and page.endswith(
             (":notes", ":chunk-notes")
         )
@@ -250,12 +263,30 @@ def create_app(runtime: Runtime) -> FastAPI:
                 service = runtime.services.require("notes")
                 if logs:
                     service.open_logs(sid)
-                elif kind == "chunk-notes":
-                    result = service.open_chunk_notes(sid, doc or "knowledge")
-                    if not result.get("ok"):
-                        raise KeyError(result.get("message", "Cannot open chunk notes"))
                 else:
-                    service.open_notes(sid, doc or "knowledge")
+                    open_notes = (
+                        service.open_chunk_notes
+                        if kind == "chunk-notes"
+                        else service.open_notes
+                    )
+                    result = open_notes(sid, doc or "knowledge")
+                    if not result["ok"]:
+                        if not active:
+                            return None
+                        raise KeyError(result["message"])
+        if page.startswith(("teaching:plan:", "teaching:logs:")):
+            _, kind, sid = page.split(":", 2)
+            if not sid or Path(sid).name != sid or sid in {".", "..", "boot"}:
+                raise ValueError("Invalid class ID")
+            if not runtime.ui.has_page(page):
+                runtime.services.require("teaching.page")(sid, kind)
+        if page.startswith("conversation:"):
+            service = runtime.services.get("conversation")
+            conversation = (
+                service.get(page.removeprefix("conversation:")) if service else None
+            )
+            if conversation is not None:
+                sid = str(conversation.context.get("session_id") or "")
         if page and not runtime.ui.has_page(page):
             raise KeyError("Page not found")
         return sid
@@ -269,19 +300,37 @@ def create_app(runtime: Runtime) -> FastAPI:
         )
         with navigation_scope(navigation):
             for page in navigation.pages.copy():
-                if page != request.page:
-                    prepare_page(page)
-            sid = prepare_page(request.page, request.doc)
-            navigation.class_id = sid or request.class_id
-            if navigation.class_id:
-                navigation.class_meta = runtime.services.require("input").resolve_class(
-                    navigation.class_id
+                if page.startswith("conversation:") and not runtime.ui.has_page(page):
+                    navigation.pages.remove(page)
+                    if page == navigation.page:
+                        navigation.page = ""
+                elif page != navigation.page:
+                    try:
+                        if page.startswith(class_page_prefix):
+                            prepare_class_page(page)
+                        elif prepare_page(page, active=False) is None:
+                            navigation.pages.remove(page)
+                    except (KeyError, ServiceNotFound, ValueError):
+                        navigation.pages.remove(page)
+            if request.page and not navigation.page:
+                navigation.page = navigation.pages[-1] if navigation.pages else ""
+            if navigation.page.startswith(class_page_prefix):
+                navigation.class_id, navigation.class_meta = prepare_class_page(
+                    navigation.page
                 )
-            navigation.page = request.page
-            navigation.doc = request.doc if request.page.startswith("reader:") else ""
-            if request.page.startswith("reader:"):
+            else:
+                sid = prepare_page(navigation.page, request.doc)
+                navigation.class_id = sid or request.class_id
+                if navigation.class_id:
+                    navigation.class_meta = runtime.services.require(
+                        "input"
+                    ).resolve_class(navigation.class_id)
+            navigation.doc = (
+                request.doc if navigation.page.startswith("reader:") else ""
+            )
+            if navigation.page.startswith("reader:"):
                 navigation.doc = runtime.services.require("reader").navigation(
-                    request.page
+                    navigation.page
                 )
             if navigation.page and navigation.page not in navigation.pages:
                 navigation.pages.append(navigation.page)
@@ -305,7 +354,9 @@ def create_app(runtime: Runtime) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         navigation = request_navigation(navigation_request)
         with navigation_scope(navigation):
-            return JSONResponse(runtime.ui.state())
+            return JSONResponse(
+                {**runtime.ui.state(), "navigation": navigation.to_dict()}
+            )
 
     @app.post("/api/ui/navigate")
     def navigate(request: NavigationRequest) -> JSONResponse:
@@ -318,7 +369,10 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.post("/api/ui/action")
     def ui_action(request: ActionRequest) -> JSONResponse:
-        navigation = request_navigation(request.navigation)
+        target = request.navigation
+        if request.page_id and request.page_id.startswith(class_page_prefix):
+            target = target.model_copy(update={"page": request.page_id})
+        navigation = request_navigation(target)
         with navigation_scope(navigation):
             result = runtime.ui.dispatch_action(
                 request.action,

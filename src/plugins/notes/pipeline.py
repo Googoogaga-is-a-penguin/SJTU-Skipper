@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import shutil
@@ -10,29 +9,33 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+from zoneinfo import ZoneInfo
 
+from core.agent_activity import apply_execution_event, execution_agent
 from core.agent_types import (
     AgentEventType,
     AgentToolName,
     ExecutionRole,
     ExecutionStatus,
-    ExecutionBlockKind,
-    ExecutionBlockStatus,
-    GenerationErrorCode,
 )
+from core.class_material import collect_material, read_log, render
 from core.coverage import CoverageStore
 from core.file_access import publication_lock
 from core.events import Event
+from core.lecture import lecture_id
+from core.media import MediaKind
 from core.navigation import current_navigation
-from core.streams import MediaKind, StreamKind
-from core.ui import StatusLabel, TaskState
+from core.streams import StreamKind
 from core.settings_spec import SettingsSpec, SettingType
+from core.ui import TaskState
 from core.workspace import FileWorkspace
 from core.note_document import parse_blocks, strip_blocks
 
-from .material import chunk_material, collect_material, digest, read_log, render
+from .material import chunk_material, digest
 from .types import (
     ChunkState,
     ContinuationStage,
@@ -40,30 +43,25 @@ from .types import (
     NotePhase,
     NotePublication,
     NoteTaskKind,
+    NoteMode,
 )
 from .prompts import (
     CHUNK,
+    CHUNK_SYSTEM,
     REVIEW,
     KINDS,
     LABELS,
     MODE_LABELS,
+    SUPPLEMENT_LABELS,
+    SupplementLevel,
     NOTE_HEADERS,
     REVIEW_SYSTEM,
     SOURCE_FILENAME,
-    SUPPLEMENT_LABELS,
     SYSTEM,
     WRITER,
-    system_prompt_for_mode,
-    system_prompt_for_supplement,
+    note_scope,
+    supplement_scope,
 )
-
-LOG = logging.getLogger("lecture_agent.plugin.notes")
-
-
-def _fmt_seconds(seconds: float) -> str:
-    minutes = int(seconds) // 60
-    rest = int(seconds) % 60
-    return f"{minutes:02d}:{rest:02d}"
 
 
 class NotesPipeline:
@@ -136,17 +134,27 @@ class NotesPipeline:
             ),
             (
                 "generation_mode",
-                "default",
+                NoteMode.DEFAULT,
                 SettingType.SELECT,
                 "笔记生成模式",
                 "提示词",
-                "选择完整笔记使用的提示词；默认保持完整笔记提示词不变．",
+                "选择写作和审阅共用的内容范围．",
                 190,
-                tuple((key, label) for key, label in MODE_LABELS.items()),
+                tuple(MODE_LABELS.items()),
+            ),
+            (
+                "supplement_level",
+                SupplementLevel.NONE,
+                SettingType.SELECT,
+                "课外补充范围",
+                "提示词",
+                "适用于完整笔记．补齐课堂内容不受此设置限制．",
+                195,
+                tuple(SUPPLEMENT_LABELS.items()),
             ),
             (
                 "chunk_system_prompt",
-                SYSTEM,
+                CHUNK_SYSTEM,
                 SettingType.TEXT,
                 "分段笔记提示词",
                 "提示词",
@@ -181,26 +189,11 @@ class NotesPipeline:
                     group="笔记",
                     section=section,
                     order=order,
+                    options=extra[0] if extra else (),
                     description=description,
                 ),
                 plugin_id=self.id,
             )
-        self.settings.register(
-            SettingsSpec(
-                key="notes.supplement_level",
-                label="课外补充程度",
-                type=SettingType.SELECT,
-                default="mentioned",
-                group="笔记",
-                section="提示词",
-                order=230,
-                options=tuple((key, label) for key, label in SUPPLEMENT_LABELS.items()),
-                description=(
-                    "控制笔记在课堂内容之外补多少．补全内容会用标记与课堂原话区分．"
-                ),
-            ),
-            plugin_id=self.id,
-        )
         self.condition = threading.Condition(threading.RLock())
         self.sessions = {}
         self.queue = deque()
@@ -218,7 +211,6 @@ class NotesPipeline:
             sid = path.parent.parent.name
             if sid != "boot":
                 self._state(sid)
-        self._revive_interrupted()
         ctx.ui.register_task_provider(self.running_tasks, plugin_id=self.id)
         ctx.ui.register_action("notes.message", self.message, plugin_id=self.id)
         for event in (
@@ -250,31 +242,28 @@ class NotesPipeline:
             raise ValueError("A class ID is required")
         if sid not in self.sessions:
             path = self._directory(sid) / "state.json"
-            default_state = {
-                "session_id": sid,
-                "source_digest": "",
-                "chunks": [],
-                "published_end": 0.0,
-                "finalize_requested": False,
-                "phase": NotePhase.COLLECTING,
-                "error": "",
-            }
-            state: dict[str, Any] = default_state
-            if path.exists():
-                try:
-                    loaded = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    LOG.warning("note state %s is unreadable; starting over", path)
-                    loaded = None
-                if isinstance(loaded, dict):
-                    state = loaded
-            for key, value in default_state.items():
-                state.setdefault(key, value)
-            restored = state is not default_state
-            file_phase = str(state.get("phase") or "")
-            manual_stop = bool(state.get("restart_cancelled"))
+            state: dict[str, Any] = (
+                json.loads(path.read_text(encoding="utf-8"))
+                if path.exists()
+                else {
+                    "session_id": sid,
+                    "published_digest": "",
+                    "chunks": [],
+                    "published_end": 0.0,
+                    "finalize_requested": False,
+                    "phase": NotePhase.COLLECTING,
+                    "error": "",
+                }
+            )
+            restored = path.exists()
             state["phase"] = NotePhase(state["phase"])
             state.setdefault("review_passed", False)
+            if "published_digest" not in state:
+                state["published_digest"] = (
+                    self._published_source_digest(sid)
+                    if state["phase"] == NotePhase.PUBLISHED
+                    else ""
+                )
             for chunk in state["chunks"]:
                 chunk["state"] = ChunkState(chunk["state"])
                 if (
@@ -293,35 +282,14 @@ class NotesPipeline:
                 for chunk in state["chunks"]
                 if chunk["state"] == ChunkState.FAILED
             ]
-            visual_errors = []
-            for record in read_log(
-                self.ctx.data_dir / "sessions" / sid / "visual.jsonl"
-            ):
-                if detail := record.get("error"):
-                    visual_errors.append(
-                        {
-                            "source": StreamKind.VISUAL,
-                            "start": record["start"],
-                            "end": record["end"],
-                            "error": detail["message"],
-                            "code": detail["code"],
-                            "attempts": detail["attempts"],
-                        }
-                    )
-            state["errors"].extend(self._unresolved_errors(sid, visual_errors))
+            state["errors"].extend(self._board_errors(sid))
             if restored:
                 state["finalize_requested"] = False
-                if state["phase"] not in (NotePhase.PUBLISHED, NotePhase.DELETED):
-                    # A run saved mid-flight (chunking/collecting/writing) was
-                    # cut off by a process shutdown and is a resume candidate;
-                    # a run saved as CANCELLED/FAILED stays dead until the
-                    # user explicitly continues it (stop()/reset() persist
-                    # restart_cancelled, kills leave it absent).
-                    if not manual_stop and file_phase not in (
-                        str(NotePhase.CANCELLED),
-                        str(NotePhase.FAILED),
-                    ):
-                        state["interrupted"] = True
+                if state["phase"] not in (
+                    NotePhase.PUBLISHED,
+                    NotePhase.DELETED,
+                    NotePhase.FAILED,
+                ):
                     state["phase"] = NotePhase.CANCELLED
                 state["restart_cancelled"] = True
             self.sessions[sid] = state
@@ -368,7 +336,7 @@ class NotesPipeline:
         directory.mkdir(parents=True, exist_ok=True)
         fields = (
             "session_id",
-            "source_digest",
+            "published_digest",
             "chunks",
             "published_end",
             "finalize_requested",
@@ -377,153 +345,140 @@ class NotesPipeline:
             "review_passed",
             "deleted",
             "writer",
-            # Persisted so a manual stop() is never mistaken for a kill
-            # interrupted by shutdown.
-            "restart_cancelled",
         )
         path = directory / "state.json"
         temporary = path.with_suffix(".tmp")
         temporary.write_text(
-            json.dumps(
-                {key: state.get(key) for key in fields}, ensure_ascii=False
-            ),
+            json.dumps({key: state[key] for key in fields}, ensure_ascii=False),
             encoding="utf-8",
         )
         os.replace(temporary, path)
 
-    def _input_ended(self, sid) -> bool:
-        """True when the class's input session closed cleanly (or is only
-        known from disk), so no more material will arrive on its own."""
-        session = self.ctx.streams.get_session(sid)
-        if session is not None:
-            if session.meta.get("processing_cancelled") or session.meta.get(
-                "input_failed"
-            ):
-                return False
-            return session.ended_at is not None or session.input_done
-        path = self.ctx.data_dir / "sessions" / sid / "meta.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        meta = data.get("meta") or {}
-        return bool(data.get("ended_at")) and not (
-            meta.get("processing_cancelled") or meta.get("input_failed")
-        )
-
-    def _revive_interrupted(self) -> None:
-        """Restart note runs that a shutdown killed mid-flight.
-
-        Only runs whose input finished cleanly are resumed here; runs whose
-        input was interrupted stay cancelled until processing continues,
-        which emits ``session.started`` and revives them through ``_event``.
-        Runs the user stopped deliberately keep ``restart_cancelled`` and
-        wait for an explicit start.
-        """
-        for sid in list(self.sessions):
-            state = self.sessions[sid]
-            if not state.get("interrupted") or state.get("deleted"):
-                continue
-            if not self._input_ended(sid):
-                continue
-            try:
-                if self.start(sid):
-                    LOG.info("resumed interrupted note run for %s", sid)
-            except Exception:  # noqa: BLE001 - one bad class must not block boot
-                LOG.exception("failed to resume note run for %s", sid)
+    def _board_errors(self, sid):
+        for record in read_log(self._directory(sid).parent / "visual.jsonl"):
+            if detail := record.get("error"):
+                yield {
+                    "source": StreamKind.VISUAL,
+                    "start": record["start"],
+                    "end": record["end"],
+                    "error": detail["message"],
+                    "code": detail["code"],
+                    "attempts": detail["attempts"],
+                }
 
     def _event(self, event):
         sid = str(event.get("session_id", ""))
         if not sid or sid == "boot":
             return
-        session = self.ctx.streams.get_session(sid)
-        if getattr(event, "type", "") == "session.started":
+        event_type = getattr(event, "type", "")
+        started = event_type == "session.started"
+        if started:
+            session = self.ctx.streams.get_session(sid)
             if session is None or event.get("started_at") != session.started_at:
                 return
-            with self.condition:
-                state = self._state(sid)
+        with self.condition:
+            state = self._state(sid)
+            if started:
                 state.pop("restart_cancelled", None)
-                state.pop("interrupted", None)
-                meta = dict(getattr(session, "meta", None) or {})
-                fill_for = str(meta.get("fill_for") or "")
-                if fill_for:
-                    for target_sid in {sid, fill_for}:
-                        target_state = self._state(target_sid)
-                        target_state["errors"] = [
-                            row
-                            for row in target_state["errors"]
-                            if row.get("source")
-                            not in (StreamKind.VISUAL, StreamKind.TRANSCRIPT)
-                        ]
-                if state["phase"] == NotePhase.CANCELLED:
-                    # The class is being processed again: restore the chunks
-                    # that the previous shutdown cancelled so the coordinator
-                    # can regenerate them.
+                if event.get("meta", {}).get("fill_for"):
+                    state["errors"] = [
+                        row
+                        for row in state["errors"]
+                        if row.get("source") != StreamKind.VISUAL
+                    ]
+                    state["errors"].extend(self._board_errors(sid))
+                if (
+                    state["phase"] == NotePhase.CANCELLED
+                    and not state["published_digest"]
+                ):
                     state["phase"] = NotePhase.COLLECTING
                     state["error"] = ""
                     for chunk in state["chunks"]:
                         if chunk["state"] == ChunkState.CANCELLED:
                             chunk["state"] = ChunkState.PENDING
                     self._save(state)
-        with self.condition:
-            state = self._state(sid)
             if event.get("error"):
                 failure = {"source": event.get("stream"), **event.get("error")}
                 key = lambda row: tuple(
                     row.get(name) for name in ("source", "start", "end", "code")
                 )
-                if failure.get("code") != GenerationErrorCode.THINKING_LOOP or not any(
+                if failure["source"] != StreamKind.VISUAL or not any(
                     key(row) == key(failure) for row in state["errors"]
                 ):
                     state["errors"].append(failure)
             self.condition.notify_all()
+            refresh = state["published_digest"] and (
+                started
+                or event_type == "session.stopped"
+                or (event_type == "stream.sealed" and event.get("final"))
+            )
+        if refresh:
+            self.ctx.ui.refresh("notes.source")
 
     def start(self, session_id=None) -> bool:
-
         sid = self._sid(session_id)
         if not sid or sid == "boot":
             return False
         records = collect_material(self.ctx, sid)
         session = self.ctx.streams.get_session(sid)
+        if session is not None and (
+            session.meta.get("input_failed") or session.meta.get("processing_cancelled")
+        ):
+            return False
         if not records and (session is None or session.ended_at is not None):
             return False
         with self.condition:
-            if self.closed:
-                return False
             state = self._state(sid)
-            if state.get("deleted"):
+            generation = self._generation_state(sid)
+            if self.closed or generation == GenerationState.GENERATING:
                 return False
-            # An explicit start may revive a run that a shutdown interrupted
-            # or that the user stopped/failed earlier.  A published note is
-            # still left untouched.
-            has_failed_chunks = any(
-                chunk["state"] in (ChunkState.CANCELLED, ChunkState.FAILED)
-                for chunk in state["chunks"]
-            )
-            material_changed = bool(records) and digest(records) != state.get(
-                "source_digest"
-            )
-            revivable = (
-                state.get("restart_cancelled")
-                or state.get("interrupted")
-                or state["phase"] in (NotePhase.CANCELLED, NotePhase.FAILED)
-                or has_failed_chunks
-                or (state["phase"] == NotePhase.PUBLISHED and material_changed)
-            )
-            if revivable:
-                state.pop("restart_cancelled", None)
-                state.pop("interrupted", None)
-                state["phase"] = NotePhase.COLLECTING
-                state["error"] = ""
-                for chunk in state["chunks"]:
-                    if chunk["state"] in (ChunkState.CANCELLED, ChunkState.FAILED):
-                        chunk["state"] = ChunkState.PENDING
-                        chunk["error"] = ""
-            elif self._generation_state(sid) != GenerationState.NOT_STARTED:
+            if state["published_digest"] or state["phase"] == NotePhase.PUBLISHED:
                 return False
+            incomplete = (ChunkState.CANCELLED, ChunkState.FAILED)
+            state.pop("restart_cancelled", None)
+            state["error"] = ""
+            state["errors"] = [row for row in state["errors"] if "chunk" not in row]
+            for chunk in state["chunks"]:
+                if chunk["state"] in incomplete:
+                    chunk.update(state=ChunkState.PENDING, error="")
             state["deleted"] = False
             state["phase"] = NotePhase.COLLECTING
             state["finalize_requested"] = True
+            self._save(state)
+            self.condition.notify_all()
+        return True
+
+    def _updated_source(self, sid, state, generation):
+        if (
+            not state["published_digest"]
+            or generation != GenerationState.FINISHED
+            or not self._readiness(sid, [])[1]
+        ):
+            return False
+        session = self.ctx.streams.get_session(sid)
+        if session is not None and (
+            session.meta.get("input_failed") or session.meta.get("processing_cancelled")
+        ):
+            return False
+        records = collect_material(self.ctx, sid)
+        return (
+            bool(records) and self._source_digest(records) != state["published_digest"]
+        )
+
+    def update(self, session_id=None):
+        sid = self._sid(session_id)
+        if not sid:
+            return False
+        with self.condition:
+            state = self._state(sid)
+            if self.closed or not self._updated_source(
+                sid, state, self._generation_state(sid)
+            ):
+                return False
+            state.pop("restart_cancelled", None)
+            state.update(phase=NotePhase.WRITING, error="", finalize_requested=False)
+            state["errors"] = [row for row in state["errors"] if row.get("chunk") != -1]
+            self.queue.append((sid, NoteTaskKind.FINAL, -1))
             self._save(state)
             self.condition.notify_all()
         return True
@@ -532,22 +487,17 @@ class NotesPipeline:
         sid = self._sid(session_id)
         if not sid:
             return False
-        records = collect_material(self.ctx, sid)
         with self.condition:
             state = self._state(sid)
             if (
                 state.get("restart_cancelled")
-                or state["phase"] in (NotePhase.FAILED, NotePhase.CANCELLED)
+                or state["published_digest"]
+                or state["phase"]
+                in (NotePhase.PUBLISHED, NotePhase.FAILED, NotePhase.CANCELLED)
                 or state.get("deleted")
             ):
                 return False
-            if state["phase"] == NotePhase.PUBLISHED:
-                if not records or digest(records) == state.get("source_digest"):
-                    return False
-                state["phase"] = NotePhase.COLLECTING
-                state["error"] = ""
             state["finalize_requested"] = True
-            self._save(state)
             self.condition.notify_all()
         return True
 
@@ -714,7 +664,7 @@ class NotesPipeline:
                 (notes.parent / SOURCE_FILENAME).unlink(missing_ok=True)
             state.update(
                 chunks=[],
-                source_digest="",
+                published_digest="",
                 published_end=0.0,
                 phase=NotePhase.DELETED,
                 error="",
@@ -743,12 +693,15 @@ class NotesPipeline:
                 "published_end": 0.0,
                 "review_passed": False,
                 "completed_chunks": 0,
+                "failed_chunks": 0,
                 "total_chunks": 0,
                 "expected_chunks": None,
                 "chunk_enabled": bool(self.setting("notes.chunks_enabled", True)),
                 "tasks": [],
                 "error": "",
                 "errors": [],
+                "has_publication": False,
+                "can_update": False,
             }
         with self.condition:
             state = self._state(sid)
@@ -768,14 +721,14 @@ class NotesPipeline:
             writer = state.get("writer")
             if (
                 writer
-                and state["phase"] == NotePhase.PUBLISHED
+                and (state["published_digest"] or state["phase"] == NotePhase.PUBLISHED)
                 and not any(
                     agent.get("session_id") == writer["session_id"]
                     for task in (*history, *self.agent_tasks.values())
                     for agent in task["agents"].values()
                 )
             ):
-                main = self._execution_agent(
+                main = execution_agent(
                     "main",
                     ExecutionRole.WRITER,
                     writer["name"],
@@ -790,24 +743,28 @@ class NotesPipeline:
                         "agents": {"main": main},
                     }
                 )
+            generation = self._generation_state(sid)
             return {
                 "session_id": sid,
-                "generation_state": self._generation_state(sid),
+                "generation_state": generation,
                 "phase": state["phase"],
+                "has_publication": bool(state["published_digest"])
+                or state["phase"] == NotePhase.PUBLISHED,
+                "can_update": self._updated_source(sid, state, generation),
                 "pending_chunks": sum(
                     c["state"] == ChunkState.PENDING for c in state["chunks"]
                 ),
                 "running_chunks": sum(
                     c["state"] == ChunkState.RUNNING for c in state["chunks"]
                 ),
+                "failed_chunks": sum(
+                    c["state"] in (ChunkState.FAILED, ChunkState.CANCELLED)
+                    for c in state["chunks"]
+                ),
                 "published_end": state["published_end"],
                 "review_passed": state["review_passed"],
                 "completed_chunks": sum(
                     c["state"] in (ChunkState.DONE, ChunkState.EMPTY)
-                    for c in state["chunks"]
-                ),
-                "failed_chunks": sum(
-                    c["state"] in (ChunkState.FAILED, ChunkState.CANCELLED)
                     for c in state["chunks"]
                 ),
                 "total_chunks": len(state["chunks"]),
@@ -826,9 +783,6 @@ class NotesPipeline:
                 ),
                 "error": state["error"],
                 "errors": self._unresolved_errors(sid, state["errors"]),
-                "interrupted": bool(
-                    state.get("interrupted") or state.get("restart_cancelled")
-                ),
             }
 
     def note_files(self, kind: NotePublication = NotePublication.FINAL):
@@ -872,6 +826,7 @@ class NotesPipeline:
                         "state": TaskState.RUNNING,
                         "cancel": {
                             "action": "notes.stop",
+                            "label": "停止生成",
                             "payload": {"session_id": sid},
                         },
                         "label": f"笔记 {sid}",
@@ -888,14 +843,15 @@ class NotesPipeline:
                     "session_id": sid,
                     "label": f"笔记 {sid}",
                     "detail": (
-                        f"{StatusLabel.QUEUED}；分段笔记；第 {index + 1} 段"
+                        f"分段笔记；第 {index + 1} 段"
                         if kind == NoteTaskKind.CHUNK
-                        else f"{StatusLabel.QUEUED}；笔记写作"
+                        else "笔记写作"
                     ),
                     "phase": kind,
                     "state": TaskState.PENDING,
                     "cancel": {
                         "action": "notes.stop",
+                        "label": "停止生成",
                         "payload": {"session_id": sid},
                     },
                     "chunk": index,
@@ -936,6 +892,7 @@ class NotesPipeline:
         if (
             state.get("deleted")
             or state.get("restart_cancelled")
+            or state["published_digest"]
             or state["phase"]
             in (NotePhase.PUBLISHED, NotePhase.FAILED, NotePhase.CANCELLED)
         ):
@@ -1022,7 +979,6 @@ class NotesPipeline:
                 task = (sid, NoteTaskKind.CHUNK, index)
                 if existing["state"] == ChunkState.PENDING and task not in self.queue:
                     self.queue.append(task)
-        state["source_digest"] = digest(records)
         if (
             final
             and state["finalize_requested"]
@@ -1120,59 +1076,7 @@ class NotesPipeline:
                     self.writer_messages.pop(sid, None)
                     self.continuations.pop(sid, None)
                 self.condition.notify_all()
-
-    @staticmethod
-    def _execution_agent(key, role: ExecutionRole, label, model="", *, session_id=""):
-        return {
-            "id": key,
-            "session_id": session_id,
-            "role": ExecutionRole(role),
-            "label": label,
-            "status": ExecutionStatus.RUNNING,
-            "review_passed": False,
-            "model": model,
-            "thinking": "",
-            "context_tokens": 0,
-            "context_window": 0,
-            "llm_seconds": 0,
-            "tool_seconds": 0,
-            "output_tokens": 0,
-            "tokens_per_second": 0,
-            "blocks": [],
-        }
-
-    @staticmethod
-    def _merge_execution_block(agent, block):
-        block = {
-            **block,
-            "kind": ExecutionBlockKind(block["kind"]),
-            "status": ExecutionBlockStatus(block["status"]),
-        }
-        for index, existing in enumerate(agent["blocks"]):
-            if existing["id"] == block["id"]:
-                agent["blocks"][index] = dict(block)
-                return
-        agent["blocks"].append(dict(block))
-
-    def _review_execution_block(self, agent, event, **fields):
-        block = {
-            "id": f"{agent['id']}:review:{event.get('round')}",
-            "kind": ExecutionBlockKind.REVIEW,
-            "round": event.get("round"),
-            **fields,
-        }
-        source_ids = set(event.get("block_ids") or ())
-        blocks = []
-        inserted = False
-        for existing in agent["blocks"]:
-            if existing["id"] in source_ids:
-                if not inserted:
-                    blocks.append(block)
-                    inserted = True
-            else:
-                blocks.append(existing)
-        agent["blocks"] = blocks
-        self._merge_execution_block(agent, block)
+            self.ctx.ui.refresh("notes.finished")
 
     def _agent_event(self, event):
         with self.condition:
@@ -1188,56 +1092,14 @@ class NotesPipeline:
                     self.continuations[task["session_id"]] = ContinuationStage.LIVE
                 return
             task["agent_step"] = int(event.get("step", task.get("agent_step", 0)))
-            agents = task["agents"]
-            reviewer = event.get("reviewer_id")
-            key = reviewer or "main"
-            name = event.get("event") if reviewer else event.type
-            finished = event.get("finished") if reviewer else None
-            if key not in agents:
-                agents[key] = self._execution_agent(
-                    key,
-                    ExecutionRole.REVIEWER if reviewer else ExecutionRole.WRITER,
-                    {
-                        "note_review": "笔记审阅",
-                    }.get(event.get("role"), task.get("label", "笔记写作")),
-                    session_id=str(reviewer or event.get("session_id", "")),
-                )
-            agent = agents[key]
+            apply_execution_event(
+                task["agents"], event.type, event.payload, reviewer_label="笔记审阅"
+            )
             now = time.monotonic()
-            if name == AgentEventType.EXECUTION:
-                agent.update(event.get("metrics") or {})
-                if event.get("block") is not None:
-                    self._merge_execution_block(agent, event.get("block"))
-            elif name == AgentEventType.FILE:
-                for child in agents.values():
-                    child["review_passed"] = False
-            elif finished is False:
-                agent["status"] = ExecutionStatus.RUNNING
-                agent["review_passed"] = False
-            elif finished is True:
-                agent["status"] = ExecutionStatus.COMPLETED
-                agent["review_passed"] = False
-                try:
-                    report = json.loads(event.get("content"))
-                    if not isinstance(report["correct"], bool):
-                        raise ValueError("Review correctness must be a boolean")
-                except (KeyError, ValueError, TypeError):
-                    pass
-                else:
-                    agent["review_passed"] = report["correct"] and not event.get(
-                        "stale"
-                    )
-                    self._review_execution_block(
-                        agent,
-                        event,
-                        text=event.get("content"),
-                        report=report,
-                        status=ExecutionBlockStatus.COMPLETED,
-                    )
             refresh = (
                 now - task.get("last_refresh", 0) >= 1
-                or finished is not None
-                or name == AgentEventType.FILE
+                or event.get("finished") is not None
+                or event.type == AgentEventType.FILE
             )
             if refresh:
                 task["last_refresh"] = now
@@ -1271,23 +1133,82 @@ class NotesPipeline:
                 self.agent_running -= 1
                 self.condition.notify_all()
 
-    def _lecture_context(self, sid):
+    def _class_meta(self, sid):
         session = self.ctx.streams.get_session(sid)
         if session is not None:
-            meta = dict(session.meta)
-        else:
-            path = self.ctx.data_dir / "sessions" / sid / "meta.json"
-            saved = (
-                json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            )
-            meta = saved.get("meta", saved)
+            return session.meta
+        path = self.ctx.data_dir / "sessions" / sid / "meta.json"
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(saved, dict):
+            return {}
+        meta = saved.get("meta", saved)
+        return meta if isinstance(meta, dict) else {}
+
+    def _lecture_context(self, sid):
         return (
-            "## 目标课次\n会话："
+            "## 目标课次\n课次 ID："
             + sid
             + "\n课次元信息："
-            + json.dumps(meta, ensure_ascii=False)
+            + json.dumps(self._class_meta(sid), ensure_ascii=False)
             + "\n"
         )
+
+    def _course_slot(self, sid):
+        meta = self._class_meta(sid)
+        course = str(meta.get("course_id") or "")
+        if not course or course == "other":
+            return None
+        if scheduled := meta.get("class_begin"):
+            try:
+                begin = datetime.fromisoformat(scheduled)
+            except (ValueError, TypeError):
+                pass
+            else:
+                if begin.tzinfo is not None:
+                    begin = begin.astimezone(ZoneInfo("Asia/Shanghai")).replace(
+                        tzinfo=None
+                    )
+                return course, begin
+        try:
+            begin = datetime.strptime(sid.removeprefix(f"{course}-"), "%Y%m%d-%H%M")
+        except ValueError:
+            return None
+        return (course, begin) if lecture_id(course, begin) == sid else None
+
+    def _previous_notes(self, sid):
+        slot = self._course_slot(sid)
+        if slot is None:
+            return ""
+        course, before = slot
+        with self.condition:
+            published = [
+                other
+                for other, state in self.sessions.items()
+                if other != sid
+                and (state["published_digest"] or state["phase"] == NotePhase.PUBLISHED)
+            ]
+        earlier = []
+        for other in published:
+            previous = self._course_slot(other)
+            if previous is not None and previous[0] == course and previous[1] < before:
+                earlier.append((previous[1], other))
+        sections = []
+        for begin, other in sorted(earlier):
+            notes = self._directory(other).parent / "notes"
+            with publication_lock(notes):
+                texts = [
+                    strip_blocks(path.read_text(encoding="utf-8"))
+                    .strip()
+                    .removesuffix("\n\n## 问答")
+                    for name in NOTE_HEADERS
+                    if (path := notes / name).is_file()
+                ]
+            if any(texts):
+                sections.append(f"# {begin:%Y-%m-%d %H:%M}\n\n" + "\n\n".join(texts))
+        return "\n\n".join(sections)
 
     def _agent_run(
         self, sid, session_id, instruction, *, follow_ups=(), contextualize=True
@@ -1318,7 +1239,7 @@ class NotesPipeline:
                     "agent_step": 0,
                     "started": time.monotonic(),
                     "agents": {
-                        "main": self._execution_agent(
+                        "main": execution_agent(
                             "main",
                             ExecutionRole.WRITER
                             if is_writer
@@ -1395,7 +1316,6 @@ class NotesPipeline:
                         if result.error
                         else ExecutionStatus.COMPLETED
                     )
-                self._record_cost(sid, session_id, result, role=info.role)
                 return result
             finally:
                 with self.condition:
@@ -1408,43 +1328,13 @@ class NotesPipeline:
                         self._state(sid).setdefault("last_agent_tasks", []).append(task)
                     self.condition.notify_all()
 
-    def _record_cost(self, sid, session_id, result, *, role=""):
-        """Charge one agent run to the class session's cost ledger."""
-
-        ledger = self.ctx.service("cost") if self.ctx is not None else None
-        if ledger is None or result is None:
-            return
-        kind = {
-            "note_chunk": "notes_chunk",
-            "note_writer": "notes_writer",
-            "note_review": "notes_review",
-        }.get(str(role or ""), "notes")
-        model = ""
-        info = self.agent.get_session(session_id)
-        if info is not None:
-            model = str(getattr(info, "model", "") or "")
-        try:
-            ledger.record(
-                sid,
-                kind,
-                role=str(role or ""),
-                model=model,
-                usage={
-                    "input": result.input_tokens,
-                    "cache_read": result.cache_read_tokens,
-                    "cache_miss": result.cache_miss_tokens,
-                    "output": result.output_tokens,
-                },
-                cost=float(getattr(result, "cost", 0.0) or 0.0),
-            )
-        except Exception:  # noqa: BLE001 - accounting must not break notes
-            LOG.warning("cost accounting failed", exc_info=True)
-
     def _run_agent(self, sid, name, workspace, instruction):
+        prompt = self.setting("notes.chunk_system_prompt", "") or CHUNK_SYSTEM
         session = self.agent.create_session(
             name,
+            class_id=sid,
             workspace=workspace,
-            system_prompt=self._chunk_system_prompt(),
+            system_prompt=f"{prompt}\n\n{supplement_scope(SupplementLevel.NONE)}",
             role="note_chunk",
             tools=[
                 AgentToolName.READ,
@@ -1497,14 +1387,9 @@ class NotesPipeline:
             ),
             encoding="utf-8",
         )
-        lecture_state = self._directory(sid) / "lecture_state.md"
-        chunk_state = root / "lecture_state.md"
-        if lecture_state.exists():
-            chunk_state.write_text(
-                lecture_state.read_text(encoding="utf-8"), encoding="utf-8"
-            )
-        else:
-            chunk_state.write_text("# 课程状态\n\n", encoding="utf-8")
+        with self.condition:
+            self._check_running(sid)
+            earlier = self._earlier_chunks(sid, index)
         files = {
             name: root / name
             for name in (
@@ -1512,113 +1397,38 @@ class NotesPipeline:
                 "context.md",
                 "visual_history.md",
                 SOURCE_FILENAME,
-                "lecture_state.md",
             )
         }
+        if earlier:
+            name = "earlier_chunks.md"
+            files[name] = root / name
+            files[name].write_text(earlier, encoding="utf-8")
+        readonly = tuple(files)
         for name, header in NOTE_HEADERS.items():
             files[name] = root / name
             files[name].write_text(header, encoding="utf-8")
-        workspace = FileWorkspace(
-            files,
-            readonly=("source.md", "context.md", "visual_history.md", SOURCE_FILENAME),
-        )
+        workspace = FileWorkspace(files, readonly=readonly)
         self._run_agent(sid, f"{sid} 分段笔记 第 {index + 1} 段", workspace, CHUNK)
         self._validate_outputs(root)
-        self._advance_lecture_state(sid, chunk_state)
         with self.condition:
             self._check_running(sid)
             self._state(sid)["chunks"][index]["state"] = ChunkState.DONE
             self._publish_preview(sid)
             self._save(self._state(sid))
 
-    def _course_key(self, sid: str) -> tuple[str, str]:
-        """Return (course key, class label) for a session, or empty strings."""
-
-        path = self.ctx.data_dir / "sessions" / sid / "meta.json"
-        try:
-            meta = json.loads(path.read_text("utf-8")).get("meta") or {}
-        except (OSError, json.JSONDecodeError):
-            return "", ""
-        key = str(meta.get("course_id") or meta.get("course_name") or "")
-        label = str(meta.get("class_label") or meta.get("title") or sid)
-        return key, label
-
-    def previous_notes(self, session_id=None):
-        """Build a compact index of earlier lectures in the same course."""
-
-        sid = self._sid(session_id)
-        if not sid or sid == "boot":
-            return {}
-        course, _ = self._course_key(sid)
-        if not course:
-            return {}
-        root = self.ctx.data_dir / "sessions"
-        if not root.is_dir():
-            return {}
-        candidates = []
-        for path in root.iterdir():
-            if not path.is_dir() or path.name == sid:
+    def _earlier_chunks(self, sid, index):
+        sections = []
+        for chunk in self._state(sid)["chunks"]:
+            previous = chunk["index"]
+            if previous >= index or chunk["state"] != ChunkState.DONE:
                 continue
-            other, label = self._course_key(path.name)
-            if other != course:
-                continue
-            note = path / "notes" / "note_knowledge.md"
-            if not note.is_file():
-                continue
-            try:
-                updated = note.stat().st_mtime
-            except OSError:
-                updated = 0.0
-            candidates.append((updated, label, note))
-        candidates.sort(reverse=True, key=lambda row: row[0])
-        if not candidates:
-            return {}
-        sections: list[str] = []
-        budget = 12000
-        for _updated, label, note in candidates[:3]:
-            try:
-                text = note.read_text("utf-8", errors="replace")
-            except OSError:
-                continue
-            lines = ["# " + label]
-            current_heading = ""
-            for raw in text.splitlines():
-                line = raw.strip()
-                if line.startswith("## ") or line.startswith("### "):
-                    current_heading = line
-                    lines.append(line)
-                elif current_heading and line and not line.startswith(("|", "[^", ":::")):
-                    lines.append("  " + line[:200])
-                    current_heading = ""
-            block = "\n".join(lines).strip()
-            if not block:
-                continue
-            budget -= len(block)
-            sections.append(block)
-            if budget <= 0:
-                break
-        if not sections:
-            return {}
-        directory = self.ctx.data_dir / "sessions" / sid
-        target = directory / "previous_notes.md"
-        target.write_text(
-            "# 往期笔记索引\n\n" + "\n\n".join(sections) + "\n", encoding="utf-8"
-        )
-        return {"previous_notes.md": target}
-
-    def _advance_lecture_state(self, sid, chunk_state: Path) -> None:
-        """Carry this chunk's lecture state forward to the next chunk."""
-
-        try:
-            text = chunk_state.read_text(encoding="utf-8")
-        except OSError:
-            return
-        body = text.replace("# 课程状态", "", 1).strip()
-        if not body:
-            return
-        target = self._directory(sid) / "lecture_state.md"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+            directory = self._directory(sid) / "chunks" / str(previous)
+            parts = [
+                strip_blocks((directory / name).read_text(encoding="utf-8")).strip()
+                for name in NOTE_HEADERS
+            ]
+            sections.append(f"# 第 {previous + 1} 段\n\n" + "\n\n".join(parts))
+        return "\n\n".join(sections)
 
     def _validate_outputs(self, directory):
         bodies = []
@@ -1684,13 +1494,14 @@ class NotesPipeline:
                 )
                 os.replace(temporary, path)
         state["published_end"] = chunks[-1]["end"] if chunks else 0
-        self.ctx.ui.refresh("notes.preview")
 
     def _publish_lecture(self, sid, workspace, *, draft=False):
         notes = self.ctx.data_dir / "sessions" / sid / "notes"
         notes.mkdir(parents=True, exist_ok=True)
         with self.condition, publication_lock(notes):
             self._check_running(sid)
+            if draft and self._state(sid)["published_digest"]:
+                return
             for name in NOTE_HEADERS:
                 destination = notes / name
                 latest = (
@@ -1717,67 +1528,47 @@ class NotesPipeline:
             temporary.write_bytes(workspace.path(SOURCE_FILENAME).read_bytes())
             os.replace(temporary, source)
 
-    def _writer_system_prompt(self):
-        mode = str(self.setting("notes.generation_mode", "default") or "default")
-        original = self.setting("notes.system_prompt", "") or SYSTEM
-        prompt = system_prompt_for_mode(mode, original)
-        level = str(self.setting("notes.supplement_level", "mentioned") or "mentioned")
-        return system_prompt_for_supplement(prompt, level)
-
-    def _chunk_system_prompt(self):
-        original = self.setting("notes.chunk_system_prompt", "") or SYSTEM
-        level = str(self.setting("notes.supplement_level", "mentioned") or "mentioned")
-        return system_prompt_for_supplement(original, level)
-
-    def _unresolved_errors(self, sid: str, errors: list[dict]) -> list[dict]:
-        """Drop stream error entries whose range is now covered on disk."""
-        if not errors:
-            return []
-        coverage = CoverageStore(self.ctx.data_dir, sid)
-        audio_cov = coverage.coverage(MediaKind.AUDIO)
-        video_cov = coverage.coverage(MediaKind.VIDEO)
+    def _unresolved_errors(self, sid, errors):
         unresolved = []
-        for row in errors:
-            if not isinstance(row, dict):
-                continue
-            start, end = row.get("start"), row.get("end")
-            if start is not None and end is not None:
-                lo, hi = float(start), float(end)
-                source_kind = row.get("source")
-                if source_kind == StreamKind.VISUAL and video_cov.covers(lo, hi):
+        coverage = None
+        for error in errors:
+            if error.get("source") == StreamKind.VISUAL:
+                if coverage is None:
+                    coverage = CoverageStore(self.ctx.data_dir, sid)
+                if coverage.covers(MediaKind.VIDEO, error["start"], error["end"]):
                     continue
-                if source_kind == StreamKind.TRANSCRIPT and audio_cov.covers(lo, hi):
-                    continue
-            unresolved.append(row)
+            unresolved.append(error)
         return unresolved
+
+    @staticmethod
+    def _source_digest(records):
+        return sha256(render(records).encode("utf-8")).hexdigest()
+
+    def _published_source_digest(self, sid):
+        path = self._directory(sid).parent / SOURCE_FILENAME
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
+        if text.startswith("# 来源缺口\n\n"):
+            text = text.split("\n\n", 2)[-1]
+        return sha256(text.encode("utf-8")).hexdigest()
 
     def _prepare_writer(self, sid, records):
         with self.condition:
             self._check_running(sid)
+            state = self._state(sid)
+            updating = bool(state["published_digest"])
+            errors = self._unresolved_errors(sid, state["errors"])
         generation = digest(records)
         directory = self._directory(sid) / "final" / generation
         directory.mkdir(parents=True, exist_ok=True)
         source = directory / SOURCE_FILENAME
-        gaps = [
-            row
-            for row in self._unresolved_errors(sid, self._state(sid)["errors"])
-            if row.get("start") is not None and row.get("end") is not None
-        ]
-        gap_notice = ""
-        if gaps:
-            lines = []
-            for row in gaps:
-                start = float(row.get("start") or 0)
-                end = float(row.get("end") or 0)
-                error = row.get("error")
-                if isinstance(error, Mapping):
-                    message = str(error.get("message") or "").strip()
-                else:
-                    message = str(error or row.get("message") or "").strip()
-                lines.append(
-                    f"- {_fmt_seconds(start)} - {_fmt_seconds(end)}：{message or '该时间段没有板书识别结果'}"
-                )
-            gap_notice = "# 来源缺口\n\n" + "\n".join(lines) + "\n\n"
+        gap_notice = (
+            "# 来源缺口\n\n" + json.dumps(errors, ensure_ascii=False) + "\n\n"
+            if errors
+            else ""
+        )
         source.write_text(gap_notice + render(records), encoding="utf-8")
         files = {SOURCE_FILENAME: source}
         index_lines = []
@@ -1804,82 +1595,40 @@ class NotesPipeline:
         index_path = directory / "index.md"
         index_path.write_text("\n".join(index_lines), encoding="utf-8")
         files["index.md"] = index_path
-        state_parts = []
-        for chunk in self._state(sid)["chunks"]:
-            if chunk["state"] != ChunkState.DONE:
-                continue
-            path = (
-                self._directory(sid)
-                / "chunks"
-                / str(chunk["index"])
-                / "lecture_state.md"
-            )
-            try:
-                text = path.read_text(encoding="utf-8").strip()
-            except OSError:
-                continue
-            if text.replace("# 课程状态", "", 1).strip():
-                state_parts.append(f"## 第 {chunk['index'] + 1} 段\n\n{text}")
-        lecture_state = self._directory(sid) / "lecture_state.md"
-        if not state_parts and lecture_state.exists():
-            state_parts.append(lecture_state.read_text(encoding="utf-8").strip())
-        if state_parts:
-            frozen_state = directory / "lecture_state.md"
-            frozen_state.write_text(
-                "# 课程状态\n\n" + "\n\n".join(state_parts) + "\n",
-                encoding="utf-8",
-            )
-            files["lecture_state.md"] = frozen_state
-        try:
-            previous = self.previous_notes(sid)
-        except Exception:  # noqa: BLE001
-            LOG.warning("failed to build previous-notes index", exc_info=True)
-            previous = {}
-        for name, path in previous.items():
-            frozen = directory / name
-            try:
-                frozen.write_text(
-                    Path(path).read_text(encoding="utf-8"), encoding="utf-8"
-                )
-            except OSError:
-                continue
-            files[name] = frozen
+        if previous := self._previous_notes(sid):
+            name = "previous_notes.md"
+            files[name] = directory / name
+            files[name].write_text(previous, encoding="utf-8")
         readonly = list(files)
-        published_dir = self.ctx.data_dir / "sessions" / sid / "notes"
-        seeded_from_previous = False
         for name, header in NOTE_HEADERS.items():
             files[name] = directory / name
-            if not files[name].exists():
-                existing_note = published_dir / name
-                seeded_text = ""
-                if existing_note.is_file():
-                    try:
-                        raw = strip_blocks(existing_note.read_text(encoding="utf-8"))
-                    except OSError:
-                        raw = ""
-                    if raw.startswith("> 生成中，未审阅"):
-                        raw = raw.split("\n", 1)[1].lstrip("\n") if "\n" in raw else ""
-                    if raw.strip() and raw.strip() != header.strip():
-                        seeded_text = raw
-                        seeded_from_previous = True
-                files[name].write_text(seeded_text or header, encoding="utf-8")
+            if updating or not files[name].exists():
+                files[name].write_text(header, encoding="utf-8")
         workspace = FileWorkspace(files, readonly=readonly)
+        scope = note_scope(str(self.setting("notes.generation_mode", NoteMode.DEFAULT)))
+        supplement = supplement_scope(
+            str(self.setting("notes.supplement_level", SupplementLevel.NONE))
+        )
+        requirements = f"{scope}\n\n{supplement}"
+        writer = self.setting("notes.system_prompt", "") or SYSTEM
+        writer_prompt = f"{writer}\n\n{requirements}"
         review_enabled = bool(self.setting("notes.review_enabled", True))
-        level = str(self.setting("notes.supplement_level", "mentioned") or "mentioned")
-        review = {
-            "prompt": REVIEW,
-            "role": "note_review",
-            "system": system_prompt_for_supplement(
-                self.setting("notes.reviewer_prompt", "") or REVIEW_SYSTEM, level
-            ),
-            "maxRounds": int(self.setting("notes.review_max_rounds", 0)),
-            "targets": list(NOTE_HEADERS),
-            "sources": [SOURCE_FILENAME],
-        }
+        review = None
+        if review_enabled:
+            reviewer_prompt = self.setting("notes.reviewer_prompt", "") or REVIEW_SYSTEM
+            review = {
+                "prompt": REVIEW,
+                "role": "note_review",
+                "system": f"{reviewer_prompt}\n\n{requirements}",
+                "maxRounds": int(self.setting("notes.review_max_rounds", 0)),
+                "targets": list(NOTE_HEADERS),
+                "sources": [SOURCE_FILENAME],
+            }
         writer = self.agent.create_session(
             f"{sid} 笔记写作",
+            class_id=sid,
             workspace=workspace,
-            system_prompt=self._writer_system_prompt(),
+            system_prompt=writer_prompt,
             role="note_writer",
             tools=[
                 AgentToolName.READ,
@@ -1890,49 +1639,39 @@ class NotesPipeline:
             ],
             meta={"review": review} if review_enabled else {},
         )
+        saved = {
+            "session_id": writer.id,
+            "directory": str(directory.relative_to(self._directory(sid))),
+            "name": writer.name,
+            "system_prompt": writer_prompt,
+            "role": "note_writer",
+            "tools": [
+                AgentToolName.READ,
+                AgentToolName.GREP,
+                AgentToolName.GLOB,
+                AgentToolName.EDIT,
+                AgentToolName.WRITE,
+            ],
+            "files": {
+                name: str(path.relative_to(self._directory(sid)))
+                for name, path in files.items()
+            },
+            "readonly": readonly,
+            "review": review,
+        }
         with self.condition:
-            state = self._state(sid)
-            state["writer"] = {
-                "session_id": writer.id,
-                "directory": str(directory.relative_to(self._directory(sid))),
-                "name": writer.name,
-                "system_prompt": self._writer_system_prompt(),
-                "role": "note_writer",
-                "tools": [
-                    AgentToolName.READ,
-                    AgentToolName.GREP,
-                    AgentToolName.GLOB,
-                    AgentToolName.EDIT,
-                    AgentToolName.WRITE,
-                ],
-                "files": {
-                    name: str(path.relative_to(self._directory(sid)))
-                    for name, path in files.items()
-                },
-                "readonly": readonly,
-                "review": review if review_enabled else None,
-            }
+            if not updating:
+                state["writer"] = saved
+                self._save(state)
             self.continuations[sid] = ContinuationStage.STARTING
-            self._save(state)
-        return writer, workspace, directory, review_enabled, seeded_from_previous
+        return writer, workspace, directory, review_enabled, saved
 
     def _final(self, sid, records, messages=None):
-        seeded_from_previous = False
         if messages is None:
-            (
-                writer,
-                workspace,
-                directory,
-                review_enabled,
-                seeded_from_previous,
-            ) = self._prepare_writer(sid, records)
+            writer, workspace, directory, review_enabled, saved = self._prepare_writer(
+                sid, records
+            )
             instruction = WRITER
-            if seeded_from_previous:
-                instruction += (
-                    "\n注意：工作区中的 note_knowledge.md、note_gossip.md、note_notice.md "
-                    "已包含上一次生成的笔记内容．请在此基础上结合更新后的 lecture_source.md "
-                    "与分段底稿做增量补充与修正（使用 edit 修改或补充对应章节），保留已有正确内容，不要从零重写．"
-                )
         else:
             with self.condition:
                 self._check_running(sid)
@@ -1958,6 +1697,7 @@ class NotesPipeline:
             )
             parameters = dict(
                 name=saved["name"],
+                class_id=sid,
                 workspace=workspace,
                 system_prompt=saved["system_prompt"],
                 role=saved["role"],
@@ -1971,12 +1711,13 @@ class NotesPipeline:
                 with self.condition:
                     self._state(sid)["writer"]["session_id"] = writer.id
                     self._save(self._state(sid))
+                saved["session_id"] = writer.id
             directory = self._directory(sid) / saved["directory"]
             review_enabled = review is not None
             instruction = messages[0]
         try:
             if messages is None and review_enabled:
-                instruction += "\n保存文稿后调用 review_notes．核对审阅依据后修订，每次修改后必须再次调用，直到审阅通过．"
+                instruction += "\n保存文稿后调用 request_review．核对审阅依据后修订，每次修改后必须再次调用，直到审阅通过．"
             result = self._agent_run(
                 sid,
                 writer.id,
@@ -1989,17 +1730,19 @@ class NotesPipeline:
             if review_enabled and not result.review_passed:
                 raise RuntimeError("The saved notes do not have a passing review")
             self._validate_outputs(directory)
-            self._publish_lecture(sid, workspace)
             with self.condition:
                 self._check_running(sid)
+                self._publish_lecture(sid, workspace)
                 state = self._state(sid)
                 state.update(
                     phase=NotePhase.PUBLISHED,
+                    writer=saved,
                     review_passed=True,
                     finalize_requested=False,
                 )
+                if messages is None:
+                    state["published_digest"] = self._source_digest(records)
                 self._save(state)
-                self.ctx.ui.refresh("notes.published")
         finally:
             self.agent.close(writer.id)
 

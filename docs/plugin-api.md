@@ -153,26 +153,7 @@ for frame in ctx.llm.stream(IpcMethod.GENERATE, role="board_recognition", messag
 
 - 界面采用 Google 风格的蓝色主色、圆角按钮、浅色分层和细边框，随系统明暗偏好切换．
 - 主题通过应用自带的 CSS 变量配置配色、尺寸、圆角和焦点．
-- 控件与布局由应用维护，按钮按下节规范选择外观与颜色．
-
-### 按钮规范
-
-按钮先区分业务操作与低成本的查看操作，再区分强调程度和风险．应用的按钮样式为 `btn-solid`、`btn-outline` 和 `btn-text`．
-
-| 用途           | 样式                        | 示例                                   |
-| -------------- | --------------------------- | -------------------------------------- |
-| 主要业务操作   | `btn-solid theme-primary`   | 保存、开始处理、生成笔记、发送         |
-| 其他业务操作   | `btn-solid theme-secondary` | 停止、暂停、取消排队、编辑条目         |
-| 删除数据或凭据 | `btn-solid theme-danger`    | 删除板书、删除笔记、删除模型、删除凭据 |
-| 非业务操作     | `btn-outline`               | 打开课次、切换视图、刷新、查看日志     |
-| 低强调辅助控件 | `btn-text theme-secondary`  | 折叠、关闭面板、取消表单               |
-
-- 每个独立操作组最多 1 个主操作，同组按钮使用同一尺寸．表格和重复列表操作使用 `btn-sm`．
-- 外观与颜色分别选择．`outline` 不限定颜色：「打开课次」「打开完整笔记」是对应页面的主要入口，使用 `btn-outline theme-primary`；普通刷新和辅助入口可用 `theme-secondary`．
-- 颜色不能按按钮文字或 action 名自动推断．声明式控件通过 `class` 或 `button_class` 明确指定例外．
-- 通用业务操作默认使用 `solid secondary`，表单提交默认使用 `solid primary`．不能把同组的全部操作都设为主操作．
-- 停止、暂停、取消排队保留已有结果，使用 `solid secondary`．删除结果、删除凭据使用 `solid danger`．是否保留结果只决定危险色，不决定按钮外观．
-- 不可用操作使用原生 `disabled`，不能只显示灰色．仅图标按钮必须提供 `title` 或 `aria-label`．
+- 控件与布局由应用维护．按钮按[界面规范](ui-standards.md#按钮)选择外观与颜色．
 
 ### UI 注册与 Block
 
@@ -208,10 +189,11 @@ Block：
 # row_actions 为每一行生成按钮；keys 把该行字段并入 action 的 values
 {"type": "table", "columns": [{"key": "id", "label": "模型"}], "rows": [{"id": "flash"}],
  "row_actions": [{"label": "删除", "action": "llm.model.remove", "keys": ["id"],
-                  "value": {"provider": "opencode-go"}, "class": "btn-outline theme-danger btn-sm"}]}
+                  "value": {"provider": "opencode-go"}, "class": "btn-solid theme-danger btn-sm"}]}
 {"type": "cards", "items": [{"title": "...", "subtitle": "...", "actions": [...]}]}
 {"type": "list", "items": [{"text": "...", "action": "x", "value": {...}}]}
-{"type": "buttons", "buttons": [{"label": "刷新", "action": "input.refresh"}]}
+{"type": "buttons", "buttons": [{"label": "刷新", "action": "input.refresh",
+                                "class": "btn-outline theme-secondary"}]}
 {"type": "queue", "title": "处理队列", "summary": "处理中 1 个，排队中 0 个", "items": [
     {"id": "lesson-1", "title": "复分析", "detail": "11-16 07:55-09:45 录播",
      "subtitle": "处理中", "progress": "00:20 / 1:49:56 (0%)", "theme": "primary",
@@ -446,7 +428,7 @@ agent.close(writer.id)
 
 `message(session_id, message)` 返回 `{accepted, reason?}`．消息只进入活动 run，立即中断目标回合并在同一任务中继续；`agent.run.ready` 表示开始接纳．关闭目标拒绝消息，不创建空会话．`cancel` 终止整个任务；`close` 取消执行并释放会话．SDK 保存模型历史，Python 的显示记录用于界面展示．
 
-`reopen(session_id, *, name, workspace, system_prompt, role, tools, meta)` 恢复已关闭的 Agent 会话．指针或 transcript 缺失时失败，不回退到创建．业务所有者负责重新进入原任务流程；笔记流水线只恢复已发布的笔记写作，已完成的分段笔记、笔记审阅和问答任务不恢复．
+`reopen(session_id, *, name, workspace, system_prompt, role, tools, meta)` 从同一 Bun 进程保留的记录恢复已关闭的 Agent 会话．记录不可用时，业务插件可用已保存的文稿或消息创建 Agent 会话．
 
 `can_resume(session_id)` 返回 `(bool, reason)`：会话仍活动或运行时已无可用 transcript 时为 `False`．恢复前用它判断，不要直接读取运行时目录．
 
@@ -469,7 +451,7 @@ ctx.llm.unregister_roles(ctx.plugin_id)
 
 插件通过 `AgentExtension.roles` 选择扩展生效的角色，可追加提示词、工具和结束钩子．角色 ID 必须已注册．
 
-内置 `note_check_stc` 插件使用此接口向 `note_chunk`、`note_writer`、`note_review` 追加共用表达规则，并只向 `note_review` 注册 `note_check_stc` 工具和结束钩子．设置 `note_check_stc.enabled` 默认为 `true`，关闭或卸载后不影响普通笔记流程；已创建会话保留原快照．工具接受 `{"path": "note_knowledge.md"}`，只读解析授权文件，返回 `file`、`errors`、`warnings` 和含位置、规则、原文、原因与建议的 `issues`．结束钩子要求本轮至少成功检查一份受审笔记，文件读取失败和检查来源文件不计入；诊断不直接决定审阅通过与否．
+`document_stc` 为分段笔记、完整笔记、教案及分步练习的文稿写作与审阅提供 STC 规则．`check_stc` 只供审阅角色使用．工具按工作区逻辑文件名读取 Markdown 或 JSON 文稿，返回含位置的 JSON 报告．审阅前必须检查全部审阅目标；诊断不直接决定审阅结论．
 
 ```python
 from core.agent_extensions import AgentExtension, AgentExtensionTool, AgentCompletionHook
@@ -529,7 +511,7 @@ agent.register_extension(ctx.plugin_id, AgentExtension(
 注册约束如下：
 
 - `(owner, id)` 扩展键不得重复．
-- 角色重叠的扩展不得使用相同工具名．`read`、`grep`、`glob`、`edit`、`write` 和 `review_notes` 为保留名称．
+- 角色重叠的扩展不得使用相同工具名．`read`、`grep`、`glob`、`edit`、`write` 和 `request_review` 为保留名称．
 - 同一所有者在重叠角色中的钩子 ID 不得重复．所有者和钩子 ID 不得包含 `/`．
 - 不同角色可使用相同工具名或钩子 ID．
 
@@ -542,6 +524,7 @@ agent.register_extension(ctx.plugin_id, AgentExtension(
 - 公共字段：`session_id: str`、`role: str` 和 `workspace: dict[str, str]`．
 - 工具字段：`parameters`，内容为模型提交的参数．
 - 钩子字段：`text: str` 和 `tool_calls: list[dict]`．
+- 审阅结束钩子还接收 `review_targets: tuple[str, ...]`，列出本轮需要审阅的逻辑文件名．
 - 每条工具调用包含 `name`、`arguments` 和 `result`．`tool_calls` 覆盖本次运行及钩子要求的继续执行，下次运行前清空．
 
 `workspace` 将授权逻辑文件名映射到运行时路径，可能指向临时文件或审阅快照．回调期间必须使用这些路径，不得保留到回调结束之后．处理函数运行在回调工作线程，而非 IPC 读取线程；不同会话的处理函数可能并发执行．
@@ -549,6 +532,10 @@ agent.register_extension(ctx.plugin_id, AgentExtension(
 钩子返回 `None` 表示允许结束，返回 `{"continue": "必须修正的内容"}` 表示拒绝结束．继续指令不得为空或仅含空白．工具返回 `{"content": [{"type": "text", "text": "结果"}], "details": {}}`，可添加 `isError: true` 标记工具失败．
 
 自定义处理函数是受信任的 Python 代码，不受文件工具沙箱限制．插件必须遵守工作区授权和任务的只读要求．
+
+`AgentExtension.context` 接收实际执行角色并返回文本．SDK 在每次完整的模型请求前读取文本，不追加到消息历史．
+
+`create_session(student_source=...)` 可绑定读取用户原话的 Python 函数．仅声明 `needs_student_source=True` 的工具可在回调中取得该函数．
 
 服务在创建和重开会话时保存注册表快照．注册表变化不改变运行中会话的扩展与回调．`unregister_extensions(owner)` 和插件卸载会移除该所有者对后续会话的扩展．以插件 ID 作为 `owner`，才能在卸载时自动清理．
 
@@ -570,7 +557,7 @@ meta = {
 }
 ```
 
-目标和来源使用工作区逻辑文件名，每个文件都必须已获工作区授权．审阅快照、内容摘要和报告路径校验包含全部目标．目标或来源变化会使原审阅批准失效．笔记流水线以全部 `NOTE_HEADERS` 文件为目标，以 `SOURCE_FILENAME` 为来源；写作 Agent 通过 `review_notes` 请求审阅．
+写作 Agent 使用 `request_review` 审阅工作区中的文稿．目标和来源使用已获授权的逻辑文件名．审阅快照、内容摘要和报告路径校验包含全部目标．目标或来源变化会使原审阅批准失效．
 
 创建和重开请求使用 `role` 选择角色，并包含以下 `extensions` 对象：
 
@@ -579,13 +566,14 @@ meta = {
   prompts: string[],
   tools: {name, description, parameters, label?}[],
   completion_hooks: {owner: string, id: string, priority: integer}[],
-  reviewer: {prompts, tools, completion_hooks}
+  context?: boolean,
+  reviewer: {prompts, tools, completion_hooks, context?}
 }
 ```
 
 扩展数组默认为空．Python 按 `meta.review.role` 生成 `reviewer` 的扩展．审阅回调的会话 ID 为父会话 ID 加 `-review`．
 
-运行时回调包含 `{session_id, role, kind, name, arguments}`．`kind` 为 `tool` 或 `completion_hook`．工具参数为 `{parameters, workspace}`，钩子参数为 `{text, workspace, tool_calls}`．工具回调名称为工具名，钩子回调名称为 `owner/id`．Python 按会话快照分派回调，拒绝未知会话、角色、工具和钩子．
+运行时回调包含 `{session_id, role, kind, name, arguments}`．工具回调的 `kind` 为 `tool`，名称为工具名，参数为 `{parameters, workspace}`．完成钩子的 `kind` 为 `completion_hook`，名称为 `owner/id`，参数为 `{text, workspace, tool_calls}`．上下文回调的 `kind` 与名称均为 `context`，参数为空对象．Python 按会话快照验证身份并分派．
 
 ## 文件与数据目录
 

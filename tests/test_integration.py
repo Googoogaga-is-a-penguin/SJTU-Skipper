@@ -5,7 +5,6 @@ from pathlib import Path
 
 from config import load_config
 from core.agent_types import IpcMethod
-from core.plugin import Plugin, PluginContext
 from core.runtime import build_runtime
 from plugins.agent import AgentPlugin
 from plugins.ask.plugin import AskPlugin
@@ -13,7 +12,7 @@ from plugins.notes import NotesPlugin
 from plugins.reader import ReaderPlugin
 from plugins.settings.plugin import SettingsPlugin
 
-from tests.test_agent import ScriptedRuntime
+from tests.test_agent import ScriptedRuntime, StubLLMPlugin
 
 
 def _notes_llm(contents, role):
@@ -31,16 +30,6 @@ def _notes_llm(contents, role):
         yield {"type": "result", "result": {"final_message": "Saved", "steps": 2}}
 
     return ScriptedRuntime(script)
-
-
-class StubLLM(Plugin):
-    """Provide the plugin id required by agent. The service is injected."""
-
-    id = "llm"
-    requires = ("settings",)
-
-    def setup(self, ctx: PluginContext) -> None:
-        pass
 
 
 def _wait_until(predicate, timeout: float = 8.0, interval: float = 0.05) -> bool:
@@ -66,7 +55,7 @@ def test_chunk_notes_writes_three_files(tmp_path: Path) -> None:
         cfg,
         plugins=[
             SettingsPlugin(),
-            StubLLM(),
+            StubLLMPlugin(),
             AgentPlugin(),
             ReaderPlugin(),
             NotesPlugin(),
@@ -74,8 +63,10 @@ def test_chunk_notes_writes_three_files(tmp_path: Path) -> None:
         llm=llm,
     )
     runtime.start()
-    runtime.services.require("settings").set("notes.chunk_seconds", 60)
     try:
+        settings = runtime.services.require("settings")
+        settings.set("notes.chunk_seconds", 60)
+        settings.set("notes.on_stop", "skip")
         session = runtime.hub.start_session("chunk-notes", meta={"course": "集成测试"})
         session.transcript.append(
             "今天我们讲留数定理。" * 80,
@@ -93,21 +84,29 @@ def test_chunk_notes_writes_three_files(tmp_path: Path) -> None:
         assert runtime.bus.flush(2.0)
 
         notes = tmp_path / "sessions" / session.session_id / "notes"
+        expected = {
+            notes / "chunk_note_knowledge.md": "留数定理",
+            notes / "chunk_note_gossip.md": "老师聊到 AI",
+            notes / "chunk_note_notice.md": "作业 3.1",
+        }
         assert _wait_until(
-            lambda: (
-                (notes / "chunk_note_knowledge.md").exists()
-                and "留数定理"
-                in (notes / "chunk_note_knowledge.md").read_text(encoding="utf-8")
+            lambda: all(
+                path.is_file() and text in path.read_text(encoding="utf-8")
+                for path, text in expected.items()
             )
-        ), "chunk_note_knowledge.md was not written"
-        assert "AI" in (notes / "chunk_note_gossip.md").read_text(encoding="utf-8")
-        assert "作业" in (notes / "chunk_note_notice.md").read_text(encoding="utf-8")
+        ), "chunk notes were not published"
         assert llm.runs, "chunk notes never started an SDK run"
+        assert any(
+            method == IpcMethod.CREATE_SESSION
+            and params["id"] == llm.runs[0]["session_id"]
+            and params.get("class_id") == session.session_id
+            for method, params in llm.calls
+        )
     finally:
         runtime.stop()
 
 
-def test_whole_lecture_notes_rewrites_outline(tmp_path: Path) -> None:
+def test_whole_lecture_publishes_notes_and_source(tmp_path: Path) -> None:
     cfg = load_config(data_dir=tmp_path)
     outline = (
         "# 笔记：知识\n\n"
@@ -127,7 +126,7 @@ def test_whole_lecture_notes_rewrites_outline(tmp_path: Path) -> None:
         cfg,
         plugins=[
             SettingsPlugin(),
-            StubLLM(),
+            StubLLMPlugin(),
             AgentPlugin(),
             ReaderPlugin(),
             NotesPlugin(),
@@ -169,9 +168,17 @@ def test_whole_lecture_notes_rewrites_outline(tmp_path: Path) -> None:
 
         content = knowledge.read_text(encoding="utf-8")
         assert "## 留数定理" in content
-        assert "[00:" not in content, "notes must not be timestamped logs"
+        assert "生成中" not in content
+        source = (notes.parent / "lecture_source.md").read_text(encoding="utf-8")
+        assert "除有限个孤立奇点外解析" in source
         assert "习题 3.1" in (notes / "note_notice.md").read_text(encoding="utf-8")
         assert llm.runs, "whole lecture never started an SDK run"
+        assert any(
+            method == IpcMethod.CREATE_SESSION
+            and params["id"] == llm.runs[0]["session_id"]
+            and params.get("class_id") == session.session_id
+            for method, params in llm.calls
+        )
     finally:
         runtime.stop()
 
@@ -198,7 +205,7 @@ def test_selection_question_runs_a_read_only_agent_and_inserts_the_answer(
         cfg,
         plugins=[
             SettingsPlugin(),
-            StubLLM(),
+            StubLLMPlugin(),
             AgentPlugin(),
             ReaderPlugin(),
             AskPlugin(),
@@ -251,6 +258,7 @@ def test_selection_question_runs_a_read_only_agent_and_inserts_the_answer(
         assert "第二段笔记内容。" in prompt
         assert "这一段的定义是什么？" in prompt
         assert declaration["role"] == "ask_instant"
+        assert declaration["class_id"] == sid
         assert declaration["tools"] == [], "instant asking must not expose tools"
     finally:
         runtime.stop()

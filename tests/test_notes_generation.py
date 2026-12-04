@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.agent_activity import execution_agent
 from core.streams import StreamHub, StreamKind
 from core.agent_types import (
     AgentEventType,
@@ -34,12 +35,11 @@ from tests.support import FakeLLM, FakeSettings
 
 
 def test_read_log_ignores_partial_trailing_line(tmp_path):
-    from plugins.notes.material import read_log
+    from core.class_material import read_log
 
     path = tmp_path / "transcript.jsonl"
     path.write_text(
-        '{"start": 0, "end": 1, "text": "ok"}\n'
-        '{"start": 1, "end": 2, "text": "partial',
+        '{"start": 0, "end": 1, "text": "ok"}\n{"start": 1, "end": 2, "text": "partial',
         encoding="utf-8",
     )
     assert [record["text"] for record in read_log(path)] == ["ok"]
@@ -56,7 +56,9 @@ def test_read_log_ignores_partial_trailing_line(tmp_path):
 def test_visual_gap_survives_reload(tmp_path):
     import json
     from core.events import Event
-    from plugins.notes.material import collect_material, render
+    from core.class_material import collect_material, render
+    from core.coverage import CoverageStore
+    from core.media import MediaKind
 
     hub = StreamHub()
     session = hub.start_session("visual-gap")
@@ -95,6 +97,12 @@ def test_visual_gap_survives_reload(tmp_path):
             )
         )
         assert len(pipeline._state(session.session_id)["errors"]) == 1
+    CoverageStore(tmp_path, session.session_id).mark(MediaKind.VIDEO, 5, 10)
+    with note_pipeline(
+        tmp_path, lambda *_: pytest.fail("No note agent required")
+    ) as env:
+        assert not env.pipeline.status(session.session_id)["errors"]
+    assert not collect_material(ctx, session.session_id)
 
 
 def test_gap_reaches_chunk_and_final_source(tmp_path):
@@ -103,6 +111,8 @@ def test_gap_reaches_chunk_and_final_source(tmp_path):
     sources = []
 
     def run(session, instruction):
+        if session.role == "note_writer":
+            assert SOURCE_FILENAME in session.meta["review"]["sources"]
         sources.append(
             {
                 name: session.workspace.text(name)
@@ -110,9 +120,10 @@ def test_gap_reaches_chunk_and_final_source(tmp_path):
                 if name in ("source.md", SOURCE_FILENAME)
             }
         )
-        return write_notes(session, "Known theorem")
+        write_notes(session, "Known theorem")
+        return note_result(review_passed=True)
 
-    with note_pipeline(tmp_path, run) as env:
+    with note_pipeline(tmp_path, run, settings={"notes.review_enabled": True}) as env:
         session = env.hub.start_session("gap-source")
         root = tmp_path / "sessions" / session.session_id
         root.mkdir(parents=True, exist_ok=True)
@@ -130,7 +141,9 @@ def test_gap_reaches_chunk_and_final_source(tmp_path):
             )
             + "\n"
         )
-        session.transcript.append("Known theorem", start=0, end=10)
+        session.transcript.append("Expand the square of x plus one", start=0, end=10)
+        session.visual.append("y = (x+1)^2", start=0, end=2)
+        session.visual.append("y = x^2 + 2x + 1", start=4, end=6)
         env.hub.end_session()
         env.hub.seal_text(session.session_id, StreamKind.TRANSCRIPT, 10, final=True)
         env.hub.seal_text(session.session_id, StreamKind.VISUAL, 10, final=True)
@@ -140,46 +153,15 @@ def test_gap_reaches_chunk_and_final_source(tmp_path):
                 env.pipeline.status(session.session_id)["phase"] == NotePhase.PUBLISHED
             )
         )
-        assert any("板书识别缺口" in entry.get("source.md", "") for entry in sources)
-        final = env.pipeline.source_path(session.session_id).read_text()
-        assert "[2.000s-4.000s] 板书识别缺口" in final
-        assert "Known theorem" in final
-
-
-def test_fill_material_uses_class_directory(tmp_path):
-    import json
-    from plugins.notes.material import collect_material, render
-
-    primary = tmp_path / "sessions" / "primary"
-    primary.mkdir(parents=True)
-    (primary / "meta.json").write_text(
-        json.dumps(
-            {
-                "session_id": "primary",
-                "meta": {"fill_for": "primary"},
-            }
-        )
-    )
-    (primary / "visual.jsonl").write_text(
-        json.dumps(
-            {
-                "start": 22,
-                "end": 24,
-                "error": {
-                    "code": "thinking_loop",
-                    "message": "Repeated board",
-                    "attempts": 3,
-                },
-            }
-        )
-        + "\n"
-    )
-    records = collect_material(
-        SimpleNamespace(data_dir=tmp_path, streams=StreamHub()), "primary"
-    )
-    assert len(records) == 1
-    assert records[0]["origin"] == "primary"
-    assert "[22.000s-24.000s] 板书识别缺口" in render(records)
+        chunk_sources = [
+            entry["source.md"] for entry in sources if "source.md" in entry
+        ]
+        final_source = env.pipeline.source_path(session.session_id).read_text()
+        assert chunk_sources
+        for source in (*chunk_sources, final_source):
+            assert "[2.000s-4.000s] 板书识别缺口" in source
+            assert "(x+1)^2" in source
+            assert "x^2 + 2x + 1" in source
 
 
 def test_execution_blocks_and_review_invalidation():
@@ -195,9 +177,7 @@ def test_execution_blocks_and_review_invalidation():
         "label": "Writer",
         "agent_step": 0,
         "agents": {
-            "main": pipeline._execution_agent(
-                "main", ExecutionRole.WRITER, "Writer", "model"
-            )
+            "main": execution_agent("main", ExecutionRole.WRITER, "Writer", "model")
         },
     }
     pipeline.agent_tasks = {"writer": task}
@@ -602,7 +582,7 @@ def test_log_and_stream_record_once(tmp_path):
     import json
     from types import SimpleNamespace
     from core.streams import StreamHub
-    from plugins.notes.material import collect_material
+    from core.class_material import collect_material
 
     hub = StreamHub()
     session = hub.start_session("log-and-stream")
@@ -672,6 +652,7 @@ def test_chunks_publish_in_source_order(tmp_path):
             assert release_first.wait(8)
             return write_notes(session, "first-core")
         assert "second-core" in source
+        assert "earlier_chunks.md" not in session.workspace
         result = write_notes(session, "second-core")
         second_finished.set()
         return result
@@ -697,6 +678,47 @@ def test_chunks_publish_in_source_order(tmp_path):
             text = path.read_text()
             assert text.count("first-core") == text.count("second-core") == 1
             assert text.index("first-core") < text.index("second-core")
+
+
+def test_chunk_uses_only_completed_earlier_drafts(tmp_path):
+    second_started = threading.Event()
+    release_second = threading.Event()
+    third_started = threading.Event()
+
+    def run(session, instruction):
+        source = session.workspace.text("source.md")
+        if "first-source" in source:
+            return write_notes(session, "First draft notation")
+        if "second-source" in source:
+            write_notes(session, "Unfinished second draft")
+            second_started.set()
+            assert release_second.wait(8)
+            return note_result()
+        assert "third-source" in source
+        name = "earlier_chunks.md"
+        assert name in session.workspace.readonly
+        earlier = session.workspace.text(name)
+        assert "First draft notation" in earlier
+        assert "Unfinished second draft" not in earlier
+        assert "third-source" not in earlier
+        assert "接续未完成的推导" in instruction
+        third_started.set()
+        return write_notes(session, "Third draft")
+
+    with note_pipeline(tmp_path, run, releases=(release_second,)) as env:
+        session = env.hub.start_session("chunk-context")
+        sid = session.session_id
+        session.transcript.append("first-source", start=0, end=10)
+        env.hub.seal_text(sid, StreamKind.TRANSCRIPT, 10)
+        env.wait_until(lambda: env.pipeline.status(sid)["published_end"] == 10)
+        session.transcript.append("second-source", start=10, end=20)
+        env.hub.seal_text(sid, StreamKind.TRANSCRIPT, 20)
+        assert second_started.wait(8)
+        session.transcript.append("third-source", start=20, end=30)
+        env.hub.seal_text(sid, StreamKind.TRANSCRIPT, 30)
+        assert third_started.wait(8)
+        release_second.set()
+        env.wait_until(lambda: env.pipeline.status(sid)["published_end"] == 30)
 
 
 def test_final_request_survives_busy_chunk(tmp_path):
@@ -862,7 +884,50 @@ def test_final_tasks_keep_session_sources_when_selection_changes(tmp_path):
         assert env.agent.peak_active == 2
 
 
+@pytest.mark.parametrize(
+    ("mode", "requirement", "keeps_details"),
+    [
+        ("default", "不得压缩或省略知识信息", True),
+        ("abstract", "可概括或省略非关键步骤", False),
+    ],
+)
+def test_writer_and_reviewer_share_scope(tmp_path, mode, requirement, keeps_details):
+    def run(session, instruction):
+        reviewer_prompt = session.meta["review"]["system"]
+        _, heading, scope = session.system_prompt.partition("## 内容范围：")
+        assert requirement in scope
+        assert reviewer_prompt.endswith(heading + scope)
+        assert "## 课外补充范围：适度延伸" in scope
+        for prompt in (session.system_prompt, reviewer_prompt):
+            assert ("不得压缩或省略知识信息" in prompt) is keeps_details
+        write_notes(session, "Reviewed notes")
+        return note_result(review_passed=True)
+
+    settings = {
+        "notes.generation_mode": mode,
+        "notes.supplement_level": "extend",
+        "notes.chunks_enabled": False,
+        "notes.review_enabled": True,
+    }
+    with note_pipeline(tmp_path, run, settings=settings) as env:
+        session = env.hub.start_session("reviewed")
+        session.transcript.append("Proof with a routine calculation", start=0, end=10)
+        env.hub.end_session()
+        env.hub.seal_text(session.session_id, StreamKind.TRANSCRIPT, 10, final=True)
+        assert env.pipeline.finalize(session.session_id)
+        env.wait_until(
+            lambda: (
+                env.pipeline.status(session.session_id)["phase"]
+                in (NotePhase.PUBLISHED, NotePhase.FAILED)
+            )
+        )
+        status = env.pipeline.status(session.session_id)
+        assert status["phase"] == NotePhase.PUBLISHED, env.agent.errors
+
+
 def test_published_review_survives_restart(tmp_path):
+    import json
+
     with note_pipeline(
         tmp_path, lambda session, instruction: write_notes(session, "Complete lecture")
     ) as env:
@@ -877,6 +942,15 @@ def test_published_review_survives_restart(tmp_path):
             )
         )
         assert env.pipeline.status(session.session_id)["review_passed"] is True
+        root = tmp_path / "sessions" / session.session_id
+        (root / "transcript.jsonl").write_text(
+            '{"start": 0, "end": 10, "text": "Definition"}\n'
+        )
+        path = root / "note_work" / "state.json"
+        old_state = json.loads(path.read_text())
+        del old_state["published_digest"]
+        old_state["source_digest"] = "unrelated scheduling digest"
+        path.write_text(json.dumps(old_state))
     with note_pipeline(
         tmp_path,
         lambda session, instruction: write_notes(session, "Unexpected regeneration"),
@@ -885,6 +959,8 @@ def test_published_review_survives_restart(tmp_path):
         assert (
             restored.pipeline.status(session.session_id)["phase"] == NotePhase.PUBLISHED
         )
+        assert not restored.pipeline.status(session.session_id)["can_update"]
+        assert not restored.pipeline.update(session.session_id)
 
 
 def test_manual_entries_keep_incremental_occurrences(tmp_path):
@@ -902,22 +978,9 @@ def test_manual_entries_keep_incremental_occurrences(tmp_path):
         session.transcript.append("Repeated condition")
         env.wait_until(lambda: len(sources) == 2)
         assert all(source.count("Repeated condition") == 1 for source in sources)
-        from plugins.notes.material import collect_material
+        from core.class_material import collect_material
 
         assert len(collect_material(env.pipeline.ctx, session.session_id)) == 2
-
-
-def test_lecture_context_uses_target_session(tmp_path):
-    hub = StreamHub()
-    target = hub.start_session(
-        "target-course", meta={"course_name": "Target course", "date": "2026-11-10"}
-    )
-    hub.start_session("other-course", meta={"course_name": "Other course"})
-    pipeline = NotesPipeline()
-    pipeline.ctx = SimpleNamespace(streams=hub, data_dir=tmp_path)
-    context = pipeline._lecture_context(target.session_id)
-    assert "Target course" in context and "2026-11-10" in context
-    assert "Other course" not in context
 
 
 def test_preview_omits_chunk_titles(tmp_path):
@@ -952,8 +1015,6 @@ def test_preview_omits_chunk_titles(tmp_path):
 
 
 def saved_writer(pipeline, sid="lecture"):
-    import json
-
     root = pipeline._directory(sid) / "final" / "frozen"
     root.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -965,11 +1026,6 @@ def saved_writer(pipeline, sid="lecture"):
     notes.mkdir(parents=True, exist_ok=True)
     for name in NOTE_HEADERS:
         (notes / name).write_text("# Published\n\nLatest body\n")
-    runtime = pipeline.ctx.data_dir / "llm_runtime"
-    runtime.mkdir(exist_ok=True)
-    transcript = runtime / "writer.jsonl"
-    transcript.write_text(json.dumps({"type": "session", "id": "writer"}) + "\n")
-    (runtime / "session-writer.path").write_text(str(transcript))
     state = pipeline._state(sid)
     state.update(
         phase=NotePhase.PUBLISHED,
@@ -1047,10 +1103,10 @@ def test_continuation_admission_stages(tmp_path):
             task = {
                 "session_id": "lecture",
                 "agents": {
-                    "main": pipeline._execution_agent(
+                    "main": execution_agent(
                         "main", ExecutionRole.WRITER, "Writer", session_id="writer"
                     ),
-                    "review": pipeline._execution_agent(
+                    "review": execution_agent(
                         "review", ExecutionRole.REVIEWER, "Review", session_id="child"
                     ),
                 },
@@ -1122,6 +1178,7 @@ def test_continuation_requires_approval_and_preserves_qa(
 
             def reopen(session_id, **params):
                 assert session_id == "writer"
+                assert params["class_id"] == "lecture"
                 assert "Latest body" in params["workspace"].text("note_knowledge.md")
                 assert "qa:begin" not in params["workspace"].text("note_knowledge.md")
                 if review_enabled:
@@ -1261,11 +1318,6 @@ def test_initial_failure_cannot_continue(tmp_path, draft):
                 timeout=8,
             )
             writer_id = state["writer"]["session_id"]
-            runtime = tmp_path / "llm_runtime"
-            runtime.mkdir(exist_ok=True)
-            transcript = runtime / f"{writer_id}.jsonl"
-            transcript.write_text("{}\n")
-            (runtime / f"session-{writer_id}.path").write_text(str(transcript))
             assert state["finalize_requested"]
             assert not pipeline.message(
                 {
@@ -1397,45 +1449,6 @@ def test_restored_writer_is_selectable(tmp_path):
         )
 
 
-def test_coordinator_claims_one_continuation_batch(tmp_path):
-    started = threading.Event()
-    release = threading.Event()
-    claimed = []
-    with note_pipeline(
-        tmp_path, lambda session, instruction: note_result(), releases=(release,)
-    ) as env:
-        pipeline = env.pipeline
-
-        def execute(token, sid, kind, index, records, messages=None):
-            claimed.append((sid, kind, messages))
-            started.set()
-            assert release.wait(8)
-            with pipeline.condition:
-                pipeline.active.pop(token)
-                pipeline.continuations.pop(sid)
-                state = pipeline._state(sid)
-                state.update(phase=NotePhase.PUBLISHED, finalize_requested=False)
-                pipeline.condition.notify_all()
-            pipeline.ctx.ui.refresh("released")
-
-        pipeline._execute = execute
-        with pipeline.condition:
-            saved_writer(pipeline)
-            payload = {
-                "session_id": "lecture",
-                "agent_session_id": "writer",
-                "message": "first",
-            }
-            assert pipeline.message(payload)["ok"]
-            assert pipeline.message({**payload, "message": "second"})["ok"]
-        assert started.wait(3)
-        assert claimed == [("lecture", NoteTaskKind.FINAL, ["first", "second"])]
-        assert not pipeline.message({**payload, "message": "while starting"})["ok"]
-        release.set()
-        env.wait_until(lambda: not pipeline.active)
-        assert not pipeline.queue and not pipeline.writer_messages
-
-
 def test_stale_review_does_not_show_passed(tmp_path):
     import json
     from core.events import Event
@@ -1474,81 +1487,67 @@ def test_stale_review_does_not_show_passed(tmp_path):
             env.pipeline.agent_tasks.clear()
 
 
-def test_continuation_accepts_sdk_title_envelope(tmp_path):
-    import json
-
-    with note_pipeline(tmp_path, lambda session, instruction: note_result()) as env:
-        with env.pipeline.condition:
-            saved_writer(env.pipeline)
-            transcript = tmp_path / "llm_runtime" / "writer.jsonl"
-            transcript.write_text(
-                "\n".join(
-                    json.dumps(entry)
-                    for entry in (
-                        {
-                            "type": "title",
-                            "v": 1,
-                            "title": "",
-                            "updatedAt": "2026-11-17T10:45:13.588Z",
-                            "pad": " " * 174,
-                        },
-                        {
-                            "type": "session",
-                            "version": 3,
-                            "id": "sdk-session",
-                            "timestamp": "2026-11-17T10:45:13.588Z",
-                            "cwd": str(tmp_path),
-                        },
-                        {
-                            "type": "message",
-                            "id": "user-message",
-                            "parentId": None,
-                            "message": {
-                                "role": "user",
-                                "content": [{"type": "text", "text": "Original task"}],
-                            },
-                        },
-                    )
-                )
-                + "\n"
-            )
-            result = env.pipeline.message(
-                {
-                    "session_id": "lecture",
-                    "agent_session_id": "writer",
-                    "message": "Continue",
-                }
-            )
-            assert result == {"ok": True, "refresh": True}
-            assert env.pipeline.writer_messages["lecture"] == ["Continue"]
-            env.pipeline.queue.clear()
-            env.pipeline.writer_messages.clear()
-            env.pipeline.continuations.clear()
-
-
-def test_cancelled_notes_restart_on_explicit_start(tmp_path):
+@pytest.mark.parametrize("phase", [NotePhase.CANCELLED, NotePhase.FAILED])
+def test_incomplete_notes_restart_on_explicit_start(tmp_path, phase):
     def run(session, instruction):
         return write_notes(session, "Resumed note")
 
-    with note_pipeline(
-        tmp_path, run, settings={"notes.chunks_enabled": False}
-    ) as env:
+    with note_pipeline(tmp_path, run, settings={"notes.chunks_enabled": False}) as env:
         session = env.hub.start_session("resume-notes")
         session.transcript.append("Resumed theorem", start=0, end=2)
         env.hub.end_session()
         env.hub.seal_text(session.session_id, StreamKind.TRANSCRIPT, 2, final=True)
 
         state = env.pipeline._state(session.session_id)
-        state["phase"] = NotePhase.CANCELLED
-        state["restart_cancelled"] = True
+        state["phase"] = phase
+        state["restart_cancelled"] = phase == NotePhase.CANCELLED
 
         assert env.pipeline.start(session.session_id)
         env.wait_until(
-            lambda: env.pipeline.status(session.session_id)["phase"]
-            == NotePhase.PUBLISHED
+            lambda: (
+                env.pipeline.status(session.session_id)["phase"] == NotePhase.PUBLISHED
+            )
         )
         source = env.pipeline.source_path(session.session_id).read_text()
         assert "Resumed theorem" in source
+        assert not env.pipeline.start(session.session_id)
+
+
+def test_supplement_preserves_successful_chunks(tmp_path):
+    counts = {"First step": 0, "Second step": 0}
+
+    def run(session, _instruction):
+        if "source.md" not in session.workspace:
+            return write_notes(session, "Complete notes")
+        source = session.workspace.text("source.md")
+        step = "First step" if "First step" in source else "Second step"
+        counts[step] += 1
+        if step == "Second step" and counts[step] == 1:
+            return note_result(error="Interrupted")
+        assert "课外补充范围：仅课堂内容" in session.system_prompt
+        return write_notes(session, step)
+
+    with note_pipeline(
+        tmp_path,
+        run,
+        settings={"notes.supplement_level": "full", "notes.overlap_seconds": 0},
+    ) as env:
+        session = env.hub.start_session("retry-chunks")
+        session.transcript.append("First step", start=0, end=10)
+        session.transcript.append("Second step", start=10, end=20)
+        env.hub.end_session()
+        sid = session.session_id
+        env.hub.seal_text(sid, StreamKind.TRANSCRIPT, 20, final=True)
+        env.wait_until(
+            lambda: (
+                env.pipeline.status(sid)["generation_state"] == GenerationState.FINISHED
+            )
+        )
+        assert env.pipeline.status(sid)["failed_chunks"] == 1
+        assert env.pipeline.start(sid)
+        env.wait_until(lambda: env.pipeline.status(sid)["phase"] == NotePhase.PUBLISHED)
+        assert counts == {"First step": 1, "Second step": 2}
+        assert not env.pipeline.status(sid)["errors"]
 
 
 def test_same_id_reprocess_replaces_notes(tmp_path):
@@ -1592,26 +1591,200 @@ def test_same_id_reprocess_replaces_notes(tmp_path):
             assert "Old unique theorem" not in text
 
 
-def test_same_id_fill_keeps_published_notes(tmp_path):
+@pytest.mark.parametrize("failure", ["write", "review"])
+def test_same_id_fill_keeps_published_notes_until_reviewed_update(tmp_path, failure):
+    import json
+
+    from core.coverage import CoverageStore
+    from core.media import MediaKind
+    from core.note_document import build_block, parse_blocks
+    from plugins.notes.view import NotesView
+
+    sid = "fill-class"
+    root = tmp_path / "sessions" / sid
+    root.mkdir(parents=True)
+    transcript = root / "transcript.jsonl"
+    transcript.write_text('{"start": 0, "end": 2, "text": "Valid theorem"}\n')
+    visual = root / "visual.jsonl"
+    failed_window = {
+        "start": 2,
+        "end": 4,
+        "error": {"code": "thinking_loop", "message": "Repeated board", "attempts": 3},
+    }
+    visual.write_text(json.dumps(failed_window) + "\n")
+    attempts = []
+
+    def run(session, instruction):
+        source = session.workspace.text(SOURCE_FILENAME)
+        attempts.append(source)
+        assert "Valid theorem" in source
+        if len(attempts) == 1:
+            assert "Repeated board" in source
+            write_notes(session, "Published note")
+            return note_result(review_passed=True)
+        assert "Repaired board" in source
+        assert "Repeated board" not in source
+        assert "request_review" in instruction
+        if len(attempts) == 2:
+            write_notes(session, "Rejected change")
+            env.pipeline._publish_lecture(sid, session.workspace, draft=True)
+            return note_result(error="Write failed" if failure == "write" else None)
+        write_notes(session, "Updated note")
+        return note_result(review_passed=True)
+
     with note_pipeline(
         tmp_path,
-        lambda session, instruction: write_notes(session, "Valid notes"),
-        settings={"notes.chunks_enabled": False},
+        run,
+        settings={"notes.chunks_enabled": False, "notes.review_enabled": True},
     ) as env:
-        old = env.hub.start_session("fill-class")
-        old.transcript.append("Valid theorem", start=0, end=2)
-        env.hub.end_session()
-        env.hub.seal_text(old.session_id, StreamKind.TRANSCRIPT, 2, final=True)
-        assert env.pipeline.start(old.session_id)
+        pipeline = env.pipeline
+        view = NotesView()
+        view.pipeline = pipeline
+        view.ctx = pipeline.ctx
+        assert pipeline.start(sid)
         env.wait_until(
-            lambda: env.pipeline.status(old.session_id)["phase"] == NotePhase.PUBLISHED
+            lambda: (
+                pipeline.status(sid)["phase"] == NotePhase.PUBLISHED
+                and pipeline.status(sid)["generation_state"] == GenerationState.FINISHED
+            )
         )
-        source = env.pipeline.source_path(old.session_id).read_text()
-        session = env.hub.start_session(
-            old.session_id, meta={"fill_for": old.session_id}
+        note = root / "notes" / "note_knowledge.md"
+        qa = build_block("qa-old", "2026-11-17", question="Question", answer="Answer")
+        note.write_text(note.read_text() + "\n" + qa)
+        before = note.read_bytes()
+        old_source = pipeline.source_path(sid).read_bytes()
+        fill_meta = {"fill_for": sid}
+
+        def stop_fill():
+            env.hub.end_session()
+            env.hub.seal_text(sid, StreamKind.TRANSCRIPT, 8, final=True)
+            view._stopped({"session_id": sid, "meta": fill_meta})
+            with pipeline.condition:
+                pipeline._schedule(sid)
+                assert not pipeline.queue and not pipeline.active
+
+        env.hub.start_session(sid, meta=fill_meta)
+        stop_fill()
+        assert not pipeline.status(sid)["can_update"]
+        assert not pipeline.update(sid)
+        assert len(attempts) == 1
+
+        visual.write_text(json.dumps({**failed_window, "start": 6, "end": 8}) + "\n")
+        env.hub.start_session(sid, meta=fill_meta)
+        with visual.open("a") as handle:
+            handle.write('{"start": 6, "end": 8, "text": "Repaired board"}\n')
+        CoverageStore(tmp_path, sid).mark(MediaKind.VIDEO, 6, 8)
+        assert not pipeline.status(sid)["can_update"]
+        stop_fill()
+        assert pipeline.status(sid)["can_update"]
+        assert not pipeline.status(sid)["errors"]
+        assert len(attempts) == 1
+        assert pipeline.update(sid)
+        env.wait_until(lambda: pipeline.status(sid)["can_update"])
+        status = pipeline.status(sid)
+        assert status["phase"] == NotePhase.FAILED
+        assert status["review_passed"]
+        assert note.read_bytes() == before
+        assert pipeline.source_path(sid).read_bytes() == old_source
+        assert not pipeline.finalize(sid)
+        assert pipeline.update(sid)
+        env.wait_until(lambda: pipeline.status(sid)["phase"] == NotePhase.PUBLISHED)
+        assert not pipeline.status(sid)["can_update"]
+        assert not pipeline.update(sid)
+        assert len(attempts) == 3
+        published = note.read_text()
+        assert "Updated note" in published and "Rejected change" not in published
+        assert [block.id for block in parse_blocks(published)] == ["qa-old"]
+        assert qa.strip() in published
+        assert "Repaired board" in pipeline.source_path(sid).read_text()
+
+
+def test_previous_classes_use_course_identity_and_scheduled_time(tmp_path):
+    import json
+    import os
+
+    from core.note_document import build_block
+
+    root = tmp_path / "sessions"
+    target = "course-1-20261120-0900"
+    facts = "Current source only"
+    qa = build_block(
+        "qa-history", "2026-11-17", question="Private question", answer="Private answer"
+    )
+
+    def save(sid, body, *, course_id="course-1", begin=None, published=True, mtime=1):
+        directory = root / sid
+        work = directory / "note_work"
+        work.mkdir(parents=True)
+        meta = {"course_name": "Same displayed name", "course_id": course_id}
+        if begin:
+            meta["class_begin"] = begin
+        (directory / "meta.json").write_text(
+            json.dumps({"meta": meta, "started_at": mtime})
         )
-        assert env.pipeline.status(session.session_id)["phase"] == NotePhase.PUBLISHED
-        assert env.pipeline.source_path(session.session_id).read_text() == source
+        (work / "state.json").write_text(
+            json.dumps(
+                {
+                    "session_id": sid,
+                    "chunks": [],
+                    "published_end": 0,
+                    "phase": NotePhase.PUBLISHED if published else NotePhase.WRITING,
+                    "error": "",
+                }
+            )
+        )
+        notes = directory / "notes"
+        notes.mkdir()
+        note = notes / "note_knowledge.md"
+        note.write_text("# Notes\n\n" + body + "\n\n## 问答\n\n" + qa)
+        os.utime(note, (mtime, mtime))
+
+    save("course-1-20261110-0900", "First class notation", mtime=10)
+    save("scheduled-class", "Second class notation", begin="2026-11-17 09:00:00")
+    save("course-1-20261125-0900", "Future class")
+    save("same-start", "Same class time", begin="2026-11-20 09:00:00")
+    save("no-class-time", "Unknown class time")
+    save("course-10-20261112-0900", "Other course", course_id="course-10")
+    save("no-course-id", "Unidentified course", course_id="")
+    save("course-1-20261113-0900", "Unpublished draft", published=False)
+    save(target, "Current draft", published=False)
+    (root / target / "transcript.jsonl").write_text(json.dumps({"text": facts}) + "\n")
+
+    def run(session, instruction):
+        name = "previous_notes.md"
+        assert name in session.workspace.readonly
+        history = session.workspace.text(name)
+        assert history.index("First class notation") < history.index(
+            "Second class notation"
+        )
+        for excluded in (
+            "Future class",
+            "Same class time",
+            "Unknown class time",
+            "Other course",
+            "Unidentified course",
+            "Unpublished draft",
+            "Current draft",
+            "Private question",
+            "Private answer",
+        ):
+            assert excluded not in history
+        assert facts in session.workspace.text(SOURCE_FILENAME)
+        assert "First class notation" not in session.workspace.text(SOURCE_FILENAME)
+        assert session.meta["review"]["sources"] == [SOURCE_FILENAME]
+        assert "不得用较早课次的完整笔记证明本次课次讲过某项内容" in instruction
+        write_notes(session, "Current class")
+        return note_result(review_passed=True)
+
+    with note_pipeline(
+        tmp_path,
+        run,
+        settings={"notes.chunks_enabled": False, "notes.review_enabled": True},
+    ) as env:
+        assert env.pipeline.start(target)
+        env.wait_until(
+            lambda: env.pipeline.status(target)["phase"] == NotePhase.PUBLISHED
+        )
 
 
 def test_reset_drains_running_writer(tmp_path):
@@ -1760,112 +1933,44 @@ def test_startup_loads_class_state_without_boot(tmp_path):
         assert env.pipeline.status()["session_id"] == ""
 
 
-def test_resolved_visual_error_excluded_from_material(tmp_path):
+@pytest.mark.parametrize("published", [False, True])
+def test_startup_leaves_saved_note_work_idle(tmp_path, published):
     import json
-    from core.coverage import CoverageStore
-    from core.streams import MediaKind
-    from plugins.notes.material import collect_material
 
-    sid = "resolved-vlm"
-    session_dir = tmp_path / "sessions" / sid
-    session_dir.mkdir(parents=True)
-    (session_dir / "visual.jsonl").write_text(
+    sid = "saved-pending-work"
+    root = tmp_path / "sessions" / sid
+    work = root / "note_work"
+    work.mkdir(parents=True)
+    (root / "transcript.jsonl").write_text(
+        '{"start": 0, "end": 2, "text": "Saved source"}\n'
+    )
+    (work / "state.json").write_text(
         json.dumps(
             {
-                "start": 1200.0,
-                "end": 1220.0,
-                "error": {
-                    "code": "thinking_loop",
-                    "message": "VLM transcription repeated after 3 attempts",
-                    "attempts": 3,
-                },
+                "session_id": sid,
+                "published_digest": "old-publication" if published else "",
+                "chunks": [
+                    {"index": 0, "state": ChunkState.PENDING},
+                    {"index": 1, "state": ChunkState.RUNNING},
+                ],
+                "published_end": 0,
+                "finalize_requested": True,
+                "phase": NotePhase.WRITING if published else NotePhase.CHUNKING,
+                "error": "",
             }
         )
-        + "\n"
-        + json.dumps({"start": 1200.0, "end": 1220.0, "text": "Cauchy integral theorem"})
-        + "\n",
-        encoding="utf-8",
     )
-    CoverageStore(tmp_path, sid).mark(MediaKind.VIDEO, 1200.0, 1220.0)
-    records = collect_material(
-        SimpleNamespace(data_dir=tmp_path, streams=StreamHub()), sid
-    )
-    assert len(records) == 1
-    assert records[0]["text"] == "Cauchy integral theorem"
-    assert not records[0].get("error")
-
-
-def test_published_notes_update_incrementally_when_material_changes(tmp_path):
-    seen_initial_knowledge = []
-    seen_instructions = []
-
-    def run(session, instruction):
-        seen_instructions.append(instruction)
-        seen_initial_knowledge.append(
-            session.workspace.path("note_knowledge.md").read_text(encoding="utf-8")
-        )
-        if len(seen_initial_knowledge) == 1:
-            return write_notes(session, "Initial theorem")
-        return write_notes(session, "Initial theorem + Repaired board")
-
     with note_pipeline(
-        tmp_path,
-        run,
-        settings={"notes.chunks_enabled": False},
+        tmp_path, lambda *_: pytest.fail("Unexpected startup run")
     ) as env:
-        session = env.hub.start_session("incremental-notes")
-        session.transcript.append("Lecture speech", start=0, end=10)
-        env.hub.end_session()
-        env.hub.seal_text(session.session_id, StreamKind.TRANSCRIPT, 10, final=True)
-        assert env.pipeline.start(session.session_id)
-        env.wait_until(
-            lambda: env.pipeline.status(session.session_id)["phase"] == NotePhase.PUBLISHED
-        )
-        # New material arrives (e.g., retried VLM window succeeded).
-        visual_path = tmp_path / "sessions" / session.session_id / "visual.jsonl"
-        visual_path.write_text(
-            '{"start": 5.0, "end": 10.0, "text": "Repaired board"}\n',
-            encoding="utf-8",
-        )
-        assert env.pipeline.finalize(session.session_id) is True
-        env.wait_until(
-            lambda: len(seen_initial_knowledge) == 2
-            and env.pipeline.status(session.session_id)["phase"] == NotePhase.PUBLISHED
-        )
-        assert "Initial theorem" in seen_initial_knowledge[1]
-        assert "保留已有正确内容" in seen_instructions[1]
-
-
-def test_fill_session_clears_previous_media_errors(tmp_path):
-    from core.coverage import CoverageStore
-    from core.streams import MediaKind
-
-    with note_pipeline(
-        tmp_path,
-        lambda session, instruction: write_notes(session, "Notes"),
-        settings={"notes.chunks_enabled": False},
-    ) as env:
-        session = env.hub.start_session("clear-errors")
-        env.hub.seal_text(
-            session.session_id,
-            StreamKind.VISUAL,
-            20.0,
-            error={"start": 0.0, "end": 20.0, "error": "Repeated", "code": "thinking_loop", "attempts": 3},
-        )
-        assert len(env.pipeline.status(session.session_id)["errors"]) == 1
-        env.hub.end_session()
-
-        # Starting a fill session clears previous visual/transcript errors.
-        env.hub.start_session(session.session_id, meta={"fill_for": session.session_id})
-        assert env.pipeline.status(session.session_id)["errors"] == []
-
-        # Also if an error is later covered in CoverageStore, status() hides it.
-        env.hub.seal_text(
-            session.session_id,
-            StreamKind.VISUAL,
-            40.0,
-            error={"start": 20.0, "end": 40.0, "error": "Repeated", "code": "thinking_loop", "attempts": 3},
-        )
-        assert len(env.pipeline.status(session.session_id)["errors"]) == 1
-        CoverageStore(tmp_path, session.session_id).mark(MediaKind.VIDEO, 20.0, 40.0)
-        assert env.pipeline.status(session.session_id)["errors"] == []
+        pipeline = env.pipeline
+        with pipeline.condition:
+            status = pipeline.status(sid)
+            assert status["generation_state"] == GenerationState.FINISHED
+            assert status["phase"] == NotePhase.CANCELLED
+            assert status["pending_chunks"] == status["running_chunks"] == 0
+            assert status["can_update"] is published
+            assert not pipeline.finalize(sid)
+            pipeline._schedule(sid)
+            assert not pipeline.queue and not pipeline.active
+        assert not env.agent.calls
