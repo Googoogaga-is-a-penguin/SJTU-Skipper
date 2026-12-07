@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
+from typing import Any
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import httpx2
 from bs4 import BeautifulSoup
@@ -46,7 +47,7 @@ _SUCCESS_CODES = {"0", "200", "success", "true", "ok"}
 @dataclass(frozen=True)
 class FormPost:
     action: str
-    data: Dict[str, str]
+    data: dict[str, str]
 
 
 def _redact_sensitive_text(text: str) -> str:
@@ -85,7 +86,7 @@ class SJTUVideoClient:
         timeout_seconds: float = 30.0,
         video_token: str = "",
         video_course_id: str = "",
-        http_client: Optional[httpx2.Client] = None,
+        http_client: httpx2.Client | None = None,
     ) -> None:
         self.canvas_base_url = canvas_base_url.rstrip("/")
         self.canvas_token = canvas_token
@@ -111,7 +112,7 @@ class SJTUVideoClient:
         if self._owns_client:
             self._client.close()
 
-    def __enter__(self) -> "SJTUVideoClient":
+    def __enter__(self) -> SJTUVideoClient:
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -129,14 +130,14 @@ class SJTUVideoClient:
         method: str,
         url: str,
         *,
-        params: Optional[Mapping[str, Any]] = None,
-        headers: Optional[Mapping[str, str]] = None,
-        data: Optional[Mapping[str, Any]] = None,
-        json_body: Optional[Mapping[str, Any]] = None,
-        follow_redirects: Optional[bool] = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        data: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        follow_redirects: bool | None = None,
         service: str = "video",
     ) -> httpx2.Response:
-        kwargs: Dict[str, Any] = {
+        kwargs: dict[str, Any] = {
             "params": params,
             "headers": headers,
             "data": data,
@@ -171,7 +172,7 @@ class SJTUVideoClient:
         method: str,
         path: str,
         *,
-        params: Optional[Mapping[str, Any]] = None,
+        params: Mapping[str, Any] | None = None,
     ) -> Any:
         response = self._request(
             method,
@@ -187,9 +188,9 @@ class SJTUVideoClient:
         method: str,
         url: str,
         *,
-        params: Optional[Mapping[str, Any]] = None,
-        data: Optional[Mapping[str, Any]] = None,
-        json_body: Optional[Mapping[str, Any]] = None,
+        params: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
         auth_required: bool = True,
     ) -> Any:
         headers = (
@@ -257,7 +258,7 @@ class SJTUVideoClient:
             raise VideoIntegrationError(_redact_sensitive_text(str(message)))
         return payload.get("data", payload)
 
-    def _video_headers(self) -> Dict[str, str]:
+    def _video_headers(self) -> dict[str, str]:
         if not self.video_token:
             raise VideoAuthError("SJTU video token is missing. Resolve LTI auth first.")
         if self._is_new_system or self.video_token.startswith("eyJ"):
@@ -274,7 +275,7 @@ class SJTUVideoClient:
 
     @staticmethod
     def _extract_form(
-        html: str, *, base_url: str, target_action: Optional[str] = None
+        html: str, *, base_url: str, target_action: str | None = None
     ) -> FormPost:
         soup = BeautifulSoup(html, "html.parser")
         forms = list(soup.find_all("form"))
@@ -296,7 +297,7 @@ class SJTUVideoClient:
         action = str(selected.get("action") or "")
         if not action:
             raise VideoAuthError("SJTU video LTI form did not include an action URL.")
-        data: Dict[str, str] = {}
+        data: dict[str, str] = {}
         for element in selected.find_all(["input", "button"]):
             name = element.get("name")
             if name:
@@ -492,7 +493,7 @@ class SJTUVideoClient:
         self._auth_source = VideoAuthSource.CANVAS_SESSIONLESS_LTI
         return self.current_auth()
 
-    def _ensure_auth(self, course_id: Optional[int]) -> VideoAuth:
+    def _ensure_auth(self, course_id: int | None) -> VideoAuth:
         if self.video_token and self.video_course_id:
             return self.current_auth()
         if course_id is None:
@@ -501,7 +502,7 @@ class SJTUVideoClient:
             )
         return self.resolve_course_video_auth(course_id)
 
-    def list_course_videos(self, course_id: int, limit: int = 100) -> List[CanvasVideo]:
+    def list_course_videos(self, course_id: int, limit: int = 100) -> list[CanvasVideo]:
         auth = self._ensure_auth(course_id)
         if self._is_new_system or self.video_token.startswith("eyJ"):
             params = {
@@ -564,7 +565,7 @@ class SJTUVideoClient:
                 "SJTU video list response shape is not supported yet."
             ) from exc
 
-    def get_video_info(self, course_id: Optional[int], video_id: str) -> VideoInfo:
+    def get_video_info(self, course_id: int | None, video_id: str) -> VideoInfo:
         self._ensure_auth(course_id)
         if self._is_new_system or self.video_token.startswith("eyJ"):
             response = self._request(

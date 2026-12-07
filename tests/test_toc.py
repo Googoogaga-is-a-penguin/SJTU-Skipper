@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from bs4 import BeautifulSoup
+
 from config import load_config
 from core import note_document as qa
 from core.navigation import Navigation, navigation_scope

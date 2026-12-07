@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 from .media import MediaKind
 
@@ -69,7 +70,7 @@ class Coverage:
         return [[start, end] for start, end in self._items]
 
     @classmethod
-    def from_any(cls, raw: Any) -> "Coverage":
+    def from_any(cls, raw: Any) -> Coverage:
         if isinstance(raw, Coverage):
             return cls(raw.intervals)
         items: list[Interval] = []
@@ -233,10 +234,10 @@ class CoverageStore:
 
 
 __all__ = [
+    "KINDS",
     "Coverage",
     "CoverageStore",
     "Interval",
-    "KINDS",
     "merge_intervals",
 ]
 

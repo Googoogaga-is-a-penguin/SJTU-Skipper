@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import io as _io
 import logging
-from typing import Sequence
+from collections.abc import Sequence
 
 import numpy as np
 from PIL import Image
@@ -180,7 +180,7 @@ def extract_chalk_grid_features(
         target_h = max(4, int(round(h * (target_w / w))))
         mask_f = (
             np.asarray(
-                Image.fromarray((mask.astype(np.uint8) * 255)).resize(
+                Image.fromarray(mask.astype(np.uint8) * 255).resize(
                     (target_w, target_h), Image.BILINEAR
                 ),
                 dtype=np.float32,

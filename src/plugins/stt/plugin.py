@@ -109,6 +109,7 @@ class STTPlugin(Plugin):
 
     id = "stt"
     requires = ("settings",)
+    optional_requires = ("telemetry",)
     provides = ("stt",)
 
     def __init__(self) -> None:
@@ -130,9 +131,21 @@ class STTPlugin(Plugin):
         self._consumer_registered = False
         self._logger = logging.getLogger("lecture_agent.plugin.stt")
         self._closing = False
+        self._telemetry = None
+        self._segments = None
+        self._errors = None
+        self._request_duration = None
 
     def setup(self, ctx: PluginContext) -> None:
         self._ctx = ctx
+        self._telemetry = ctx.service("telemetry")
+        if self._telemetry is not None:
+            scope = self._telemetry.scope("sjtu_skipper.stt", owner=self.id)
+            self._segments = scope.counter("sjtu_skipper.stt.segments")
+            self._errors = scope.counter("sjtu_skipper.stt.errors")
+            self._request_duration = scope.histogram(
+                "sjtu_skipper.stt.request.duration", unit="s"
+            )
         self._register_settings()
         ctx.register_service("stt", STTService(self))
         ctx.meta.register("stt", self._meta, plugin_id=self.id)
@@ -195,6 +208,7 @@ class STTPlugin(Plugin):
                 self._command_added = False
         if worker is None or not worker.is_alive():
             self._ctx = None
+            self._unregister_telemetry()
 
     def _register_consumer(self, ctx: PluginContext) -> None:
 
@@ -502,6 +516,38 @@ class STTPlugin(Plugin):
         name = " ".join(name.split()) if isinstance(name, str) else ""
         return f"这是一堂{name}课程。" if name and len(name) <= 80 else ""
 
+    def _telemetry_attributes(self, session: Any) -> dict[str, Any]:
+        return {
+            "stt.provider": self._provider_name(),
+            "stt.mode": str(session.meta.get("mode", "")),
+            "sjtu_skipper.class_id": session.session_id,
+        }
+
+    def _record_transcription_error(self, session: Any) -> None:
+        if self._errors is not None and not self._cancelled(session):
+            self._errors.add(1, self._telemetry_attributes(session))
+
+    def _unregister_telemetry(self) -> None:
+        with self._lock:
+            telemetry = self._telemetry
+            self._telemetry = None
+        if telemetry is not None:
+            telemetry.unregister_owner(self.id)
+
+    def _transcribe_request(
+        self, session: Any, provider: Any, wav_bytes: bytes, metadata: dict[str, Any]
+    ) -> dict[str, Any]:
+        if self._request_duration is None:
+            return provider.transcribe(wav_bytes, **metadata)
+        started = time.monotonic()
+        try:
+            return provider.transcribe(wav_bytes, **metadata)
+        finally:
+            if self._request_duration is not None:
+                self._request_duration.record(
+                    time.monotonic() - started, self._telemetry_attributes(session)
+                )
+
     def _provider_name(self) -> str:
         name = str(self._setting("stt.provider", "compatible") or "compatible")
         return name if name in providers.provider_names() else "compatible"
@@ -674,6 +720,7 @@ class STTPlugin(Plugin):
                     else:
                         self._run_windows(session, provider)
                 except Exception as exc:
+                    self._record_transcription_error(session)
                     if not self._cancelled(session):
                         self._fail(
                             session, state.scheduled, session.audio.duration, exc
@@ -693,6 +740,7 @@ class STTPlugin(Plugin):
         finally:
             if self._closing:
                 self._ctx = None
+                self._unregister_telemetry()
 
     def _cancelled(self, session: Any) -> bool:
         return (
@@ -755,6 +803,7 @@ class STTPlugin(Plugin):
                 self._live_connection(session, client, start)
                 attempts = 0
             except Exception as exc:
+                self._record_transcription_error(session)
                 if self._cancelled(session):
                     return
                 attempts += 1
@@ -843,7 +892,7 @@ class STTPlugin(Plugin):
             if prev_gate is not None:
                 prev_gate.wait(timeout=2.0)
             curr_gate.set()
-            return provider.transcribe(wav_bytes, **meta)
+            return self._transcribe_request(session, provider, wav_bytes, meta)
 
         def drain(*, wait_one: bool = False, wait_all: bool = False) -> None:
             while in_flight:
@@ -862,6 +911,7 @@ class STTPlugin(Plugin):
                     result = fut.result()
                     self._commit_batch_result(session, a, b, result)
                 except Exception as exc:
+                    self._record_transcription_error(session)
                     if self._cancelled(session):
                         for _, _, _, rem in in_flight:
                             if rem is not None:
@@ -1133,6 +1183,8 @@ class STTPlugin(Plugin):
         if item is None:
             return
         self._persist_item(session.session_id, item)
+        if self._segments is not None:
+            self._segments.add(1, self._telemetry_attributes(session))
         if "anomaly" in extra:
             self._anomaly(
                 session, {"code": extra["anomaly"], "start": start, "end": end}
@@ -1192,8 +1244,8 @@ class STTPlugin(Plugin):
         metadata = provider.metadata(self._context_hint(session))
         for begin, finish in session.audio.buffered_ranges(lo, hi):
             for a, b in self._covered(session).gaps(begin, finish):
-                result = provider.transcribe(
-                    session.audio.read_as_wav(a, b), **metadata
+                result = self._transcribe_request(
+                    session, provider, session.audio.read_as_wav(a, b), metadata
                 )
                 if (
                     self._stop.is_set()
@@ -1267,6 +1319,9 @@ class STTPlugin(Plugin):
                 stop = min(hi, position + window)
                 items.extend(self._transcribe_span(session, provider, position, stop))
                 position = stop
+        except Exception:
+            self._record_transcription_error(session)
+            raise
         finally:
             provider.close()
         return {

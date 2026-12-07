@@ -17,11 +17,11 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Callable
+from typing import Any
 
 from .media import MediaKind
 
@@ -856,8 +856,8 @@ class StreamHub:
         *,
         stream: StreamKind,
         session_id: str,
-        old_len: float | int,
-        new_len: float | int,
+        old_len: float,
+        new_len: float,
         old_count: int,
         new_count: int,
         first_index: int,

@@ -3,11 +3,13 @@ import threading
 from enum import StrEnum
 from html import escape
 from pathlib import Path
+
 from core.file_access import publication_lock
 from core.navigation import current_navigation
-from core.ui import BlockType, Side, StatusLabel
 from core.settings_spec import SettingsSpec, SettingType
+from core.ui import BlockType, Side, StatusLabel
 from integrations.sjtu_canvas import InputError
+
 from .prompts import MODE_LABELS, SUPPLEMENT_LABELS, SupplementLevel
 from .types import GenerationState, NoteKind, NoteMode, NotePhase, NotePublication
 

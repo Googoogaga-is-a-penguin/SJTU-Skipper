@@ -8,7 +8,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from core.plugin import Plugin
 
 
-def builtin_plugins(config: AppConfig) -> list["Plugin"]:
+def builtin_plugins(config: AppConfig) -> list[Plugin]:
     """Instantiate the default plugin graph for a runtime.
 
     Imports are intentionally local so a partially installed development tree
@@ -18,20 +18,22 @@ def builtin_plugins(config: AppConfig) -> list["Plugin"]:
     from .agent.plugin import AgentPlugin
     from .ask.plugin import AskPlugin
     from .conversation.plugin import ConversationPlugin
+    from .document_stc import DocumentSTCPlugin
     from .input.plugin import InputPlugin
     from .learning.plugin import LearningPlugin
     from .llm_core.plugin import LLMPlugin
     from .notes import NotesPlugin
     from .preference.plugin import PreferencePlugin
-    from .document_stc import DocumentSTCPlugin
     from .reader.plugin import ReaderPlugin
     from .settings.plugin import SettingsPlugin
-    from .teaching.plugin import TeachingPlugin
     from .stt import STTPlugin
+    from .teaching.plugin import TeachingPlugin
+    from .telemetry import TelemetryPlugin
     from .vlm.plugin import VLMPlugin
 
-    plugins: list["Plugin"] = [
+    plugins: list[Plugin] = [
         SettingsPlugin(),
+        TelemetryPlugin(),
         LLMPlugin(),
         AgentPlugin(),
         ReaderPlugin(),

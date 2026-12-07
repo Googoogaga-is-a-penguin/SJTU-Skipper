@@ -1,31 +1,33 @@
 from __future__ import annotations
 
 import threading
-from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import Any
 
 from core.agent_extensions import AgentExtension, AgentExtensionRegistry
-from core.file_access import publication_lock
 from core.agent_types import (
-    IpcMethod,
     AgentEvent,
     AgentEventType,
+    AgentProfile,
+    AgentRole,
+    AgentRunResult,
+    AgentSessionInfo,
+    AgentTool,
+    AgentToolName,
     ExecutionBlockKind,
     ExecutionBlockStatus,
     ExecutionStatus,
     FinishReason,
+    IpcMethod,
     RuntimeFrameType,
-    AgentProfile,
-    AgentRunResult,
-    AgentRole,
-    AgentSessionInfo,
-    AgentTool,
-    AgentToolName,
 )
+from core.file_access import publication_lock
 from core.plugin import Plugin, PluginContext
-from .session import AgentSession
 from core.workspace import FileWorkspace
+
+from .session import AgentSession
 
 _FILE_TOOLS = tuple(AgentToolName)
 

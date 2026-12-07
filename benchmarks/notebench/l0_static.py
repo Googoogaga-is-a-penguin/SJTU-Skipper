@@ -18,9 +18,11 @@ _AVOID_PATH = (
     / "document_stc"
     / "avoid.json"
 )
-_CODE_FENCE_RE = re.compile(r"(^```.*?^```\s*$|^~~~.*?^~~~\s*$|`[^`\n]+`)", re.S | re.M)
+_CODE_FENCE_RE = re.compile(
+    r"(^```.*?^```\s*$|^~~~.*?^~~~\s*$|`[^`\n]+`)", re.DOTALL | re.MULTILINE
+)
 _FORBIDDEN_LATEX_RE = re.compile(r"\\\[|\\\]|\\\(|\\\)")
-_FOOTNOTE_DEF_RE = re.compile(r"^\[\^([^\]]+)\]:\s*(.+)$", re.M)
+_FOOTNOTE_DEF_RE = re.compile(r"^\[\^([^\]]+)\]:\s*(.+)$", re.MULTILINE)
 _FOOTNOTE_REF_RE = re.compile(r"\[\^([^\]]+)\](?!:)")
 _MARKER_OPEN_RE = re.compile(r"^[ \t]*:::[ \t]+(fill|extra)[ \t]*$")
 _MARKER_CLOSE_RE = re.compile(r"^[ \t]*:::[ \t]*$")

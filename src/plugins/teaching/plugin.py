@@ -43,7 +43,6 @@ from .guide import (
     PLAN_MD_NAME,
     STAGE_LABELS,
     ActiveStageView,
-    AssessmentResult,
     DiscoveryPlan,
     DiscoveryProgress,
     DiscoveryUnit,

@@ -1,12 +1,12 @@
 import json
 
 import pytest
+from test_agent import CallbackRuntime, StubLLMPlugin
 
 from config import load_config
 from core.runtime import build_runtime
 from plugins.agent import AgentPlugin
 from plugins.preference import PreferencePlugin
-from test_agent import CallbackRuntime, StubLLMPlugin
 
 
 @pytest.fixture

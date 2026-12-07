@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-from core.media import MediaKind, ProcessingMode
-from core.agent_types import FinishReason, GenerationErrorCode, IpcMethod
-
+import io
 import json
+import logging
 import threading
 import time
-import io
-import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +21,8 @@ from core import (
     UIManager,
     VideoFrame,
 )
+from core.agent_types import FinishReason, GenerationErrorCode, IpcMethod
+from core.media import MediaKind, ProcessingMode
 from plugins.vlm.fusion import fuse_frames
 from plugins.vlm.plugin import VlmPlugin
 from plugins.vlm.prompts import (
@@ -32,7 +31,6 @@ from plugins.vlm.prompts import (
     is_trivial_board_text,
 )
 from tests.support import FakeLLM, FakeSettings
-
 
 JPEG_QUALITY = 95
 

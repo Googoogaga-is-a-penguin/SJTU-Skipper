@@ -10,9 +10,9 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from datetime import UTC, datetime
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -974,7 +974,7 @@ class SJTUCatalog:
             except Exception:
                 pass
 
-    def __enter__(self) -> "SJTUCatalog":
+    def __enter__(self) -> SJTUCatalog:
         return self
 
     def __exit__(self, *_: object) -> None:

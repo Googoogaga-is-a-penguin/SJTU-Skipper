@@ -8,9 +8,10 @@ import importlib.util
 import logging
 import sys
 import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from .events import EventBus
 from .meta import MetaRegistry
@@ -40,7 +41,7 @@ class Plugin:
     # UI action ids owned by other plugins that this plugin drives.
     uses_actions: tuple[str, ...] = ()
 
-    def setup(self, ctx: "PluginContext") -> None:  # pragma: no cover - abstract
+    def setup(self, ctx: PluginContext) -> None:  # pragma: no cover - abstract
         raise NotImplementedError
 
     def teardown(self) -> None:  # pragma: no cover - optional
@@ -226,7 +227,7 @@ class _ScopedMeta(MetaRegistry):
 class _ScopedServices(ServiceRegistry):
     __slots__ = ("_scope_ctx",)
 
-    def __init__(self, target: ServiceRegistry, ctx: "PluginContext") -> None:
+    def __init__(self, target: ServiceRegistry, ctx: PluginContext) -> None:
         self.__dict__ = target.__dict__
         self._scope_ctx = ctx
 
@@ -365,7 +366,7 @@ def _plugin_classes(module: Any) -> list[type[Plugin]]:
 def _instantiate(klass: type[Plugin], where: str) -> Plugin:
     try:
         plugin = klass()
-    except Exception as exc:  # noqa: BLE001 - surface the spec rather than a trace
+    except Exception as exc:
         raise PluginError(f"cannot instantiate plugin class {where}: {exc}") from exc
     if not isinstance(plugin, Plugin):
         raise PluginError(f"{where} did not produce a Plugin instance")
@@ -389,7 +390,7 @@ def _module_from_file(path: Path) -> Any:
     sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
-    except Exception as exc:  # noqa: BLE001 - a broken file must not half-register
+    except Exception as exc:
         sys.modules.pop(module_name, None)
         raise PluginError(f"importing plugin file {resolved} failed: {exc}") from exc
     return module
@@ -635,10 +636,10 @@ class PluginManager:
             ctx = self._make_context(plugin)
             try:
                 plugin.setup(ctx)
-            except Exception as exc:  # noqa: BLE001 - surface plugin id
+            except Exception as exc:
                 try:
                     plugin.teardown()
-                except Exception:  # noqa: BLE001 - best effort rollback
+                except Exception:
                     logging.getLogger("lecture_agent.plugins").exception(
                         "plugin %s teardown after setup failure failed", pid
                     )
@@ -702,10 +703,10 @@ class PluginManager:
         ctx = self._make_context(plugin)
         try:
             plugin.setup(ctx)
-        except Exception as exc:  # noqa: BLE001 - never leave a half-loaded plugin
+        except Exception as exc:
             try:
                 plugin.teardown()
-            except Exception:  # noqa: BLE001 - best effort
+            except Exception:
                 logging.getLogger("lecture_agent.plugins").exception(
                     "plugin %s teardown after setup failure failed", pid
                 )
@@ -780,7 +781,7 @@ class PluginManager:
         if plugin is not None and plugin_id in self._loaded:
             try:
                 plugin.teardown()
-            except Exception:  # noqa: BLE001 - teardown must not block unload
+            except Exception:
                 logging.getLogger("lecture_agent.plugins").exception(
                     "plugin %s teardown failed", plugin_id
                 )
@@ -866,7 +867,7 @@ class PluginManager:
         if callable(unregister):
             try:
                 unregister(plugin_id=pid)
-            except Exception:  # noqa: BLE001 - settings cleanup is best effort
+            except Exception:
                 logging.getLogger("lecture_agent.plugins").exception(
                     "settings cleanup failed for plugin %s", pid
                 )
@@ -875,7 +876,7 @@ class PluginManager:
         if callable(drop_action):
             try:
                 drop_action(owner=pid)
-            except Exception:  # noqa: BLE001 - reader cleanup is best effort
+            except Exception:
                 logging.getLogger("lecture_agent.plugins").exception(
                     "selection action cleanup failed for plugin %s", pid
                 )
@@ -883,7 +884,7 @@ class PluginManager:
         if callable(drop_activity):
             try:
                 drop_activity(pid)
-            except Exception:  # noqa: BLE001 - reader cleanup is best effort
+            except Exception:
                 logging.getLogger("lecture_agent.plugins").exception(
                     "activity provider cleanup failed for plugin %s", pid
                 )
@@ -898,7 +899,7 @@ class PluginManager:
                 continue
             try:
                 plugin.teardown()
-            except Exception:  # noqa: BLE001 - best effort shutdown
+            except Exception:
                 logging.getLogger("lecture_agent.plugins").exception(
                     "plugin %s teardown failed", pid
                 )

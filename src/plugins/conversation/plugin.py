@@ -11,10 +11,11 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from core.plugin import Plugin, PluginContext
 from core.ui import BlockType, Side, render_markdown

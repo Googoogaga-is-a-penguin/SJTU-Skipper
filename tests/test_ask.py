@@ -14,9 +14,9 @@ from core.agent_types import (
     ExecutionBlockStatus,
     ExecutionRole,
     ExecutionStatus,
+    IpcMethod,
     RuntimeFrameType,
 )
-from core.agent_types import IpcMethod
 from core.navigation import Navigation, navigation_scope
 from core.note_document import AskIntensity, QaStatus
 from core.plugin import Plugin, PluginContext
@@ -26,7 +26,6 @@ from plugins.agent import AgentPlugin
 from plugins.ask.plugin import AskPlugin, _Live
 from plugins.reader.plugin import ReaderPlugin
 from plugins.settings.plugin import SettingsPlugin
-
 from tests.test_agent import ScriptedRuntime
 
 

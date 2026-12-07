@@ -8,6 +8,6 @@ recognition.
 
 from __future__ import annotations
 
-from .plugin import VLMPlugin, VLMService, VlmPlugin
+from .plugin import VLMPlugin, VlmPlugin, VLMService
 
 __all__ = ["VLMPlugin", "VLMService", "VlmPlugin"]

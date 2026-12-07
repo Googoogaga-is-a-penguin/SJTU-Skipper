@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from test_agent import CallbackRuntime, StubLLMPlugin
 
 from config import load_config
 from core.runtime import build_runtime
@@ -12,7 +13,6 @@ from plugins.notes import NotesPlugin
 from plugins.reader import ReaderPlugin
 from plugins.settings import SettingsPlugin
 from plugins.teaching import TeachingPlugin
-from test_agent import CallbackRuntime, StubLLMPlugin
 
 
 @pytest.fixture

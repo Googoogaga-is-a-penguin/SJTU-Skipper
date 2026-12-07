@@ -51,25 +51,27 @@ class MediaCache:
     def start(self):
         try:
             self.check()
-            with self.downloader._make_client() as client:
-                with client.stream(
+            with (
+                self.downloader._make_client() as client,
+                client.stream(
                     "GET", self.url, headers={"Range": "bytes=0-0"}
-                ) as response:
-                    response.raise_for_status()
-                    self.validator = response.headers.get(
-                        "etag"
-                    ) or response.headers.get("last-modified")
-                    if response.status_code == 206:
-                        match = re.fullmatch(
-                            r"bytes 0-0/(\d+)",
-                            response.headers.get("content-range", ""),
-                        )
-                        if not match or sum(map(len, response.iter_bytes())) != 1:
-                            raise OSError("Invalid range probe")
-                        self.total = int(match[1])
-                        self.ranged = True
-                    else:
-                        self.total = int(response.headers.get("content-length", 0))
+                ) as response,
+            ):
+                response.raise_for_status()
+                self.validator = response.headers.get("etag") or response.headers.get(
+                    "last-modified"
+                )
+                if response.status_code == 206:
+                    match = re.fullmatch(
+                        r"bytes 0-0/(\d+)",
+                        response.headers.get("content-range", ""),
+                    )
+                    if not match or sum(map(len, response.iter_bytes())) != 1:
+                        raise OSError("Invalid range probe")
+                    self.total = int(match[1])
+                    self.ranged = True
+                else:
+                    self.total = int(response.headers.get("content-length", 0))
             self.progress.total = self.total
             if self.ranged:
                 self.downloader.acquire_connection(self, True)

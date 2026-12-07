@@ -8,28 +8,29 @@ back.  Answers live in the note as ``qa`` markdown blocks (owned by ``reader``).
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
-import tempfile
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from core.agent_types import (
     AgentEventType,
     AgentProfile,
     AgentTool,
     AgentToolName,
-    ExecutionRole,
     ExecutionBlockKind,
     ExecutionBlockStatus,
+    ExecutionRole,
     ExecutionStatus,
 )
-from core.note_document import AskIntensity, QaStatus
+from core.file_access import publication_lock
 from core.navigation import current_navigation
+from core.note_document import AskIntensity, QaStatus
 from core.plugin import Plugin, PluginContext
 from core.settings_spec import SettingsSpec, SettingType
 from core.ui import render_markdown
-from core.file_access import publication_lock
 from core.workspace import FileWorkspace
 from plugins.notes.types import NotePublication
 from plugins.reader.types import SelectionKind
@@ -197,7 +198,7 @@ class AskPlugin(Plugin):
             answer = self._answer(
                 path, qa_id, selection, intensity, live, course_name, class_id
             )
-        except Exception as exc:  # noqa: BLE001 - the failure belongs in the note
+        except Exception as exc:
             self.ctx.logger.exception("ask %s failed", qa_id)
             status = QaStatus.ERROR
             answer = f"（回答失败：{exc}）"
@@ -221,7 +222,7 @@ class AskPlugin(Plugin):
         qa_id: str,
         selection: str,
         intensity: AskIntensity,
-        live: "_Live",
+        live: _Live,
         course_name: str,
         class_id: str | None,
     ) -> str:
@@ -630,4 +631,4 @@ _SETTING_SPECS: list[SettingsSpec] = [
 ]
 
 
-__all__ = ["AskPlugin", "ACTION"]
+__all__ = ["ACTION", "AskPlugin"]

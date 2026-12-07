@@ -3,7 +3,13 @@ import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-
+from core.agent_types import (
+    AgentEventType,
+    ExecutionBlockKind,
+    ExecutionBlockStatus,
+    IpcMethod,
+    RuntimeFrameType,
+)
 from core.streams import StreamHub
 from plugins.agent import AgentService
 from plugins.notes.pipeline import NotesPipeline
@@ -13,13 +19,6 @@ from plugins.notes.types import (
     NotePhase,
 )
 from plugins.notes.view import OnStopAction
-from core.agent_types import (
-    AgentEventType,
-    ExecutionBlockKind,
-    ExecutionBlockStatus,
-    RuntimeFrameType,
-)
-from core.agent_types import IpcMethod
 from tests.support import FakeSettings
 from tests.test_agent import ScriptedRuntime
 

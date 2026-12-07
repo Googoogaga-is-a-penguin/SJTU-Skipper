@@ -60,12 +60,18 @@ class NotesService:
 class NotesPlugin(Plugin):
     id = "notes"
     requires = ("settings", "agent", "reader")
-    optional_requires = ("stt", "vlm")
+    optional_requires = ("stt", "vlm", "telemetry")
     provides = ("notes",)
 
     def setup(self, ctx):
+        self.telemetry = ctx.service("telemetry")
+        scope = (
+            self.telemetry.scope("sjtu_skipper.notes", owner=self.id)
+            if self.telemetry is not None
+            else None
+        )
         self.pipeline = NotesPipeline()
-        self.pipeline.setup(ctx)
+        self.pipeline.setup(ctx, telemetry_scope=scope)
         self.view = NotesView()
         self.view.setup(ctx, self.pipeline)
         self.reader = ctx.require("reader")
@@ -76,3 +82,5 @@ class NotesPlugin(Plugin):
         self.reader.set_toc_provider(None)
         self.view.teardown()
         self.pipeline.teardown()
+        if self.telemetry is not None:
+            self.telemetry.unregister_owner(self.id)

@@ -9,13 +9,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from bs4 import BeautifulSoup
+from test_agent import CallbackRuntime, StubLLMPlugin
 
 from config import load_config
 from core.agent_types import (
     AgentEventType,
     ExecutionBlockKind,
     ExecutionBlockStatus,
-    ExecutionStatus,
     IpcMethod,
 )
 from core.navigation import Navigation, navigation_scope
@@ -27,8 +27,6 @@ from plugins.reader import ReaderPlugin
 from plugins.settings import SettingsPlugin
 from plugins.teaching import TeachingPlugin
 from plugins.teaching.guide import parse_discovery_plan, render_plan_markdown
-from test_agent import CallbackRuntime, StubLLMPlugin
-
 
 SAMPLE_PLAN = {
     "title": "一致收敛与极限交换",

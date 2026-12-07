@@ -12,19 +12,20 @@ own collapsible component and offers one-click deletion.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 from urllib.parse import urlencode
 
-from core.plugin import Plugin, PluginContext
+from core import note_document as qa
 from core.file_access import path_lock, publication_lock
-from contextlib import ExitStack
 from core.navigation import current_navigation
+from core.plugin import Plugin, PluginContext
 from core.ui import BlockType, Side, render_markdown, render_toc
 
-from core import note_document as qa
 from .types import SelectionKind
 
 PAGE_ID = "reader:main"
@@ -45,7 +46,7 @@ class ReaderService:
 
     __slots__ = ("_plugin",)
 
-    def __init__(self, plugin: "ReaderPlugin") -> None:
+    def __init__(self, plugin: ReaderPlugin) -> None:
         self._plugin = plugin
 
     def show(

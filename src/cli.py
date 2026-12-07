@@ -3,11 +3,11 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
-from config import SHUTDOWN_TIMEOUT, load_config
 from applog import LogLevel, parse_log_level, setup_logging
+from config import SHUTDOWN_TIMEOUT, load_config
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
@@ -42,8 +42,9 @@ def _config_from_args(args: argparse.Namespace):
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from app import build_default_runtime, create_app
     import uvicorn
+
+    from app import build_default_runtime, create_app
 
     cfg = _config_from_args(args)
     runtime = build_default_runtime(cfg)
@@ -105,7 +106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(args.func(args) or 0)
     except KeyboardInterrupt:
         return 130
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logging.getLogger("lecture_agent.cli").exception("command failed")
         print(f"error: {exc}", file=sys.stderr)
         return 1

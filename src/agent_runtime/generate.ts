@@ -29,7 +29,7 @@ export async function generate(
   params: unknown,
   emit: Emit,
   signal: AbortSignal,
-  onAttempt?: (message: AssistantMessage) => void,
+  onAttempt?: (message: AssistantMessage, durationMs: number) => void,
 ) {
   const input = validate(generateInputSchema, params, "generation input");
   const systemPrompts = input.system_prompt ? [input.system_prompt] : [];
@@ -100,11 +100,12 @@ export async function generate(
     const maxAttempts = input.loop_max_attempts ?? 3;
     for (;;) {
       signal.throwIfAborted();
+      const started = Date.now();
       const events = streamSimple(model, context, options);
       for await (const _event of events) {
       }
       result = await events.result();
-      onAttempt?.(result);
+      onAttempt?.(result, Date.now() - started);
       ++attempts;
       const loop =
         result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop);
@@ -144,13 +145,14 @@ export async function generate(
       };
     }
   } else {
+    const started = Date.now();
     const events = streamSimple(model, context, options);
     for await (const event of events) {
       if (event.type === "text_delta") emit(RuntimeEvent.LLM_DELTA, { text: event.delta });
       if (event.type === "thinking_delta") emit(RuntimeEvent.LLM_REASONING, { text: event.delta });
     }
     result = await events.result();
-    onAttempt?.(result);
+    onAttempt?.(result, Date.now() - started);
   }
   if (result.stopReason === "error" || result.stopReason === "aborted")
     throw new Error(result.errorMessage ?? result.stopReason);

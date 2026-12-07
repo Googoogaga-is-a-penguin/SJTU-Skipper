@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 import numpy as np
 import pytest
+from test_agent import CallbackRuntime, StubLLMPlugin
 
 from config import load_config
 from core.navigation import Navigation, navigation_scope
@@ -19,7 +20,6 @@ from plugins.learning.embeddings import (
 )
 from plugins.learning.plugin import PAGE_ID, LearningPlugin
 from plugins.settings import SettingsPlugin
-from test_agent import CallbackRuntime, StubLLMPlugin
 
 
 @contextmanager

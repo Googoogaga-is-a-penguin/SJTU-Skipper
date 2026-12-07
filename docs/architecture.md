@@ -131,11 +131,17 @@ Python 与 Bun 使用带请求 ID 的 JSON Lines 通信．stdout 传 IPC 消息�
 
 提供方凭据保存在 `auth.json` 的 `llm` 字段，运行时载入临时 `AuthStorage`．设置页支持 API Key 和 OpenCode 设备登录．OAuth 刷新与登出即时保存．
 
-### 模型用量与费用
+### OpenTelemetry 可观测性
 
-模型请求结束后，运行时传回 OMP 归一化的词元用量与费用估算．应用按课次、角色、提供方和模型归集．调用次数只计返回用量的请求．输入词元包含缓存读取与写入．未确认费用的请求仍计入用量．
+`telemetry` 插件（`plugins/telemetry/`）提供独立的 OpenTelemetry 服务，所有导出参数统一在设置页的「OpenTelemetry」分组中配置（`telemetry.enabled`、`telemetry.endpoint`、`telemetry.service_name`、`telemetry.headers` 及 Traces/Metrics/Logs 开关与导出间隔），不使用 `OTEL_*` 环境变量．未启用时保持零开销空实现；修改设置后自动热重载并同步下发至 Bun 模型运行时（`IpcMethod.TELEMETRY_CONFIGURE`）．
 
-板书识别、笔记写作、笔记审阅、问答、教学和上下文压缩均按任务所属课次统计．没有课次的模型请求单独列出．
+其他插件通过可选依赖 `ctx.service("telemetry")` 创建独立作用域（`scope(name, owner=self.id)`），自由定义计数器、直方图、可观测仪表盘、Span 和日志：
+
+- `llm` / `agent_runtime`：导出 GenAI 会话与单次生成/压缩的 Span、词元直方图（`gen_ai.client.token.usage`）、耗时直方图（`gen_ai.client.operation.duration`）和费用估算计数（`sjtu_skipper.gen_ai.cost`），附带 `sjtu_skipper.role` 与 `sjtu_skipper.class_id`．
+- `stt`：`sjtu_skipper.stt.segments`、`sjtu_skipper.stt.errors`、`sjtu_skipper.stt.request.duration`．
+- `vlm`：`sjtu_skipper.vlm.windows`、`sjtu_skipper.vlm.gaps`、`sjtu_skipper.vlm.window.duration` 与 `vlm.process_window` Span．
+- `input`：`sjtu_skipper.input.queue.length`（ObservableGauge）、`sjtu_skipper.input.download.size`．
+- `notes`：`sjtu_skipper.notes.chunks`、`sjtu_skipper.notes.review.rounds`．
 
 ### 笔记执行与审阅
 
@@ -214,22 +220,21 @@ HTTP 和 WebSocket 共用 `auth.json` 登录保护．登录页允许未登录访
 
 ## 持久化与退出
 
-| 路径（相对 `data_dir`）                                          | 内容                                               |
-| ---------------------------------------------------------------- | -------------------------------------------------- |
-| `settings.json`                                                  | 插件设置、模型配置和角色选择器                     |
-| `auth.json`                                                      | 登录账号、签名密钥和提供方凭据                     |
-| `sessions/<sid>/meta.json`                                       | 会话元信息                                         |
-| `sessions/<sid>/coverage.json`                                   | 音频与视频处理覆盖区间                             |
-| `sessions/<sid>/transcript.jsonl`、`visual.jsonl`                | 转写与板书记录                                     |
-| `sessions/<sid>/media/`、`vlm/`                                  | 本地录像与融合图                                   |
-| `sessions/<sid>/note_work/`                                      | 片段底稿、笔记工作区与任务状态                     |
-| `sessions/<sid>/lecture_source.md`                               | 发布使用的完整来源                                 |
-| `sessions/<sid>/notes/note_{knowledge,gossip,notice}.md`         | 知识、闲话与通知笔记                               |
-| `sessions/<sid>/notes/instant_note_{knowledge,gossip,notice}.md` | 片段预览                                           |
-| `conversations/<id>/`                                            | 教学对话、消息和已发布的教案                       |
-| `preference/preferences.sqlite3`                                 | 偏好与待确认建议                                   |
-| `learning/assessments.sqlite3`                                   | 直接生效的学情记录与可选重建的向量索引             |
-| `llm-usage/`                                                     | 按课次保存词元用量与费用估算，每课次一个 JSON 文件 |
+| 路径（相对 `data_dir`）                                          | 内容                                   |
+| ---------------------------------------------------------------- | -------------------------------------- |
+| `settings.json`                                                  | 插件设置、模型配置和角色选择器         |
+| `auth.json`                                                      | 登录账号、签名密钥和提供方凭据         |
+| `sessions/<sid>/meta.json`                                       | 会话元信息                             |
+| `sessions/<sid>/coverage.json`                                   | 音频与视频处理覆盖区间                 |
+| `sessions/<sid>/transcript.jsonl`、`visual.jsonl`                | 转写与板书记录                         |
+| `sessions/<sid>/media/`、`vlm/`                                  | 本地录像与融合图                       |
+| `sessions/<sid>/note_work/`                                      | 片段底稿、笔记工作区与任务状态         |
+| `sessions/<sid>/lecture_source.md`                               | 发布使用的完整来源                     |
+| `sessions/<sid>/notes/note_{knowledge,gossip,notice}.md`         | 知识、闲话与通知笔记                   |
+| `sessions/<sid>/notes/instant_note_{knowledge,gossip,notice}.md` | 片段预览                               |
+| `conversations/<id>/`                                            | 教学对话、消息和已发布的教案           |
+| `preference/preferences.sqlite3`                                 | 偏好与待确认建议                       |
+| `learning/assessments.sqlite3`                                   | 直接生效的学情记录与可选重建的向量索引 |
 
 媒体流保存在内存，文本日志与覆盖记录供补录和笔记生成使用．退出时先停止输入，再取消分析和笔记任务，关闭 SDK 会话与 Bun 子进程，最后停止时钟和事件总线．
 

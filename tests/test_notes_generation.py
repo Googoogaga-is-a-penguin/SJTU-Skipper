@@ -1,5 +1,3 @@
-from plugins.notes.material import chunk_material
-
 import queue
 import threading
 import time
@@ -9,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from core.agent_activity import execution_agent
-from core.streams import StreamHub, StreamKind
 from core.agent_types import (
     AgentEventType,
     AgentRole,
@@ -20,6 +17,11 @@ from core.agent_types import (
     ExecutionRole,
     ExecutionStatus,
 )
+from core.streams import StreamHub, StreamKind
+from core.ui import BlockType
+from plugins.notes.material import chunk_material
+from plugins.notes.pipeline import NotesPipeline
+from plugins.notes.prompts import NOTE_HEADERS, SOURCE_FILENAME
 from plugins.notes.types import (
     ChunkState,
     ContinuationStage,
@@ -28,9 +30,6 @@ from plugins.notes.types import (
     NotePublication,
     NoteTaskKind,
 )
-from core.ui import BlockType
-from plugins.notes.pipeline import NotesPipeline
-from plugins.notes.prompts import NOTE_HEADERS, SOURCE_FILENAME
 from tests.support import FakeLLM, FakeSettings
 
 
@@ -55,9 +54,10 @@ def test_read_log_ignores_partial_trailing_line(tmp_path):
 
 def test_visual_gap_survives_reload(tmp_path):
     import json
-    from core.events import Event
+
     from core.class_material import collect_material, render
     from core.coverage import CoverageStore
+    from core.events import Event
     from core.media import MediaKind
 
     hub = StreamHub()
@@ -166,6 +166,7 @@ def test_gap_reaches_chunk_and_final_source(tmp_path):
 
 def test_execution_blocks_and_review_invalidation():
     import json
+
     from core.events import Event
     from plugins.notes.view import note_log_blocks
 
@@ -273,6 +274,7 @@ def test_execution_blocks_and_review_invalidation():
 @pytest.mark.parametrize("correct", [True, False])
 def test_review_replaces_only_final_output(correct):
     import json
+
     from core.events import Event
 
     pipeline = NotesPipeline()
@@ -341,6 +343,7 @@ def test_review_replaces_only_final_output(correct):
 @pytest.mark.parametrize("correct", ["true", 1, None])
 def test_review_rejects_non_boolean(correct):
     import json
+
     from core.events import Event
 
     pipeline = NotesPipeline()
@@ -581,8 +584,9 @@ def test_overlap_does_not_duplicate_core():
 def test_log_and_stream_record_once(tmp_path):
     import json
     from types import SimpleNamespace
-    from core.streams import StreamHub
+
     from core.class_material import collect_material
+    from core.streams import StreamHub
 
     hub = StreamHub()
     session = hub.start_session("log-and-stream")
@@ -600,6 +604,7 @@ def test_log_and_stream_record_once(tmp_path):
 
 def test_late_visual_window_blocks_chunk():
     from types import SimpleNamespace
+
     from core.streams import StreamHub
     from plugins.notes.pipeline import NotesPipeline
 
@@ -626,6 +631,7 @@ def test_late_visual_window_blocks_chunk():
 
 def test_disabled_source_does_not_end_lecture():
     from types import SimpleNamespace
+
     from core.streams import StreamHub
     from plugins.notes.pipeline import NotesPipeline
 
@@ -1410,6 +1416,7 @@ def test_restored_writer_is_selectable(tmp_path):
 
 def test_stale_review_not_passed(tmp_path):
     import json
+
     from core.events import Event
 
     with note_pipeline(tmp_path, lambda session, instruction: note_result()) as env:

@@ -42,7 +42,7 @@ class AppConfig:
     enable_notes: bool = True
     config_file: Path | None = None
 
-    def resolve(self) -> "AppConfig":
+    def resolve(self) -> AppConfig:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
         return self
 

@@ -141,9 +141,10 @@ for frame in ctx.llm.stream(IpcMethod.GENERATE, role="board_recognition", messag
 - `call`/`stream` 的方法参数必须是 `IpcMethod` 成员（`generate`、`info`、`configure`、`catalog` 等）．配置读写必须走运行时方法，插件不直接解析或写入 `models.yml`/`roles.yml`．
 - `ctx.llm.session_transcript(session_id)` 返回可恢复会话的记录路径．会话仍活动、记录缺失或记录无法恢复时，返回 `None`．插件不能直接读取运行时目录．
 - 模型和思考级别来自 `roles.yml`．提供方、模型能力与兼容参数来自 `models.yml`．`api` 的可选值由安装的 OMP SDK 决定．
-- `ctx.llm.call(IpcMethod.INFO)` 返回角色、提供方状态和用量．Agent 会话创建时固定配置．
+- `ctx.llm.call(IpcMethod.INFO)` 返回角色与提供方状态．Agent 会话创建时固定配置．
 - `IpcMethod.CATALOG` 返回结构化配置（提供方、模型能力、角色选择器、原始 YAML）．`PROVIDER_SET`、`PROVIDER_REMOVE`、`MODELS_SET`、`ROLE_SET` 提交结构化修改，校验通过才写盘并返回新的 catalog．`DISCOVER` 请求端点 `${baseUrl}/models`，返回归一化后的候选模型，不修改配置．
 - `stt` 通过提供方适配器使用独立协议：兼容 HTTP/WebSocket 服务，或 Google Cloud Speech-to-Text v2 REST．
+- `telemetry`（可选依赖 `optional_requires = ("telemetry",)`）提供 `TelemetryService`．插件通过 `scope = telemetry.scope("my_plugin", owner=self.id)` 定义 `counter`、`up_down_counter`、`histogram`、`observable_gauge`、`span`、`record_span` 与 `emit_log`；在 `teardown()` 中调用 `telemetry.unregister_owner(self.id)` 清理订阅和仪表盘回调．所有指标句柄在设置变更热重载时自动重绑定．
 
 ## UI
 

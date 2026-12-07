@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import threading
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx2
@@ -18,10 +19,11 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from config import SHUTDOWN_TIMEOUT
-from core.services import ServiceNotFound
 from core.navigation import Navigation, navigation_scope
 from core.runtime import Runtime
-from ui.auth import COOKIE_NAME as AUTH_COOKIE, install as install_auth
+from core.services import ServiceNotFound
+from ui.auth import COOKIE_NAME as AUTH_COOKIE
+from ui.auth import install as install_auth
 
 logger = logging.getLogger("lecture_agent.server")
 STATIC_DIR = Path(__file__).with_name("static")
@@ -147,7 +149,7 @@ def _stop_runtime(runtime: Runtime, timeout: float = SHUTDOWN_TIMEOUT) -> None:
     def _run() -> None:
         try:
             runtime.stop()
-        except Exception:  # noqa: BLE001 - shutdown must not raise
+        except Exception:
             logger.exception("runtime stop failed")
         finally:
             done.set()

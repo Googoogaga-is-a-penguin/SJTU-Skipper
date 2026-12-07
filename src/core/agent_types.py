@@ -61,6 +61,7 @@ class IpcMethod(StrEnum):
     PING = "ping"
     INFO = "info"
     CONFIGURE = "configure"
+    TELEMETRY_CONFIGURE = "telemetry_configure"
     CATALOG = "catalog"
     DISCOVER = "discover"
     MODELS_SET = "models_set"
@@ -173,10 +174,10 @@ __all__ = [
     "AgentSessionInfo",
     "AgentTool",
     "AgentToolName",
-    "ExecutionStatus",
-    "ExecutionBlockStatus",
     "ExecutionBlockKind",
+    "ExecutionBlockStatus",
     "ExecutionRole",
+    "ExecutionStatus",
     "FinishReason",
     "GenerationErrorCode",
     "IpcMethod",

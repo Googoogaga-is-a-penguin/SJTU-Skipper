@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 import numpy as np
 from numpy.typing import NDArray
 
-from core.settings_spec import SECRET_MASK, SettingType, SettingsSpec
+from core.settings_spec import SECRET_MASK, SettingsSpec, SettingType
 from core.ui import BlockType, FormInputType
 
 if TYPE_CHECKING:

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from core.agent_types import AgentToolName
 
@@ -216,4 +217,4 @@ class AgentExtensionRegistry:
         )
 
 
-__all__ = ["AgentExtension", "AgentExtensionTool", "AgentCompletionHook"]
+__all__ = ["AgentCompletionHook", "AgentExtension", "AgentExtensionTool"]

@@ -22,26 +22,27 @@ from typing import Any
 from core.class_material import read_log
 from core.coverage import CoverageStore
 from core.lecture import lecture_id, source_id
-from core.media import MediaKind, SourceKind, ProcessingMode
+from core.media import MediaKind, ProcessingMode, SourceKind
 from core.navigation import current_navigation
+from core.plugin import Plugin, PluginContext
+from core.settings_spec import SettingsSpec, SettingType
 from core.streams import StreamKind
 from core.ui import BlockType, FormInputType, Side, StatusLabel, TaskState
-from core.plugin import Plugin, PluginContext
-from core.settings_spec import SettingType, SettingsSpec
 from integrations.sjtu_canvas import InputError
+
 from .catalog import Catalog
+from .ffmpeg import probe_duration
 from .sources import DownloadState, SourceManager, SourceSpec, SourceState
 from .tree import (
     LiveState,
     TreeBadge,
     build_tree,
     live_state,
-    merge_periods,
     local_time,
+    merge_periods,
     next_boundary,
     parse_time,
 )
-from .ffmpeg import probe_duration
 
 _log = logging.getLogger("lecture_agent.plugins.input")
 
@@ -180,7 +181,7 @@ def _live_state(begin: str, end: str) -> LiveState:
     return live_state(begin, end)
 
 
-def _fmt_size(value: int | float) -> str:
+def _fmt_size(value: float) -> str:
     size = float(value or 0)
     if size >= 1 << 30:
         return f"{size / (1 << 30):.1f}GB"
@@ -263,7 +264,7 @@ def _map_live_streams(devices: list[dict[str, Any]]) -> dict[StreamView, str]:
 class InputPlugin(Plugin):
     id = "input"
     requires = ("settings",)
-    optional_requires = ("stt", "vlm", "notes")
+    optional_requires = ("stt", "vlm", "notes", "telemetry")
     provides = ("input",)
 
     def setup(self, ctx: PluginContext) -> None:
@@ -292,6 +293,16 @@ class InputPlugin(Plugin):
         self._jobs: dict[str, _Job] = {}
         self._queue: list[str] = []
         self._active_job: _Job | None = None
+        self._telemetry = ctx.service("telemetry")
+        self._download_bytes = None
+        if self._telemetry is not None:
+            scope = self._telemetry.scope("sjtu_skipper.input", owner=self.id)
+            scope.observable_gauge(
+                "sjtu_skipper.input.queue.length", self._queue_observations
+            )
+            self._download_bytes = scope.counter(
+                "sjtu_skipper.input.download.size", unit="By"
+            )
         # Manual playback and gap filling use the engine without a queue job.
         self._processing = False
         self._playback_class_id = ""
@@ -414,6 +425,12 @@ class InputPlugin(Plugin):
                 ui.unregister_command(command_id)
             except Exception:  # noqa: BLE001
                 pass
+        if self._telemetry is not None:
+            self._telemetry.unregister_owner(self.id)
+
+    def _queue_observations(self):
+        with self._class_lock:
+            return ((len(self._queue), {}),)
 
     def _on_input_event(self, event: Any) -> None:
         session_id = str(event.get("session_id", "") or "")
@@ -465,6 +482,15 @@ class InputPlugin(Plugin):
                     )
                     if course is not None:
                         course.download = progress
+                if status == DownloadState.DONE and self._download_bytes is not None:
+                    self._download_bytes.add(
+                        progress["received"],
+                        {
+                            "sjtu_skipper.class_id": job.id
+                            if job is not None
+                            else self._fill_target or self._playback_class_id
+                        },
+                    )
             self._ctx.ui.refresh("input.download")
             return
         if event.type == "input.error":

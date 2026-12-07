@@ -18,8 +18,8 @@ from .events import (
     EventType,
     Subscription,
 )
-from .meta import MetaRegistry
 from .media import MediaKind, ProcessingMode, SourceKind
+from .meta import MetaRegistry
 from .plugin import (
     Plugin,
     PluginContext,
@@ -29,7 +29,7 @@ from .plugin import (
 )
 from .runtime import LLMProxy, Runtime, build_runtime
 from .services import ServiceError, ServiceNotFound, ServiceRegistry
-from .settings_spec import SECRET_MASK, SettingType, SettingsSpec
+from .settings_spec import SECRET_MASK, SettingsSpec, SettingType
 from .streams import (
     AudioChunk,
     AudioStream,
@@ -39,8 +39,8 @@ from .streams import (
     StreamKind,
     StreamSet,
     TextItem,
-    TextStream,
     TextSource,
+    TextStream,
     VideoFrame,
     VideoStream,
 )
@@ -57,6 +57,12 @@ from .ui import (
 )
 
 __all__ = [
+    "CLOCK_TICK",
+    "EVENT_ERROR",
+    "SECRET_MASK",
+    "SESSION_STARTED",
+    "SESSION_STOPPED",
+    "STREAM_APPENDED",
     "ActionResult",
     "AgentEvent",
     "AgentProfile",
@@ -65,9 +71,7 @@ __all__ = [
     "AudioChunk",
     "AudioStream",
     "BlockType",
-    "CLOCK_TICK",
     "Clock",
-    "EVENT_ERROR",
     "Event",
     "EventBus",
     "EventType",
@@ -82,18 +86,14 @@ __all__ = [
     "PluginManager",
     "ProcessingMode",
     "Runtime",
-    "SECRET_MASK",
-    "SESSION_STARTED",
-    "SESSION_STOPPED",
-    "SettingType",
-    "Side",
-    "SourceKind",
-    "STREAM_APPENDED",
     "ServiceError",
     "ServiceNotFound",
     "ServiceRegistry",
     "SessionInfo",
+    "SettingType",
     "SettingsSpec",
+    "Side",
+    "SourceKind",
     "SourceProgress",
     "StreamHub",
     "StreamKind",

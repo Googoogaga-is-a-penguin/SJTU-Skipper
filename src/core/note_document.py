@@ -31,13 +31,17 @@ ANSWER_PREFIX = "回答"
 
 _BLOCK_RE = re.compile(
     r"<!--\s*qa:begin\s*(?P<meta>\{.*?\})\s*-->(?P<body>.*?)<!--\s*qa:end\s*-->",
-    re.S,
+    re.DOTALL,
 )
-_QUESTION_HEAD_RE = re.compile(r"^[ \t]*\*\*[^\n]*提问[^\n]*\*\*[ \t]*(?:\n|$)", re.M)
-_ANSWER_SEP_RE = re.compile(r"^[ \t]*\*\*[^\n]*回答[^\n]*\*\*[ \t]*(?:\n|$)", re.M)
+_QUESTION_HEAD_RE = re.compile(
+    r"^[ \t]*\*\*[^\n]*提问[^\n]*\*\*[ \t]*(?:\n|$)", re.MULTILINE
+)
+_ANSWER_SEP_RE = re.compile(
+    r"^[ \t]*\*\*[^\n]*回答[^\n]*\*\*[ \t]*(?:\n|$)", re.MULTILINE
+)
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 _LEADING_BLOCK_RE = re.compile(
-    r"[ \t]*<!--\s*qa:begin\s*\{.*?\}\s*-->.*?<!--\s*qa:end\s*-->", re.S
+    r"[ \t]*<!--\s*qa:begin\s*\{.*?\}\s*-->.*?<!--\s*qa:end\s*-->", re.DOTALL
 )
 
 

@@ -6,11 +6,12 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha256
 from html import escape as html_escape
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 from urllib.parse import quote, unquote
 
 from bs4 import BeautifulSoup
@@ -218,20 +219,25 @@ def _markdown_renderer() -> MarkdownIt:
 
 _MD = _markdown_renderer()
 _SCRIPT_RE = re.compile(
-    r"<\s*(script|iframe|object|embed|link|meta)\b[^>]*>.*?<\s*/\s*\1\s*>", re.I | re.S
+    r"<\s*(script|iframe|object|embed|link|meta)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    re.IGNORECASE | re.DOTALL,
 )
 _SELF_CLOSING_RE = re.compile(
-    r"<\s*(script|iframe|object|embed|link|meta)\b[^>]*/?>", re.I
+    r"<\s*(script|iframe|object|embed|link|meta)\b[^>]*/?>", re.IGNORECASE
 )
-_EVENT_ATTR_RE = re.compile(r"\son[a-z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
-_JS_URL_RE = re.compile(r"\b(href|src)\s*=\s*(['\"])\s*javascript:[^'\"]*\2", re.I)
+_EVENT_ATTR_RE = re.compile(
+    r"\son[a-z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.IGNORECASE
+)
+_JS_URL_RE = re.compile(
+    r"\b(href|src)\s*=\s*(['\"])\s*javascript:[^'\"]*\2", re.IGNORECASE
+)
 
 
 _FENCE_RE = re.compile(
     r"(^```.*?^```\s*$|^~~~.*?^~~~\s*$|```.+?```|~~~.+?~~~)",
-    re.S | re.M,
+    re.DOTALL | re.MULTILINE,
 )
-_BLOCK_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.S)
+_BLOCK_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+?)\$(?!\$)")
 _MATH_TOKEN_RE = re.compile(r"MATHTKN[0-9]+ENDMATH")
 
@@ -356,19 +362,19 @@ def render_toc(text: str, *, document_id: str = "", href_prefix: str = "") -> st
 
 @dataclass(slots=True)
 class TabHandle:
-    ui: "UIManager"
+    ui: UIManager
     id: str
 
     def remove(self) -> None:
         self.ui.remove_tab(self.id)
 
-    def add_item(self, id: str, title: str, **kwargs: Any) -> "ItemHandle":
+    def add_item(self, id: str, title: str, **kwargs: Any) -> ItemHandle:
         return self.ui.add_toolbox_item(self.id, id, title, **kwargs)
 
 
 @dataclass(slots=True)
 class ItemHandle:
-    ui: "UIManager"
+    ui: UIManager
     id: str
 
     def remove(self) -> None:
@@ -377,7 +383,7 @@ class ItemHandle:
 
 @dataclass(slots=True)
 class PageHandle:
-    ui: "UIManager"
+    ui: UIManager
     id: str
 
     def open(self) -> None:
@@ -403,7 +409,7 @@ class ActionResult:
     data: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_value(cls, value: Any) -> "ActionResult":
+    def from_value(cls, value: Any) -> ActionResult:
         if value is None:
             return cls()
         if isinstance(value, cls):
@@ -810,7 +816,7 @@ class UIManager:
             return ActionResult(ok=False, message=f"未知操作：{action_id}")
         try:
             result = ActionResult.from_value(action.handler(merged))
-        except Exception as exc:  # noqa: BLE001 - actions are plugin code
+        except Exception as exc:
             logger.exception("UI action failed: %s", action_id)
             return ActionResult(ok=False, message=f"操作失败：{exc}", refresh=True)
         if result.open_page:
@@ -903,7 +909,7 @@ class UIManager:
                     if task.get("state", TaskState.RUNNING)
                     in {TaskState.PENDING, TaskState.RUNNING}
                 )
-            except Exception:  # noqa: BLE001 - isolate task providers
+            except Exception:
                 logger.exception("UI task provider failed")
         return tasks
 
@@ -971,7 +977,7 @@ class UIManager:
             return []
         try:
             return self._normalize(renderer())
-        except Exception as exc:  # noqa: BLE001 - a broken page must not kill UI
+        except Exception as exc:
             logger.exception("UI render failed: %s", label)
             return [
                 {
@@ -1090,7 +1096,7 @@ class UIManager:
             try:
                 value = self._context_provider()
                 context = dict(value) if isinstance(value, dict) and value else None
-            except Exception:  # noqa: BLE001 - context is decoration
+            except Exception:
                 logger.exception("UI context provider failed")
                 context = None
 

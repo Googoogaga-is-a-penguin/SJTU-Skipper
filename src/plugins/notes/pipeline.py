@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,51 +23,61 @@ from core.agent_types import (
 )
 from core.class_material import collect_material, read_log, render
 from core.coverage import CoverageStore
-from core.file_access import publication_lock
 from core.events import Event
+from core.file_access import publication_lock
 from core.lecture import lecture_id
 from core.media import MediaKind
 from core.navigation import current_navigation
-from core.streams import StreamKind
+from core.note_document import parse_blocks, strip_blocks
 from core.settings_spec import SettingsSpec, SettingType
+from core.streams import StreamKind
 from core.ui import TaskState
 from core.workspace import FileWorkspace
-from core.note_document import parse_blocks, strip_blocks
 
 from .material import chunk_material, digest
+from .prompts import (
+    CHUNK,
+    CHUNK_SYSTEM,
+    KINDS,
+    LABELS,
+    MODE_LABELS,
+    NOTE_HEADERS,
+    REVIEW,
+    REVIEW_SYSTEM,
+    SOURCE_FILENAME,
+    SUPPLEMENT_LABELS,
+    SYSTEM,
+    WRITER,
+    SupplementLevel,
+    note_scope,
+    supplement_scope,
+)
 from .types import (
     ChunkState,
     ContinuationStage,
     GenerationState,
+    NoteMode,
     NotePhase,
     NotePublication,
     NoteTaskKind,
-    NoteMode,
-)
-from .prompts import (
-    CHUNK,
-    CHUNK_SYSTEM,
-    REVIEW,
-    KINDS,
-    LABELS,
-    MODE_LABELS,
-    SUPPLEMENT_LABELS,
-    SupplementLevel,
-    NOTE_HEADERS,
-    REVIEW_SYSTEM,
-    SOURCE_FILENAME,
-    SYSTEM,
-    WRITER,
-    note_scope,
-    supplement_scope,
 )
 
 
 class NotesPipeline:
     id = "notes"
 
-    def setup(self, ctx):
+    def setup(self, ctx, *, telemetry_scope=None):
         self.ctx = ctx
+        self._chunks_metric = (
+            telemetry_scope.counter("sjtu_skipper.notes.chunks")
+            if telemetry_scope is not None
+            else None
+        )
+        self._review_rounds_metric = (
+            telemetry_scope.histogram("sjtu_skipper.notes.review.rounds")
+            if telemetry_scope is not None
+            else None
+        )
         for role, title in (
             ("note_chunk", "分段笔记"),
             ("note_writer", "笔记写作"),
@@ -1065,6 +1074,11 @@ class NotesPipeline:
                     state["chunks"][index].update(
                         state=ChunkState.FAILED, error=str(exc)
                     )
+                    if self._chunks_metric is not None:
+                        self._chunks_metric.add(
+                            1,
+                            {"notes.outcome": "failed", "sjtu_skipper.class_id": sid},
+                        )
                 else:
                     state["error"] = str(exc)
                     state["phase"] = NotePhase.FAILED
@@ -1211,7 +1225,14 @@ class NotesPipeline:
         return "\n\n".join(sections)
 
     def _agent_run(
-        self, sid, session_id, instruction, *, follow_ups=(), contextualize=True
+        self,
+        sid,
+        session_id,
+        instruction,
+        *,
+        follow_ups=(),
+        contextualize=True,
+        review_rounds=None,
     ):
         with self._agent_slot(sid):
             info = self.agent.get_session(session_id)
@@ -1263,6 +1284,8 @@ class NotesPipeline:
                     )
 
             def on_event(event):
+                if event.type == AgentEventType.REVIEWER and review_rounds is not None:
+                    review_rounds[0] = max(review_rounds[0], int(event.data["round"]))
                 if event.type == AgentEventType.RUN_READY:
                     with self.condition:
                         self.agent_tasks[session_id]["ready"] = True
@@ -1369,6 +1392,10 @@ class NotesPipeline:
                 self._state(sid)["chunks"][index]["state"] = ChunkState.EMPTY
                 self._publish_preview(sid)
                 self._save(self._state(sid))
+                if self._chunks_metric is not None:
+                    self._chunks_metric.add(
+                        1, {"notes.outcome": "ok", "sjtu_skipper.class_id": sid}
+                    )
             return
         root = self._directory(sid) / "chunks" / str(index)
         root.mkdir(parents=True, exist_ok=True)
@@ -1415,6 +1442,10 @@ class NotesPipeline:
             self._state(sid)["chunks"][index]["state"] = ChunkState.DONE
             self._publish_preview(sid)
             self._save(self._state(sid))
+            if self._chunks_metric is not None:
+                self._chunks_metric.add(
+                    1, {"notes.outcome": "ok", "sjtu_skipper.class_id": sid}
+                )
 
     def _earlier_chunks(self, sid, index):
         sections = []
@@ -1718,12 +1749,14 @@ class NotesPipeline:
         try:
             if messages is None and review_enabled:
                 instruction += "\n保存文稿后调用 request_review．核对审阅依据后修订，每次修改后必须再次调用，直到审阅通过．"
+            review_rounds = [0]
             result = self._agent_run(
                 sid,
                 writer.id,
                 instruction,
                 follow_ups=messages[1:] if messages is not None else (),
                 contextualize=messages is None,
+                review_rounds=review_rounds,
             )
             if result.error:
                 raise RuntimeError(result.error)
@@ -1743,6 +1776,14 @@ class NotesPipeline:
                 if messages is None:
                     state["published_digest"] = self._source_digest(records)
                 self._save(state)
+                if self._review_rounds_metric is not None:
+                    self._review_rounds_metric.record(
+                        review_rounds[0],
+                        {
+                            "notes.phase": state["phase"],
+                            "sjtu_skipper.class_id": sid,
+                        },
+                    )
         finally:
             self.agent.close(writer.id)
 

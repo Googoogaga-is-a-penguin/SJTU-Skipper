@@ -4,23 +4,23 @@ import logging
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from enum import StrEnum
-from typing import Any, Callable, Protocol
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from core.lecture import source_id
 from core.media import MediaKind, ProcessingMode, SourceKind
-from urllib.parse import urlsplit
 
 from .download import MediaDownloader
 from .ffmpeg import (
     build_audio_cmd,
     build_reconnect_args,
     build_video_cmd,
-    has_complete_frame,
-    split_jpeg_frames,
     probe_duration,
+    split_jpeg_frames,
 )
 
 _log = logging.getLogger("lecture_agent.plugins.input.sources")

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from plugins.input.catalog import Catalog
-
 from support import FakeSettings
+
+from plugins.input.catalog import Catalog
 
 
 def test_catalog_reset_fetches_updated_courses(monkeypatch) -> None:

@@ -10,21 +10,20 @@ import subprocess
 import tempfile
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from agent_runtime.usage import UsageStore
 from core.agent_types import IpcMethod, RuntimeFrameType
 
 logger = logging.getLogger(__name__)
 
 
 class RuntimeClient:
-    def __init__(self, data_dir: Path, *, settings=None):
+    def __init__(self, data_dir: Path, *, settings=None, telemetry=None):
         self.data_dir = Path(data_dir).resolve()
-        self.usage = UsageStore(self.data_dir)
-        self.usage_write_failed = False
         self._settings = settings
+        self._telemetry = telemetry
         self._temporary: tempfile.TemporaryDirectory | None = None
         self._reader: threading.Thread | None = None
         self._process = None
@@ -291,7 +290,17 @@ class RuntimeClient:
         models = settings.get("llm.models")
         if models is not None:
             bootstrap["models"] = models
+        if self._telemetry is not None:
+            bootstrap["telemetry"] = self._telemetry.config().to_runtime_dict()
         return bootstrap
+
+    def configure_telemetry(self, config: dict[str, Any]) -> None:
+        if (
+            self._process is not None
+            and self._process.poll() is None
+            and not self._closed
+        ):
+            self.call(IpcMethod.TELEMETRY_CONFIGURE, **config)
 
     def _persist(self, message):
         if "settings" in message:
@@ -422,15 +431,6 @@ class RuntimeClient:
                 message = json.loads(line)
                 if message.get("type") == "persistence":
                     self._persist(message)
-                    continue
-                if message.get("type") == "usage":
-                    try:
-                        self.usage.record(message)
-                    except (OSError, ValueError, TypeError):
-                        self.usage_write_failed = True
-                        logger.exception(
-                            "Failed to save model usage to %s", self.usage.path
-                        )
                     continue
                 if message.get("type") == "callback":
                     threading.Thread(

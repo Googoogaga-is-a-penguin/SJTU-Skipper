@@ -10,6 +10,7 @@ export enum IpcMethod {
   PING = "ping",
   INFO = "info",
   CONFIGURE = "configure",
+  TELEMETRY_CONFIGURE = "telemetry_configure",
   CATALOG = "catalog",
   DISCOVER = "discover",
   MODELS_SET = "models_set",
@@ -36,7 +37,6 @@ export enum IpcResponseType {
   EVENT = "event",
   RESULT = "result",
   PERSISTENCE = "persistence",
-  USAGE = "usage",
 }
 
 export enum RuntimeEvent {
@@ -80,18 +80,6 @@ export enum ProviderSource {
 }
 
 export type Emit = (name: RuntimeEvent, data: Record<string, unknown>) => void;
-
-export interface ModelUsage {
-  class_id: string | null;
-  role: string;
-  provider: string;
-  model: string;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  cost_usd: number | null;
-}
 
 export const agentRoleSchema = type("string").atLeastLength(1);
 export const workspaceToolSchema = type.enumerated(...Object.values(WorkspaceTool));
@@ -227,10 +215,24 @@ export const roleDefinitionSchema = type({
 export const roleDefinitionsSchema = roleDefinitionSchema.array();
 export type RoleDefinition = typeof roleDefinitionSchema.infer;
 
+export const telemetryConfigSchema = type({
+  "+": "reject",
+  enabled: "boolean",
+  endpoint: "string",
+  service_name: nonemptyString,
+  headers: stringMap,
+  traces: "boolean",
+  metrics: "boolean",
+  logs: "boolean",
+  export_interval_ms: finiteNumber,
+});
+export type TelemetryConfig = typeof telemetryConfigSchema.infer;
+
 export const runtimeBootstrapSchema = type({
   "models?": modelsConfigurationSchema,
   "roles?": rolesConfigurationSchema,
   "registered_roles?": roleDefinitionsSchema,
+  "telemetry?": telemetryConfigSchema,
   credentials: credentialsSchema,
 });
 export interface PersistenceSnapshot {
@@ -325,6 +327,12 @@ export const ipcRequestSchema = type({
   method: type.enumerated(IpcMethod.PING, IpcMethod.INFO),
   params: emptyParams,
 })
+  .or({
+    "+": "reject",
+    id: nonemptyString,
+    method: type.enumerated(IpcMethod.TELEMETRY_CONFIGURE),
+    params: telemetryConfigSchema,
+  })
   .or({
     "+": "reject",
     id: nonemptyString,

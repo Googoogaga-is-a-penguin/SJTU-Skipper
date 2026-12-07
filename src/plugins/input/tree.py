@@ -7,14 +7,13 @@ the same course) are merged into a single class node that keeps every part.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from enum import StrEnum
-
-from core.media import SourceKind
-from collections.abc import Iterable
-
 from typing import Any
+
 from core.lecture import lecture_id, source_id
+from core.media import SourceKind
 
 
 class LiveState(StrEnum):

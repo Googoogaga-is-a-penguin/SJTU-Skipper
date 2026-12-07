@@ -1,7 +1,9 @@
-from types import SimpleNamespace
 import logging
 import threading
+from types import SimpleNamespace
+
 import pytest
+
 from core.ui import UIManager
 from integrations.sjtu_canvas import InputError
 from plugins.notes.types import NotePhase

@@ -1,18 +1,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import (
     Any,
-    Dict,
-    List,
-    Mapping,
     Optional,
-    Sequence,
-    Tuple,
-    Type,
     TypeVar,
-    Union,
 )
 from urllib.parse import urlparse
 
@@ -38,7 +32,7 @@ from .models import (
     User,
 )
 
-ParamInput = Optional[Union[Mapping[str, Any], Sequence[Tuple[str, Any]]]]
+ParamInput = Optional[Mapping[str, Any] | Sequence[tuple[str, Any]]]
 T = TypeVar("T")
 
 
@@ -58,7 +52,7 @@ class CanvasClient:
         token: str,
         *,
         timeout_seconds: float = 30.0,
-        http_client: Optional[httpx2.Client] = None,
+        http_client: httpx2.Client | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
@@ -73,7 +67,7 @@ class CanvasClient:
         if self._owns_client:
             self._client.close()
 
-    def __enter__(self) -> "CanvasClient":
+    def __enter__(self) -> CanvasClient:
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -86,7 +80,7 @@ class CanvasClient:
             path_or_url = "/" + path_or_url
         return f"{self.base_url}{path_or_url}"
 
-    def _headers(self, headers: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    def _headers(self, headers: Mapping[str, str] | None = None) -> dict[str, str]:
         merged = {"Authorization": f"Bearer {self.token}"}
         if headers:
             merged.update(headers)
@@ -98,9 +92,9 @@ class CanvasClient:
         path_or_url: str,
         *,
         params: ParamInput = None,
-        headers: Optional[Mapping[str, str]] = None,
-        data: Optional[Mapping[str, Any]] = None,
-        files: Optional[Mapping[str, Any]] = None,
+        headers: Mapping[str, str] | None = None,
+        data: Mapping[str, Any] | None = None,
+        files: Mapping[str, Any] | None = None,
         authorized: bool = True,
         stream: bool = False,
         follow_redirects: bool = True,
@@ -174,11 +168,11 @@ class CanvasClient:
         return response.reason_phrase
 
     @staticmethod
-    def _normalize_params(params: ParamInput = None) -> List[Tuple[str, Any]]:
+    def _normalize_params(params: ParamInput = None) -> list[tuple[str, Any]]:
         if params is None:
             return []
         if isinstance(params, Mapping):
-            normalized: List[Tuple[str, Any]] = []
+            normalized: list[tuple[str, Any]] = []
             for key, value in params.items():
                 if isinstance(value, (list, tuple)):
                     normalized.extend((key, item) for item in value)
@@ -187,11 +181,11 @@ class CanvasClient:
             return normalized
         return list(params)
 
-    def _get_paginated_json(self, path: str, *, params: ParamInput = None) -> List[Any]:
+    def _get_paginated_json(self, path: str, *, params: ParamInput = None) -> list[Any]:
         per_page = 100
         page = 1
-        all_items: List[Any] = []
-        next_url: Optional[str] = None
+        all_items: list[Any] = []
+        next_url: str | None = None
         base_params = self._normalize_params(params)
 
         while True:
@@ -224,9 +218,9 @@ class CanvasClient:
         return all_items
 
     def _get_paginated_models(
-        self, path: str, model: Type[T], *, params: ParamInput = None
-    ) -> List[T]:
-        adapter = TypeAdapter(List[model])  # type: ignore[valid-type]
+        self, path: str, model: type[T], *, params: ParamInput = None
+    ) -> list[T]:
+        adapter = TypeAdapter(list[model])  # type: ignore[valid-type]
         return adapter.validate_python(self._get_paginated_json(path, params=params))
 
     def _get_json(self, path: str, *, params: ParamInput = None) -> Any:
@@ -238,7 +232,7 @@ class CanvasClient:
                 response.status_code, "Canvas returned invalid JSON."
             ) from exc
 
-    def _get_model(self, path: str, model: Type[T], *, params: ParamInput = None) -> T:
+    def _get_model(self, path: str, model: type[T], *, params: ParamInput = None) -> T:
         return model.model_validate(self._get_json(path, params=params))  # type: ignore[attr-defined]
 
     def _post_json(
@@ -246,7 +240,7 @@ class CanvasClient:
         path: str,
         *,
         params: ParamInput = None,
-        data: Optional[Mapping[str, Any]] = None,
+        data: Mapping[str, Any] | None = None,
     ) -> Any:
         response = self._request("POST", path, params=params, data=data)
         try:
@@ -256,8 +250,8 @@ class CanvasClient:
                 response.status_code, "Canvas returned invalid JSON."
             ) from exc
 
-    def list_courses(self, *, active_only: bool = False) -> List[Course]:
-        params: List[Tuple[str, Any]] = [
+    def list_courses(self, *, active_only: bool = False) -> list[Course]:
+        params: list[tuple[str, Any]] = [
             ("include[]", "teachers"),
             ("include[]", "term"),
         ]
@@ -276,29 +270,29 @@ class CanvasClient:
             params=[("include[]", "teachers"), ("include[]", "term")],
         )
 
-    def list_course_folders(self, course_id: int) -> List[Folder]:
+    def list_course_folders(self, course_id: int) -> list[Folder]:
         return self._get_paginated_models(
             f"/api/v1/courses/{course_id}/folders", Folder
         )
 
-    def list_folder_files(self, folder_id: int) -> List[CanvasFile]:
+    def list_folder_files(self, folder_id: int) -> list[CanvasFile]:
         return self._get_paginated_models(
             f"/api/v1/folders/{folder_id}/files", CanvasFile
         )
 
-    def list_folder_folders(self, folder_id: int) -> List[Folder]:
+    def list_folder_folders(self, folder_id: int) -> list[Folder]:
         return self._get_paginated_models(
             f"/api/v1/folders/{folder_id}/folders", Folder
         )
 
-    def list_course_files(self, course_id: int) -> List[CanvasFile]:
+    def list_course_files(self, course_id: int) -> list[CanvasFile]:
         return self._get_paginated_models(
             f"/api/v1/courses/{course_id}/files", CanvasFile
         )
 
     def list_modules(
         self, course_id: int, *, include_items: bool = True
-    ) -> List[Module]:
+    ) -> list[Module]:
         modules = self._get_paginated_models(
             f"/api/v1/courses/{course_id}/modules", Module
         )
@@ -307,12 +301,12 @@ class CanvasClient:
                 module.items = self.list_module_items(course_id, module.id)
         return modules
 
-    def list_module_items(self, course_id: int, module_id: int) -> List[ModuleItem]:
+    def list_module_items(self, course_id: int, module_id: int) -> list[ModuleItem]:
         return self._get_paginated_models(
             f"/api/v1/courses/{course_id}/modules/{module_id}/items", ModuleItem
         )
 
-    def list_assignments(self, course_id: int) -> List[Assignment]:
+    def list_assignments(self, course_id: int) -> list[Assignment]:
         params = [
             ("include[]", "submission"),
             ("include[]", "overrides"),
@@ -350,7 +344,7 @@ class CanvasClient:
 
     def list_my_submissions(
         self, course_id: int
-    ) -> List[Tuple[Assignment, Submission]]:
+    ) -> list[tuple[Assignment, Submission]]:
         return [
             (assignment, self.get_my_submission(course_id, assignment.id))
             for assignment in self.list_assignments(course_id)
@@ -451,7 +445,7 @@ class CanvasClient:
     ) -> Submission:
         """Create a submission of type ``submission_type`` for the assignment."""
 
-        data: Dict[str, Any] = {
+        data: dict[str, Any] = {
             "submission[submission_type]": submission_type,
         }
         if file_ids:
@@ -469,9 +463,9 @@ class CanvasClient:
         return Submission.model_validate(payload)
 
     def get_file_public_url(
-        self, file_id: int, *, submission_id: Optional[int] = None
+        self, file_id: int, *, submission_id: int | None = None
     ) -> str:
-        params: List[Tuple[str, Any]] = []
+        params: list[tuple[str, Any]] = []
         if submission_id is not None:
             params.append(("submission_id", submission_id))
         payload = self._get_json(f"/api/v1/files/{file_id}/public_url", params=params)
@@ -511,7 +505,7 @@ class CanvasClient:
             raise DownloadError(f"Canvas file {display_name} has no download URL.")
         destination.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = destination.with_name(destination.name + ".part")
-        response: Optional[httpx2.Response] = None
+        response: httpx2.Response | None = None
         try:
             response = self._request("GET", url, stream=True)
             with tmp_path.open("wb") as handle:

@@ -12,7 +12,7 @@ from core.agent_extensions import (
 )
 from core.events import Event
 from core.plugin import Plugin, PluginContext
-from core.settings_spec import SettingType, SettingsSpec
+from core.settings_spec import SettingsSpec, SettingType
 
 from .checker import check_file
 from .prompts import CHUNK, COMMON, REVIEW, WRITER

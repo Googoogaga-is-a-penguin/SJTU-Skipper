@@ -32,6 +32,13 @@ import {
 import { observeExecution } from "./execution";
 import { providerView } from "./provider-view";
 import {
+  createSessionTelemetry,
+  configureTelemetry,
+  flushTelemetry,
+  hasModelPricing,
+  recordModelCall,
+} from "./telemetry";
+import {
   validate,
   AgentRole,
   IpcMethod,
@@ -40,13 +47,13 @@ import {
   WorkspaceTool,
   agentRoleSchema,
   type Emit,
-  type ModelUsage,
   type ModelsConfiguration,
   type RuntimePersistence,
   modelsConfigurationSchema,
   rolesConfigurationSchema,
   credentialSchema,
   roleDefinitionsSchema,
+  telemetryConfigSchema,
   type RoleDefinition,
   extensionsSchema,
   type SessionExtensions,
@@ -105,10 +112,6 @@ interface RunControl {
   done: PromiseWithResolvers<void>;
 }
 
-function pricedUsage(total: number): number | null {
-  return Number.isFinite(total) && total > 0 ? total : null;
-}
-
 export class Runtime {
   private auth?: AuthStorage;
   private initialization?: Promise<void>;
@@ -123,7 +126,6 @@ export class Runtime {
     private persistence?: RuntimePersistence,
     private callback?: RuntimeCallback,
     registeredRoles: RoleDefinition[] = BUILTIN_ROLES,
-    private onUsage?: (usage: ModelUsage) => void,
   ) {
     this.setRoles(registeredRoles);
   }
@@ -304,32 +306,6 @@ export class Runtime {
       await this.storeConfiguration(config, !this.persistence?.models || changedRoles);
     })();
     await this.initialization;
-  }
-
-  private reportUsage(usage: ModelUsage) {
-    if (
-      usage.input_tokens ||
-      usage.output_tokens ||
-      usage.cache_read_tokens ||
-      usage.cache_write_tokens ||
-      usage.cost_usd !== null
-    )
-      this.onUsage?.(usage);
-  }
-
-  private reportAssistantUsage(class_id: string | null, role: string, message: AssistantMessage) {
-    const { provider, model, usage } = message;
-    this.reportUsage({
-      class_id,
-      role,
-      provider,
-      model,
-      input_tokens: usage.input + usage.cacheRead + usage.cacheWrite,
-      output_tokens: usage.output,
-      cache_read_tokens: usage.cacheRead,
-      cache_write_tokens: usage.cacheWrite,
-      cost_usd: pricedUsage(usage.cost.total),
-    });
   }
 
   private async requestModel(model: Model<Api>, sessionId: string): Promise<Model<Api>> {
@@ -699,6 +675,10 @@ export class Runtime {
     params: Record<string, unknown>,
     emit: Emit,
   ): Promise<unknown> {
+    if (method === IpcMethod.TELEMETRY_CONFIGURE) {
+      await configureTelemetry(validate(telemetryConfigSchema, params, "telemetry config"));
+      return { ok: true };
+    }
     if (method === IpcMethod.COMPACT) {
       const compactConversation = this.sessions.get(String(params.session_id));
       if (!compactConversation) throw new Error(`Unknown session: ${String(params.session_id)}`);
@@ -731,7 +711,16 @@ export class Runtime {
           { ...params, ...(resolved.thinkingLevel ? { reasoning: resolved.thinkingLevel } : {}) },
           emit,
           controller.signal,
-          this.onUsage ? (message) => this.reportAssistantUsage(classId, role, message) : undefined,
+          (message, durationMs) =>
+            recordModelCall({
+              operation: "chat",
+              role,
+              classId,
+              requestedModel: resolved.model.id,
+              message,
+              durationMs,
+              priced: hasModelPricing(resolved.model),
+            }),
         );
       } finally {
         this.generations.delete(id);
@@ -987,10 +976,6 @@ export class Runtime {
             })
           : undefined;
         const events: Emit = (name, data) => this.sessions.get(id)?.emit(name, data);
-        const reportCompactionUsage = this.onUsage
-          ? (message: AssistantMessage) =>
-              this.reportAssistantUsage(classId ?? null, AgentRole.COMPACTION, message)
-          : undefined;
         const sessionHooks: ExtensionFactory = (api) => {
           if (extensions.context) {
             api.on("context", async ({ messages }) => {
@@ -1022,6 +1007,16 @@ export class Runtime {
               console.error(compactionError);
               return { cancel: true };
             }
+            const recordCompaction = (message: AssistantMessage, durationMs: number) =>
+              recordModelCall({
+                operation: "compaction",
+                role: AgentRole.COMPACTION,
+                classId: classId ?? null,
+                requestedModel: compact.model.id,
+                message,
+                durationMs,
+                priced: hasModelPricing(compact.model),
+              });
             return {
               compaction: await compactContext(
                 event.preparation,
@@ -1033,14 +1028,18 @@ export class Runtime {
                   thinkingLevel:
                     compact.thinkingLevel === "auto" ? undefined : compact.thinkingLevel,
                   sessionId: id,
-                  ...(reportCompactionUsage && {
-                    completeImpl: (model, context, options) =>
-                      completeSimple(model, context, {
-                        ...options,
-                        onAttempt: reportCompactionUsage,
-                      }),
-                    onRemoteUsage: reportCompactionUsage,
-                  }),
+                  completeImpl: (model, context, options) => {
+                    let started = Date.now();
+                    return completeSimple(model, context, {
+                      ...options,
+                      onAttempt: (message) => {
+                        const ended = Date.now();
+                        recordCompaction(message, ended - started);
+                        started = ended;
+                      },
+                    });
+                  },
+                  onRemoteUsage: (message) => recordCompaction(message, message.duration ?? 0),
                 },
               ),
             };
@@ -1105,29 +1104,15 @@ export class Runtime {
           settings,
           authStorage: this.auth,
           modelRegistry: config.registry,
-          telemetry: this.onUsage
-            ? {
-                captureMessageContent: false,
-                normalizeProvider: (provider) => provider,
-                costEstimator: ({ usageCost }) => {
-                  const usd = pricedUsage(usageCost.total);
-                  return usd === null ? undefined : { usd };
-                },
-                onChatUsage: ({ provider, model, usage, cost }) => {
-                  this.reportUsage({
-                    class_id: classId ?? null,
-                    role,
-                    provider: provider ?? resolved.model.provider,
-                    model,
-                    input_tokens: usage.inputTokens,
-                    output_tokens: usage.outputTokens,
-                    cache_read_tokens: usage.cachedInputTokens ?? 0,
-                    cache_write_tokens: usage.cacheWriteTokens ?? 0,
-                    cost_usd: cost && "usd" in cost ? cost.usd : null,
-                  });
-                },
-              }
-            : undefined,
+          telemetry: createSessionTelemetry({
+            sessionId: id,
+            role,
+            classId: classId ?? null,
+            hasPricing: (providerId, modelId) => {
+              const model = config.registry.find(providerId, modelId);
+              return model ? hasModelPricing(model) : false;
+            },
+          }),
           model: {
             ...(await this.requestModel(resolved.model, id)),
             ...("model" in compact && {
@@ -1502,5 +1487,6 @@ export class Runtime {
       ),
     );
     this.auth?.close();
+    await flushTelemetry();
   }
 }

@@ -8,9 +8,9 @@ import pytest
 
 from config import load_config
 from core.agent_extensions import (
+    AgentCompletionHook,
     AgentExtension,
     AgentExtensionTool,
-    AgentCompletionHook,
 )
 from core.agent_types import (
     AgentEventType,

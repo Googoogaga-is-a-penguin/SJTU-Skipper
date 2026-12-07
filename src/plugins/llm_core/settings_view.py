@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from copy import deepcopy
 from html import escape
-from typing import Any, Mapping
+from typing import Any
 
 from core.ui import BlockType, FormInputType
 

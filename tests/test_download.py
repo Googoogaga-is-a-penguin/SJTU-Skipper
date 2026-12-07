@@ -13,7 +13,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     payload = b"0123456789" * 1024
     parallel: threading.Barrier | None = None
 
-    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+    def do_GET(self) -> None:
         if self.path == "/missing.mp4":
             self.send_response(500)
             self.end_headers()

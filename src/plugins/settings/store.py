@@ -14,8 +14,9 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 
 from core.settings_spec import SECRET_MASK, SettingsSpec
 
@@ -246,7 +247,7 @@ class SettingsService:
         for listener in listeners:
             try:
                 listener(reason)
-            except Exception:  # noqa: BLE001 - listeners are plugin code
+            except Exception:
                 self._logger.exception("settings listener failed: %s", reason)
 
     def _emit_changed(self, key: str, old: Any, new: Any) -> None:
@@ -257,7 +258,7 @@ class SettingsService:
             old, new = spec.mask(old), spec.mask(new)
         try:
             self._emit(CHANGED_EVENT, key=key, old=old, new=new)
-        except Exception:  # noqa: BLE001 - bus must not break saving
+        except Exception:
             self._logger.exception("failed to emit %s", CHANGED_EVENT)
 
     def register(self, spec: SettingsSpec, *, plugin_id: str = "") -> SettingsSpec:
@@ -316,9 +317,11 @@ class SettingsService:
             if plugin_id:
                 prefix = f"{plugin_id}."
                 for existing in self._specs:
-                    if self._owners.get(existing) == plugin_id:
-                        targets.add(existing)
-                    elif existing not in self._owners and existing.startswith(prefix):
+                    if (
+                        self._owners.get(existing) == plugin_id
+                        or existing not in self._owners
+                        and existing.startswith(prefix)
+                    ):
                         targets.add(existing)
             for existing in sorted(targets):
                 if self._specs.pop(existing, None) is not None:

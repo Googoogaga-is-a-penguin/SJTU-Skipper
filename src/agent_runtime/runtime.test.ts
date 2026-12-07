@@ -14,7 +14,6 @@ import {
   ipcRequestSchema,
   validate,
   runtimeBootstrapSchema,
-  type ModelUsage,
   type PersistenceSnapshot,
   type RoleDefinition,
 } from "./schemas";
@@ -659,7 +658,7 @@ function sse(text: string) {
 async function localRuntime(
   respond: (body: ModelRequest) => Response | Promise<Response>,
   callback?: RuntimeCallback,
-  options?: { onUsage?: (usage: ModelUsage) => void; priced?: boolean },
+  options?: { priced?: boolean },
 ) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -669,7 +668,7 @@ async function localRuntime(
     },
   });
   const root = await mkdtemp(path.join(tmpdir(), "runtime-live-"));
-  const runtime = new Runtime(root, undefined, callback, registeredRoles, options?.onUsage);
+  const runtime = new Runtime(root, undefined, callback, registeredRoles);
   await runtime.dispatch(
     IpcMethod.CONFIGURE,
     {
@@ -709,125 +708,6 @@ async function localRuntime(
     },
   };
 }
-
-test("usage reports priced turns once across runs and manual compaction", async () => {
-  const usage: ModelUsage[] = [];
-  const calls: string[] = [];
-  let role = "note_writer";
-  const fixture = await localRuntime(
-    () => {
-      calls.push(role);
-      return sse(modelText("Result", reportedUsage));
-    },
-    undefined,
-    { onUsage: (record) => usage.push(record), priced: true },
-  );
-  try {
-    const { runtime } = fixture;
-    const emit = () => {};
-    const session = {
-      id: "priced",
-      class_id: "lecture-1",
-      role: "note_writer",
-      compaction: { "compaction.keepRecentTokens": 16, "compaction.methodOrder": ["soft"] },
-    };
-    const run = { session_id: session.id, instruction: "Explain this example. ".repeat(8) };
-    await runtime.dispatch(IpcMethod.CREATE_SESSION, session, emit);
-    await runtime.dispatch(IpcMethod.RUN, run, emit);
-    expect(usage.map(({ role }) => role)).toEqual(["note_writer"]);
-    await runtime.dispatch(IpcMethod.RUN, run, emit);
-    await runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: session.id }, emit);
-    await runtime.dispatch(IpcMethod.REOPEN_SESSION, session, emit);
-    await runtime.dispatch(IpcMethod.RUN, run, emit);
-    expect(usage.map((record) => record.role)).toEqual([
-      "note_writer",
-      "note_writer",
-      "note_writer",
-    ]);
-    role = "compaction";
-    await runtime.dispatch(IpcMethod.COMPACT, { session_id: session.id }, emit);
-    expect(calls).toContain("compaction");
-    expect(usage.map((record) => record.role)).toEqual(calls);
-    for (const record of usage) {
-      expect(record).toEqual({
-        class_id: "lecture-1",
-        role: expect.any(String),
-        provider: "local",
-        model: "proof",
-        input_tokens: 100,
-        output_tokens: 8,
-        cache_read_tokens: 20,
-        cache_write_tokens: 4,
-        cost_usd: expect.any(Number),
-      });
-      expect(record.cost_usd).toBeCloseTo(0.000216, 10);
-    }
-  } finally {
-    await fixture.close();
-  }
-});
-
-test("usage reports settled board retries and skips requests without reported usage", async () => {
-  const usage: ModelUsage[] = [];
-  let requests = 0;
-  const loop = String.raw`\lambda_1 = \frac{1-\lambda\beta}{1-\lambda}\quad \rho=\lambda_1-\gamma^2`;
-  const fixture = await localRuntime(
-    () => {
-      ++requests;
-      if (requests === 1) return sse(modelText(loop.repeat(40), reportedUsage));
-      return sse(modelText("Result", requests === 3 ? undefined : reportedUsage));
-    },
-    undefined,
-    { onUsage: (record) => usage.push(record) },
-  );
-  try {
-    const result = await fixture.runtime.dispatch(
-      IpcMethod.GENERATE,
-      {
-        class_id: "lecture-2",
-        role: "board_recognition",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Read board" },
-              { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
-            ],
-          },
-        ],
-        loop_max_attempts: 2,
-      },
-      () => {},
-    );
-    expect(result).toHaveProperty("content", "Result");
-    const record = {
-      class_id: "lecture-2",
-      role: "board_recognition",
-      provider: "local",
-      model: "proof",
-      input_tokens: 100,
-      output_tokens: 8,
-      cache_read_tokens: 20,
-      cache_write_tokens: 4,
-      cost_usd: null,
-    };
-    expect(usage).toEqual([record, record]);
-    await fixture.runtime.dispatch(
-      IpcMethod.GENERATE,
-      { messages: [{ role: "user", content: "No reported usage" }] },
-      () => {},
-    );
-    expect(usage).toEqual([record, record]);
-    await fixture.runtime.dispatch(
-      IpcMethod.GENERATE,
-      { messages: [{ role: "user", content: "Unassigned usage" }] },
-      () => {},
-    );
-    expect(usage).toEqual([record, record, { ...record, class_id: null, role: "default" }]);
-  } finally {
-    await fixture.close();
-  }
-});
 
 test("configured instructions remain ordered user messages", async () => {
   const requests: ModelRequest[] = [];
@@ -1001,34 +881,29 @@ const reviewScope = {
 test("writer cannot complete before a passing review", async () => {
   let writerCalls = 0;
   let reviewerCalls = 0;
-  const usage: ModelUsage[] = [];
-  const fixture = await localRuntime(
-    (body) => {
-      if (JSON.stringify(body.messages).includes("REQUIRED_REVIEW")) {
-        ++reviewerCalls;
-        return sse(
-          modelText(
-            JSON.stringify({
-              correct: true,
-              explanation: "Checked",
-              confidence: 1,
-              findings: [],
-            }),
-            reportedUsage,
-          ),
-        );
-      }
-      ++writerCalls;
-      if (writerCalls === 1) return sse(modelText("Premature completion", reportedUsage));
-      if (writerCalls === 2) {
-        expect(userTexts(body).at(-1)).toContain("The saved files do not have a passing review.");
-        return sse(modelTool("request_review", {}, "required-review"));
-      }
-      return sse(modelText("Reviewed completion", reportedUsage));
-    },
-    undefined,
-    { onUsage: (record) => usage.push(record) },
-  );
+  const fixture = await localRuntime((body) => {
+    if (JSON.stringify(body.messages).includes("REQUIRED_REVIEW")) {
+      ++reviewerCalls;
+      return sse(
+        modelText(
+          JSON.stringify({
+            correct: true,
+            explanation: "Checked",
+            confidence: 1,
+            findings: [],
+          }),
+          reportedUsage,
+        ),
+      );
+    }
+    ++writerCalls;
+    if (writerCalls === 1) return sse(modelText("Premature completion", reportedUsage));
+    if (writerCalls === 2) {
+      expect(userTexts(body).at(-1)).toContain("The saved files do not have a passing review.");
+      return sse(modelTool("request_review", {}, "required-review"));
+    }
+    return sse(modelText("Reviewed completion", reportedUsage));
+  });
   try {
     const files: Record<string, string> = {};
     for (const name of [
@@ -1064,11 +939,6 @@ test("writer cannot complete before a passing review", async () => {
     expect(result).toHaveProperty("final_message", "Reviewed completion");
     expect(result).toHaveProperty("review_passed", true);
     expect(reviewerCalls).toBe(1);
-    expect(usage.map(({ class_id, role, cost_usd }) => ({ class_id, role, cost_usd }))).toEqual([
-      { class_id: "review-class", role: "note_writer", cost_usd: null },
-      { class_id: "review-class", role: "note_review", cost_usd: null },
-      { class_id: "review-class", role: "note_writer", cost_usd: null },
-    ]);
   } finally {
     await fixture.close();
   }
@@ -1693,30 +1563,25 @@ test("messages interrupt a stream within one run", async () => {
 
 test("cancel rejects messages without continuation", async () => {
   const started = Promise.withResolvers<void>();
-  const usage: ModelUsage[] = [];
   let calls = 0;
-  const fixture = await localRuntime(
-    () => {
-      ++calls;
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            const partial = {
-              id: "proof",
-              usage: reportedUsage,
-              choices: [
-                { index: 0, delta: { role: "assistant", content: "Working" }, finish_reason: null },
-              ],
-            };
-            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(partial)}\n\n`));
-          },
-        }),
-        { headers: { "Content-Type": "text/event-stream" } },
-      );
-    },
-    undefined,
-    { onUsage: (record) => usage.push(record) },
-  );
+  const fixture = await localRuntime(() => {
+    ++calls;
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          const partial = {
+            id: "proof",
+            usage: reportedUsage,
+            choices: [
+              { index: 0, delta: { role: "assistant", content: "Working" }, finish_reason: null },
+            ],
+          };
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(partial)}\n\n`));
+        },
+      }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  });
   try {
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
@@ -1746,19 +1611,6 @@ test("cancel rejects messages without continuation", async () => {
     await cancel;
     expect(String(await outcome)).toContain("cancelled");
     expect(calls).toBe(1);
-    expect(usage).toEqual([
-      {
-        class_id: "cancel-class",
-        role: "default",
-        provider: "local",
-        model: "proof",
-        input_tokens: 100,
-        output_tokens: 8,
-        cache_read_tokens: 20,
-        cache_write_tokens: 4,
-        cost_usd: null,
-      },
-    ]);
     await fixture.runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "cancel" }, () => {});
     await fixture.runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "cancel" }, () => {});
   } finally {

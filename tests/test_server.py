@@ -8,18 +8,17 @@ from typing import Any
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
+from support import FakeLLM
 
 from config import load_config
 from core.navigation import current_navigation
 from core.plugin import Plugin, PluginContext
 from core.runtime import build_runtime
-from core.settings_spec import SettingType, SettingsSpec
+from core.settings_spec import SettingsSpec, SettingType
 from core.ui import BlockType, Side
 from plugins.input.plugin import InputPlugin
 from plugins.settings.plugin import SettingsPlugin
 from ui.server import create_app
-
-from support import FakeLLM
 
 
 class DemoUI(Plugin):

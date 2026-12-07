@@ -5,11 +5,13 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from config import AppConfig
+
 from .agent_types import IpcMethod
 from .events import Clock, EventBus
 from .meta import MetaRegistry
@@ -134,7 +136,7 @@ class Runtime:
             logger.info("runtime stopping")
             try:
                 self.hub.end_session("runtime stopped")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.exception("failed to end session")
             self.plugins.teardown()
             self.clock.stop()
@@ -282,6 +284,6 @@ def build_runtime(
             try:
                 loaded, origin = resolve_plugin_spec(spec)
                 manager.register(loaded, origin=origin)
-            except Exception:  # noqa: BLE001 - a bad spec must not kill startup
+            except Exception:
                 logger.exception("cannot register external plugin spec %r", spec)
     return runtime

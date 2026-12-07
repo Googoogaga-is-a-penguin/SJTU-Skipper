@@ -4,11 +4,11 @@ from pathlib import Path
 from typing import Any
 
 from config import load_config
+from core import note_document as qa
 from core.runtime import build_runtime
 from core.ui import BlockType
 from plugins.reader import ReaderPlugin
 from plugins.reader.types import SelectionKind
-from core import note_document as qa
 
 
 def _make_runtime(tmp_path: Path):

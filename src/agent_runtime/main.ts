@@ -9,19 +9,22 @@ if (!dataDirectory) throw new Error("The runtime data directory is required");
 const root = path.resolve(dataDirectory);
 await mkdir(root, { recursive: true, mode: 0o700 });
 for (const key of Object.keys(process.env)) {
-  if (key.startsWith("PI_") || key.startsWith("OMP_")) delete process.env[key];
+  if (key.startsWith("PI_") || key.startsWith("OMP_") || key.startsWith("OTEL_"))
+    delete process.env[key];
 }
 process.env.PI_CODING_AGENT_DIR = root;
 // SDK imports read environment settings. Load them only after environment isolation.
 const [
   { Runtime },
   { IpcResponseType, ipcRequestHeaderSchema, ipcRequestSchema, runtimeBootstrapSchema, validate },
-] = await Promise.all([import("./runtime"), import("./schemas")]);
+  { configureTelemetry, shutdownTelemetry },
+] = await Promise.all([import("./runtime"), import("./schemas"), import("./telemetry")]);
 const bootstrap = validate(
   runtimeBootstrapSchema,
   JSON.parse(await readFile(path.join(root, "bootstrap.json"), "utf8")),
   "runtime bootstrap",
 );
+if (bootstrap.telemetry) await configureTelemetry(bootstrap.telemetry);
 const send = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const callbacks = new Map<
   string,
@@ -76,7 +79,6 @@ const runtime = new Runtime(
   },
   callback,
   bootstrap.registered_roles,
-  (usage) => send({ type: IpcResponseType.USAGE, ...usage }),
 );
 const input = createInterface({ input: process.stdin });
 const requests = new Set<Promise<void>>();
@@ -130,6 +132,10 @@ try {
   try {
     await runtime.close();
   } finally {
-    await Promise.allSettled(requests);
+    try {
+      await Promise.allSettled(requests);
+    } finally {
+      await shutdownTelemetry();
+    }
   }
 }

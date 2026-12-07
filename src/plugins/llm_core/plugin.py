@@ -11,14 +11,12 @@ import logging
 import threading
 import time
 import webbrowser
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from functools import reduce
-from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from agent_runtime.client import RuntimeClient
-from agent_runtime.usage import UsageTotal
 from core.agent_types import IpcMethod
 from core.plugin import Plugin, PluginContext
 from core.ui import BlockType
@@ -38,22 +36,6 @@ from .settings_view import (
 )
 
 logger = logging.getLogger("lecture_agent.plugin.llm")
-
-_USAGE_PAGE = "llm:usage"
-_USAGE_COMMAND = "llm.usage"
-_USAGE_TITLE = "模型用量与费用"
-_USAGE_COLUMNS = (
-    ("class_id", "课次"),
-    ("role", "角色"),
-    ("provider", "提供方"),
-    ("model", "模型"),
-    ("counted_calls", "调用次数"),
-    ("input_tokens", "输入词元"),
-    ("output_tokens", "输出词元"),
-    ("cache_read_tokens", "缓存读取词元"),
-    ("cache_write_tokens", "缓存写入词元"),
-    ("cost", "费用估算（美元）"),
-)
 
 _ACTIONS = (
     "llm.configure",
@@ -107,11 +89,14 @@ class LoginFlow:
 class LLMPlugin(Plugin):
     id = "llm"
     requires = ("settings",)
+    optional_requires = ("telemetry",)
     provides = ("llm",)
 
     def __init__(self) -> None:
         self._settings: Any = None
         self._runtime: RuntimeClient | None = None
+        self._telemetry: Any = None
+        self._unsubscribe_telemetry = None
         self._ctx: PluginContext | None = None
         self._login_lock = threading.RLock()
         self._login: LoginFlow | None = None
@@ -122,8 +107,17 @@ class LLMPlugin(Plugin):
     def setup(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         self._settings = ctx.require("settings")
-        runtime = RuntimeClient(ctx.data_dir, settings=self._settings)
+        telemetry = ctx.service("telemetry")
+        self._telemetry = telemetry
+        runtime = RuntimeClient(
+            ctx.data_dir, settings=self._settings, telemetry=telemetry
+        )
         self._runtime = runtime
+        if telemetry is not None:
+            self._unsubscribe_telemetry = telemetry.on_config_change(
+                lambda cfg: runtime.configure_telemetry(cfg.to_runtime_dict()),
+                owner=self.id,
+            )
         ctx.register_service("llm", runtime)
         handlers = (
             self._handle_configure,
@@ -143,26 +137,17 @@ class LLMPlugin(Plugin):
         for action, handler in zip(_ACTIONS, handlers):
             ctx.ui.register_action(action, handler, plugin_id=self.id)
         self._settings.register_section("llm", "LLM", self._render_settings)
-        ctx.ui.add_page(
-            _USAGE_PAGE, _USAGE_TITLE, render=self._render_usage, plugin_id=self.id
-        )
-        ctx.ui.register_command(
-            _USAGE_COMMAND,
-            _USAGE_TITLE,
-            icon="graph-up",
-            category="视图",
-            page_id=_USAGE_PAGE,
-            keywords="llm usage cost tokens",
-            plugin_id=self.id,
-        )
 
     def teardown(self) -> None:
+        if self._unsubscribe_telemetry is not None:
+            self._unsubscribe_telemetry()
+            self._unsubscribe_telemetry = None
+            self._telemetry.unregister_owner(self.id)
+        self._telemetry = None
         self._cancel_login()
         if self._settings is not None:
             self._settings.unregister_section("llm")
         if self._ctx is not None:
-            self._ctx.ui.unregister_command(_USAGE_COMMAND)
-            self._ctx.ui.remove_page(_USAGE_PAGE)
             for action in _ACTIONS:
                 self._ctx.ui.unregister_action(action)
         if self._runtime is not None:
@@ -191,100 +176,6 @@ class LLMPlugin(Plugin):
         return self._call(IpcMethod.CATALOG)
 
     # ------------------------------------------------------------------ view
-
-    def _render_usage(self) -> list[dict[str, Any]]:
-        assert self._runtime is not None
-        blocks: list[dict[str, Any]] = []
-        if self._runtime.usage_write_failed:
-            blocks.append(
-                {
-                    "type": BlockType.TEXT,
-                    "text": "模型用量保存失败，统计可能不完整．请查看服务日志．",
-                }
-            )
-        try:
-            groups = self._runtime.usage.totals()
-        except (OSError, ValueError, TypeError):
-            logger.exception("Failed to read model usage")
-            return [
-                *blocks,
-                {
-                    "type": BlockType.TEXT,
-                    "text": "无法读取模型用量．请查看服务日志后重新打开页面．",
-                },
-            ]
-        titles = {role["id"]: role["title"] for role in self._runtime.list_roles()}
-        rows = []
-        for class_id, totals in groups:
-            class_label = self._usage_class_label(class_id)
-            subtotal = reduce(UsageTotal.add, totals, UsageTotal())
-            for total in (subtotal, *totals):
-                rows.append(
-                    {
-                        "class_id": class_label,
-                        "role": titles.get(total.role, total.role)
-                        if total.role
-                        else "合计",
-                        "provider": total.provider,
-                        "model": total.model,
-                        "counted_calls": self._usage_calls(total),
-                        "input_tokens": total.input_tokens,
-                        "output_tokens": total.output_tokens,
-                        "cache_read_tokens": total.cache_read_tokens,
-                        "cache_write_tokens": total.cache_write_tokens,
-                        "cost": self._usage_cost(total),
-                    }
-                )
-        blocks.append(
-            {
-                "type": BlockType.TABLE,
-                "id": _USAGE_PAGE,
-                "columns": [
-                    {"key": key, "label": label} for key, label in _USAGE_COLUMNS
-                ],
-                "rows": rows,
-            }
-        )
-        return blocks
-
-    def _usage_class_label(self, class_id: str | None) -> str:
-        if class_id is None:
-            return "未归属课次"
-        if self._ctx is None or Path(class_id).name != class_id or class_id == "..":
-            return class_id
-
-        session = self._ctx.streams.get_session(class_id)
-        meta = session.meta if session is not None else {}
-        name = str(meta.get("course_name") or "").strip()
-        label = str(meta.get("class_label") or "").strip()
-        if not name or not label:
-            path = self._ctx.data_dir / "sessions" / class_id / "meta.json"
-            try:
-                stored = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                stored = None
-            if isinstance(stored, dict) and isinstance(
-                meta := stored.get("meta"), dict
-            ):
-                name = name or str(meta.get("course_name") or "").strip()
-                label = label or str(meta.get("class_label") or "").strip()
-        return " ".join(part for part in (name, label) if part) or class_id
-
-    @staticmethod
-    def _usage_calls(total: UsageTotal) -> int | str:
-        if total.has_uncounted_calls:
-            if total.counted_calls:
-                return f"{total.counted_calls}（早期记录未计数）"
-            return "未计数"
-        return total.counted_calls
-
-    @staticmethod
-    def _usage_cost(total: UsageTotal) -> str:
-        if total.cost_usd is None:
-            return "费用未知"
-        if total.has_unknown_price:
-            return f"{total.cost_usd:.6g}（部分费用未知）"
-        return f"{total.cost_usd:.6g}"
 
     def _render_settings(self) -> list[dict[str, Any]]:
         try:

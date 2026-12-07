@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from core.plugin import Plugin, PluginContext
-from core.settings_spec import SECRET_MASK, SettingType, SettingsSpec
+from core.settings_spec import SECRET_MASK, SettingsSpec, SettingType
 from core.ui import BlockType, FormInputType
+
 from .store import SettingsService, SettingsStore
 
 logger = logging.getLogger("lecture_agent.plugins.settings")
@@ -213,7 +215,10 @@ class SettingsPlugin(Plugin):
             controller, allowed = spec.visible_when
             base["visible_when"] = {
                 "key": controller,
-                "values": [str(value) for value in allowed],
+                "values": [
+                    json.dumps(value) if isinstance(value, bool) else str(value)
+                    for value in allowed
+                ],
             }
         if spec.type == SettingType.ACTION:
             base.update(

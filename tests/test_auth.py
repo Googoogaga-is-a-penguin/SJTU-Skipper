@@ -9,7 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ui.auth import AuthStore, COOKIE_NAME, hash_password, install, verify_password
+from ui.auth import COOKIE_NAME, AuthStore, hash_password, install, verify_password
 
 
 def _write_auth(tmp_path: Path, password: str = "p") -> Path:

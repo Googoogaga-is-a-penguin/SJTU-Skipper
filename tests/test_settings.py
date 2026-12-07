@@ -8,11 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from agent_runtime.usage import UsageStore
 from config import load_config
 from core.agent_types import IpcMethod
 from core.runtime import build_runtime
-from core.settings_spec import SECRET_MASK, SettingType, SettingsSpec
+from core.settings_spec import SECRET_MASK, SettingsSpec, SettingType
 from plugins.llm_core.plugin import CredentialType
 from plugins.settings import (
     SettingsPlugin,
@@ -469,12 +468,10 @@ def test_action_and_readonly_settings_fields(tmp_path: Path) -> None:
 class ConfigurationRuntime:
     """In-memory stand-in for the Bun runtime's configuration surface."""
 
-    def __init__(self, directory: Path, *, settings=None) -> None:
+    def __init__(self, directory: Path, *, settings=None, telemetry=None) -> None:
         self.directory = directory
         self.calls: list[tuple[IpcMethod, dict]] = []
         self.closed = False
-        self.usage = UsageStore(directory)
-        self.usage_write_failed = False
         self.role_definitions = deepcopy(REGISTERED_ROLES)
         self.providers = {
             "lecture": {
@@ -645,9 +642,7 @@ class ConfigurationRuntime:
         if method == IpcMethod.CONFIGURE:
             self.providers = deepcopy(params["models"]["providers"])
             self.selectors = dict(params["roles"])
-        elif method == IpcMethod.CATALOG:
-            return self._catalog()
-        elif method == IpcMethod.INFO:
+        elif method == IpcMethod.CATALOG or method == IpcMethod.INFO:
             return self._catalog()
         elif method == IpcMethod.DISCOVER:
             return {"base_url": "", "models": [dict(m) for m in self.discovered]}
@@ -751,81 +746,6 @@ def _form(blocks, action: str) -> dict:
         for block in blocks
         if block["type"] == "form" and block.get("submit", {}).get("action") == action
     )
-
-
-def test_usage_report_aggregation(tmp_path, monkeypatch):
-    runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
-    try:
-        meta_path = tmp_path / "sessions" / "stored" / "meta.json"
-        meta_path.parent.mkdir(parents=True)
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "meta": {
-                        "course_name": "线性代数",
-                        "class_label": "11-10 08:00-09:40",
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        runtime.hub.start_session(
-            "active", meta={"course_name": "概率论", "class_label": "11-11 10:00-11:40"}
-        )
-        backend.usage.path.mkdir()
-        (backend.usage.path / "class-stored.json").write_text(
-            json.dumps(
-                [
-                    {
-                        "role": "ask_instant",
-                        "provider": "lecture",
-                        "model": "example",
-                        "input_tokens": 100,
-                    },
-                    {
-                        "role": "note_writer",
-                        "provider": "lecture",
-                        "model": "example",
-                        "input_tokens": 200,
-                    },
-                ]
-            ),
-            encoding="utf-8",
-        )
-        for class_id in ("stored", "active", "missing", None):
-            backend.usage.record(
-                {
-                    "class_id": class_id,
-                    "role": "ask_instant",
-                    "provider": "lecture",
-                    "model": "example",
-                    "input_tokens": 50,
-                    "output_tokens": 10,
-                    "cache_read_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "cost_usd": None,
-                }
-            )
-        runtime.ui.open_page("llm:usage")
-        table = _table(runtime.ui.state()["page_content"]["llm:usage"])
-        counts = {
-            (row["class_id"], row["role"]): row["counted_calls"]
-            for row in table["rows"]
-        }
-        stored = "线性代数 11-10 08:00-09:40"
-        assert counts == {
-            (stored, "合计"): "1（早期记录未计数）",
-            (stored, "快速问答"): "1（早期记录未计数）",
-            (stored, "笔记写作"): "未计数",
-            ("概率论 11-11 10:00-11:40", "合计"): 1,
-            ("概率论 11-11 10:00-11:40", "快速问答"): 1,
-            ("missing", "合计"): 1,
-            ("missing", "快速问答"): 1,
-            ("未归属课次", "合计"): 1,
-            ("未归属课次", "快速问答"): 1,
-        }
-    finally:
-        runtime.stop()
 
 
 def test_raw_json_saves_objects(tmp_path, monkeypatch):

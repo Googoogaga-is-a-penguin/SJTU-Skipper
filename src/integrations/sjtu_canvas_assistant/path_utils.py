@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
 
 from .models import CanvasFile, Course, Folder
 
@@ -50,7 +50,7 @@ def course_dir_name(course: Course) -> str:
     )
 
 
-def folder_relative_parts(folder: Optional[Folder]) -> List[str]:
+def folder_relative_parts(folder: Folder | None) -> list[str]:
     if folder is None:
         return []
     full_name = folder.full_name or folder.name
@@ -60,14 +60,14 @@ def folder_relative_parts(folder: Optional[Folder]) -> List[str]:
     return [safe_path_segment(part) for part in parts]
 
 
-def canvas_file_path(file: CanvasFile, folder_map: Dict[int, Folder]) -> str:
+def canvas_file_path(file: CanvasFile, folder_map: dict[int, Folder]) -> str:
     folder = folder_map.get(file.folder_id or -1)
     parts = folder_relative_parts(folder) + [file.effective_name]
     return "/".join(parts)
 
 
 def planned_file_path(
-    root_dir: Path, course: Course, file: CanvasFile, folder_map: Dict[int, Folder]
+    root_dir: Path, course: Course, file: CanvasFile, folder_map: dict[int, Folder]
 ) -> Path:
     parts = [root_dir, Path(course_dir_name(course))]
     folder = folder_map.get(file.folder_id or -1)

@@ -18,6 +18,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from html import escape
@@ -32,7 +33,7 @@ from core.coverage import CoverageStore, skip_coverage
 from core.events import Event
 from core.media import MediaKind, ProcessingMode
 from core.plugin import Plugin, PluginContext
-from core.settings_spec import SettingType, SettingsSpec
+from core.settings_spec import SettingsSpec, SettingType
 from core.streams import StreamKind, TextSource, VideoFrame
 from core.ui import BlockType
 
@@ -79,7 +80,7 @@ class VLMService:
 
     __slots__ = ("_plugin",)
 
-    def __init__(self, plugin: "VlmPlugin") -> None:
+    def __init__(self, plugin: VlmPlugin) -> None:
         self._plugin = plugin
 
     def status(self) -> dict[str, Any]:
@@ -137,6 +138,7 @@ class PreparedWindow:
 class VlmPlugin(Plugin):
     id = "vlm"
     requires = ("settings", "llm")
+    optional_requires = ("telemetry",)
     provides = ("vlm",)
 
     def __init__(self) -> None:
@@ -146,12 +148,27 @@ class VlmPlugin(Plugin):
         self._command_added = False
         self._consumer_registered = False
         self._cancelled_sessions: set[str] = set()
+        self._telemetry = None
+        self._telemetry_scope = None
+        self._windows = None
+        self._gaps = None
+        self._window_duration = None
 
     # ----------------------------------------------------------------
     # Lifecycle
     # ----------------------------------------------------------------
     def setup(self, ctx: PluginContext) -> None:
         self._ctx = ctx
+        self._telemetry = ctx.service("telemetry")
+        if self._telemetry is not None:
+            self._telemetry_scope = self._telemetry.scope(
+                "sjtu_skipper.vlm", owner=self.id
+            )
+            self._windows = self._telemetry_scope.counter("sjtu_skipper.vlm.windows")
+            self._gaps = self._telemetry_scope.counter("sjtu_skipper.vlm.gaps")
+            self._window_duration = self._telemetry_scope.histogram(
+                "sjtu_skipper.vlm.window.duration", unit="s"
+            )
         self._llm = ctx.require("llm")
         self._llm.register_role(
             self.id, "board_recognition", "板书识别", input=("text", "image")
@@ -218,6 +235,10 @@ class VlmPlugin(Plugin):
             worker.join(timeout=3.0)
         self._prepare_pool.shutdown(wait=True, cancel_futures=True)
         self._recognize_pool.shutdown(wait=True, cancel_futures=True)
+        if worker is not None and worker.is_alive():
+            worker.join()
+        if self._telemetry is not None:
+            self._telemetry.unregister_owner(self.id)
         ctx = self._ctx
         if ctx is not None:
             if self._consumer_registered:
@@ -1047,6 +1068,31 @@ class VlmPlugin(Plugin):
             session.video.wait_for(end, timeout=0.1)
         return None
 
+    def _record_window_outcome(self, session: Any, outcome: str) -> None:
+        if self._windows is not None:
+            self._windows.add(
+                1,
+                {
+                    "vlm.outcome": outcome,
+                    "sjtu_skipper.class_id": session.session_id,
+                },
+            )
+
+    @contextmanager
+    def _observe_window(self, session: Any):
+        if self._telemetry_scope is None:
+            yield
+            return
+        attributes = {"sjtu_skipper.class_id": session.session_id}
+        span = self._telemetry_scope.span("vlm.process_window", attributes=attributes)
+        started = time.monotonic()
+        try:
+            with span:
+                yield
+        finally:
+            if self._window_duration is not None:
+                self._window_duration.record(time.monotonic() - started, attributes)
+
     def _commit_window(
         self, start: float, end: float, result: Any, *, session: Any = None
     ) -> dict[str, Any]:
@@ -1134,6 +1180,9 @@ class VlmPlugin(Plugin):
             self._cursor = max(self._cursor, float(end))
         session.video_buffer_limiter.release(end)
         session.video.trim(max(0.0, float(end) - 30.0))
+        self._record_window_outcome(
+            session, "emitted" if note == WindowOutcome.WRITTEN else "skipped"
+        )
         return {
             "ok": True,
             "start": start,
@@ -1177,6 +1226,8 @@ class VlmPlugin(Plugin):
                 ):
                     with path.open("a", encoding="utf-8") as handle:
                         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    if self._gaps is not None:
+                        self._gaps.add(1, {"sjtu_skipper.class_id": session.session_id})
             failure = {
                 "start": start,
                 "end": end,
@@ -1201,6 +1252,7 @@ class VlmPlugin(Plugin):
             "vlm.error", session_id=session.session_id, recoverable=True, **failure
         )
         self._ctx.ui.refresh("vlm.error")
+        self._record_window_outcome(session, "gap")
         return {"ok": False, "skipped": True, **failure}
 
     def _process_window(
@@ -1213,41 +1265,50 @@ class VlmPlugin(Plugin):
     ) -> dict[str, Any]:
         ctx = self._ctx
         session = self._processing_session or ctx.streams.current
-        if ctx.streams.get_session(session.session_id) is not session:
-            raise RuntimeError("VLM session replaced")
-        self._remember_session(session)
-        self._processing_session = session
         try:
-            try:
-                result = self._run_window(start, end, frames)
+            with self._observe_window(session):
                 if ctx.streams.get_session(session.session_id) is not session:
                     raise RuntimeError("VLM session replaced")
-            except VLMRecognitionError as exc:
-                return self._skip_failed_window(session, start, end, exc)
-            except Exception as exc:
-                if (
-                    ctx.streams.get_session(session.session_id) is not session
-                    or session.session_id in self._cancelled_sessions
-                    or self._stop_event.is_set()
-                ):
+                self._remember_session(session)
+                self._processing_session = session
+                try:
+                    result = self._run_window(start, end, frames)
+                    if ctx.streams.get_session(session.session_id) is not session:
+                        raise RuntimeError("VLM session replaced")
+                except VLMRecognitionError as exc:
+                    return self._skip_failed_window(session, start, end, exc)
+                except Exception as exc:
+                    if (
+                        ctx.streams.get_session(session.session_id) is not session
+                        or session.session_id in self._cancelled_sessions
+                        or self._stop_event.is_set()
+                    ):
+                        raise
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    ctx.streams.seal_text(
+                        session.session_id,
+                        StreamKind.VISUAL,
+                        start,
+                        error={"start": start, "end": end, "error": self._last_error},
+                    )
+                    ctx.events.emit(
+                        "vlm.error",
+                        session_id=session.session_id,
+                        start=start,
+                        end=end,
+                        error=self._last_error,
+                    )
+                    ctx.ui.refresh("vlm.error")
                     raise
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                ctx.streams.seal_text(
-                    session.session_id,
-                    StreamKind.VISUAL,
-                    start,
-                    error={"start": start, "end": end, "error": self._last_error},
-                )
-                ctx.events.emit(
-                    "vlm.error",
-                    session_id=session.session_id,
-                    start=start,
-                    end=end,
-                    error=self._last_error,
-                )
-                ctx.ui.refresh("vlm.error")
-                raise
-            return self._commit_window(start, end, result, session=session)
+                return self._commit_window(start, end, result, session=session)
+        except Exception:
+            if (
+                ctx.streams.get_session(session.session_id) is session
+                and session.session_id not in self._cancelled_sessions
+                and not self._stop_event.is_set()
+            ):
+                self._record_window_outcome(session, "error")
+            raise
         finally:
             if threading.current_thread() is not self._worker:
                 self._processing_session = None
@@ -1321,16 +1382,17 @@ class VlmPlugin(Plugin):
             prev_started.wait(timeout=2.0)
         if curr_started is not None:
             curr_started.set()
-        try:
-            if "_run_window" in self.__dict__:
-                result = self._run_window(start, end, frames)
-            else:
-                if prepared is None:
-                    prepared = self._prepare_window(session, start, end, frames)
-                result = self._call_recognize_window(prepared, session=session)
-            return ("ok", result)
-        except VLMRecognitionError as exc:
-            return ("recoverable", exc)
+        with self._observe_window(session):
+            try:
+                if "_run_window" in self.__dict__:
+                    result = self._run_window(start, end, frames)
+                else:
+                    if prepared is None:
+                        prepared = self._prepare_window(session, start, end, frames)
+                    result = self._call_recognize_window(prepared, session=session)
+                return ("ok", result)
+            except VLMRecognitionError as exc:
+                return ("recoverable", exc)
 
     def _run_recording_session(self) -> None:
         ctx = self._ctx
@@ -1389,6 +1451,7 @@ class VlmPlugin(Plugin):
                         or self._stop_event.is_set()
                     ):
                         raise
+                    self._record_window_outcome(session, "error")
                     self._last_error = f"{type(exc).__name__}: {exc}"
                     ctx.streams.seal_text(
                         sid,

@@ -5,9 +5,9 @@ import logging
 from collections import Counter
 from pathlib import Path
 
-from core.streams import StreamKind
 from core.coverage import CoverageStore
 from core.media import MediaKind
+from core.streams import StreamKind
 
 logger = logging.getLogger(__name__)
 

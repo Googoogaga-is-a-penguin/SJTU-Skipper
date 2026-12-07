@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
-from config import AppConfig, SHUTDOWN_TIMEOUT, load_config
+from config import SHUTDOWN_TIMEOUT, AppConfig, load_config
 from core.runtime import Runtime, build_runtime
 from plugins.builtin import builtin_plugins
 

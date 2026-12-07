@@ -1,9 +1,9 @@
 """Use browser navigation only within the request that supplies it."""
 
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Generator
 
 
 @dataclass(slots=True)

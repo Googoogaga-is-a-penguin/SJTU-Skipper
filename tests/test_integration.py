@@ -11,7 +11,6 @@ from plugins.ask.plugin import AskPlugin
 from plugins.notes import NotesPlugin
 from plugins.reader import ReaderPlugin
 from plugins.settings.plugin import SettingsPlugin
-
 from tests.test_agent import ScriptedRuntime, StubLLMPlugin
 
 

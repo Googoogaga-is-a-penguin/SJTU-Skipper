@@ -1,29 +1,23 @@
 from __future__ import annotations
 
-from core.media import MediaKind, ProcessingMode, SourceKind
-from core.ui import BlockType
-from core.streams import StreamKind
-from plugins.input.plugin import JobState, StreamView
-from plugins.input.sources import DownloadState, SourceState
-
 import json
 import os
 import threading
 import time
 from queue import Queue
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 import pytest
 
-from types import SimpleNamespace
-
 from core.events import EventBus
+from core.media import MediaKind, ProcessingMode, SourceKind
+from core.navigation import current_navigation
 from core.plugin import PluginContext
 from core.services import ServiceRegistry
-from core.streams import StreamHub
-from core.ui import UIManager
-from core.navigation import current_navigation
+from core.streams import StreamHub, StreamKind
+from core.ui import BlockType, UIManager
 from plugins.input.ffmpeg import (
     build_audio_cmd,
     build_reconnect_args,
@@ -33,12 +27,16 @@ from plugins.input.ffmpeg import (
 )
 from plugins.input.plugin import (
     InputPlugin,
+    JobState,
+    StreamView,
     _map_live_streams,
     _map_view_streams,
 )
 from plugins.input.sources import (
+    DownloadState,
     SourceManager,
     SourceSpec,
+    SourceState,
 )
 from plugins.input.tree import next_boundary
 from tests.support import FakeSettings
@@ -939,6 +937,7 @@ class TestSJTUCatalog:
 
     def test_live_devices_reports_timeout(self, monkeypatch):
         import httpx2
+
         from integrations.sjtu_canvas import InputError, SJTUCatalog
 
         def timeout(*_args, **_kwargs):
@@ -976,23 +975,25 @@ class TestSJTUCatalog:
             },
         ]
 
-        with mock.patch.object(
-            SJTUCatalog, "_ensure_live_token", return_value=("fake-jwt", {})
+        with (
+            mock.patch.object(
+                SJTUCatalog, "_ensure_live_token", return_value=("fake-jwt", {})
+            ),
+            mock.patch("httpx2.Client.get") as mock_get,
         ):
-            with mock.patch("httpx2.Client.get") as mock_get:
-                mock_get.return_value.status_code = 200
-                mock_get.return_value.json.return_value = {
-                    "code": 0,
-                    "data": {"records": fake_records},
-                }
-                mock_get.return_value.raise_for_status = lambda: None
+            mock_get.return_value.status_code = 200
+            mock_get.return_value.json.return_value = {
+                "code": 0,
+                "data": {"records": fake_records},
+            }
+            mock_get.return_value.raise_for_status = lambda: None
 
-                cat = SJTUCatalog(token="test", base_url="http://localhost")
-                lives = cat.list_lives("2024-12-15 00:00:00", "2024-12-15 23:59:59")
-                assert len(lives) == 2
-                assert lives[0]["name"] == "初等数论"
-                assert lives[1]["name"] == "Fallback Name"
-                cat.close()
+            cat = SJTUCatalog(token="test", base_url="http://localhost")
+            lives = cat.list_lives("2024-12-15 00:00:00", "2024-12-15 23:59:59")
+            assert len(lives) == 2
+            assert lives[0]["name"] == "初等数论"
+            assert lives[1]["name"] == "Fallback Name"
+            cat.close()
 
 
 class TestClassPlayer:
@@ -1366,8 +1367,8 @@ class TestClassPlayer:
             plugin.teardown()
 
     def test_input_ended_event_advances(self, monkeypatch):
-        from types import SimpleNamespace
         import time
+        from types import SimpleNamespace
 
         ctx = _make_context()
         plugin = InputPlugin()
@@ -1845,9 +1846,10 @@ def test_gap_fill_buffer_limits(monkeypatch, tmp_path) -> None:
 
 
 def test_fill_reuses_class_timeline(tmp_path, monkeypatch):
-    from datetime import datetime
-    from core.coverage import CoverageStore
     from dataclasses import replace
+    from datetime import datetime
+
+    from core.coverage import CoverageStore
     from plugins.notes.plugin import NotesPlugin, NotesService
     from plugins.notes.view import NotesView
 
@@ -2263,7 +2265,7 @@ def test_part_transition_skips_drain(tmp_path, monkeypatch) -> None:
 
 
 def test_prefetch_and_continuous_audio(tmp_path, monkeypatch) -> None:
-    import plugins.input.sources as sources
+    from plugins.input import sources
     from plugins.input.download import DownloadResult
     from plugins.stt.plugin import STTPlugin
 
