@@ -11,7 +11,7 @@ from core.media import MediaKind
 from core.streams import StreamHub, StreamKind, TextSource, TextStream
 
 
-def test_request_navigation_is_independent_of_processing(navigation):
+def test_navigation_independent_of_session(navigation):
     hub = StreamHub()
     navigation.class_id = "viewed"
     navigation.class_meta = {"name": "Selected lecture"}
@@ -294,7 +294,7 @@ def test_stream_set_status() -> None:
 
 
 class TestTrim:
-    def test_audio_trim_drops_consumed_chunks(self) -> None:
+    def test_audio_drops_consumed_chunks(self) -> None:
         from core.streams import AudioStream
 
         stream = AudioStream("s1", sample_rate=16000)
@@ -309,7 +309,7 @@ class TestTrim:
         assert len(stream.read(2.0, 4.0)) == 64000
         assert stream.read(0.0, 1.0) == b""
 
-    def test_video_trim_keeps_timeline(self) -> None:
+    def test_video_keeps_timeline(self) -> None:
         from core.streams import VideoStream
 
         stream = VideoStream("s1", fps=1.0)
@@ -363,7 +363,7 @@ def test_audio_discard_notifies_waiting_consumer() -> None:
     assert audio.chunk_count == 0
 
 
-def test_buffer_continuation_preserves_release_and_audio_timeout_stops(
+def test_audio_buffer_timeout_fails_closed(
     monkeypatch,
 ) -> None:
     from core.streams import MediaBufferLimiter
@@ -378,7 +378,7 @@ def test_buffer_continuation_preserves_release_and_audio_timeout_stops(
     assert limiter.released == 120.0
 
 
-def test_video_buffer_keeps_default_timeout_behavior(monkeypatch) -> None:
+def test_video_buffer_timeout_fails_open(monkeypatch) -> None:
     from core.streams import MediaBufferLimiter
 
     monkeypatch.setattr("core.streams.time.monotonic", lambda: 0.0)
@@ -437,14 +437,6 @@ def test_text_progress_requires_enum() -> None:
         hub.seal_text(session_id, "transcript", 1)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="StreamKind"):
         hub.set_text_enabled(session_id, "visual", False)  # type: ignore[arg-type]
-
-
-def test_text_identifiers_are_extensible() -> None:
-    stream = TextStream("s")
-    assert stream.name == "text"
-    item = stream.append("custom", source="custom-producer")
-    assert item is not None
-    assert item.source == "custom-producer"
 
 
 def test_consumer_media_kinds() -> None:

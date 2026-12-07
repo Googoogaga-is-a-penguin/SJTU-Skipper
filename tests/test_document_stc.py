@@ -71,7 +71,7 @@ def callback(sdk, session, workspace, kind, name, **arguments):
     )
 
 
-def test_check_gate_requires_success_on_note(stc_runtime, tmp_path):
+def test_check_gate_targets_note(stc_runtime, tmp_path):
     _, agent, sdk = stc_runtime
     session, workspace = review_session(agent, tmp_path)
     hook = lambda calls: callback(
@@ -200,7 +200,7 @@ def test_invalid_dictionary_reports_tool_error(stc_runtime, tmp_path, entries):
     assert "avoid、type、why 和 use" in result["details"]["error"]
 
 
-def test_teaching_review_checks_targets_not_sources(stc_runtime, tmp_path):
+def test_teaching_review_targets(stc_runtime, tmp_path):
     _, agent, sdk = stc_runtime
     files = {
         "plan.md": "先复习集合。",

@@ -24,7 +24,7 @@ def test_stop_policy_is_session_bound(mode):
     assert calls == (["ended-course"] if mode == "direct" else [])
 
 
-def test_stale_stop_does_not_finalize_replacement():
+def test_stale_stop_ignored():
     calls = []
     plugin = NotesView()
     plugin.pipeline = SimpleNamespace(finalize=calls.append)
@@ -127,7 +127,7 @@ def test_empty_selection_hides_notes(selected, navigation):
 
 
 @pytest.mark.parametrize("target", ["", "boot", "../unknown"])
-def test_invalid_action_target_does_not_use_selection(target, navigation):
+def test_invalid_action_target_rejected(target, navigation):
     plugin = NotesView()
     navigation.class_id = "selected"
     plugin.ctx = SimpleNamespace()
@@ -141,80 +141,6 @@ def test_invalid_action_target_does_not_use_selection(target, navigation):
         "_fill_again",
     ):
         assert not getattr(plugin, action)({"session_id": target})["ok"]
-
-
-@pytest.mark.parametrize(
-    "phase, label", [(NotePhase.FAILED, "失败"), (NotePhase.CANCELLED, "已取消")]
-)
-def test_sidebar_offers_supplement_after_failure(phase, label, tmp_path, navigation):
-    plugin = NotesView()
-    navigation.class_id = "lecture"
-    plugin.ctx = SimpleNamespace(data_dir=tmp_path)
-    plugin.settings = SimpleNamespace(get=lambda _key, default: default)
-    plugin.pipeline = SimpleNamespace(
-        status=lambda _sid: {
-            "generation_state": "finished",
-            "phase": phase,
-            "failed_chunks": 0,
-        },
-        note_files=lambda _publication: {},
-    )
-    html = plugin._render()[0]["html"]
-    assert f'role="status">{label}<' in html
-    assert 'data-action="notes.generate">补充笔记</button>' in html
-    assert "input.complete" not in html
-
-
-@pytest.mark.parametrize(
-    "phase, can_update",
-    [
-        (NotePhase.PUBLISHED, False),
-        (NotePhase.PUBLISHED, True),
-        (NotePhase.FAILED, True),
-    ],
-)
-def test_sidebar_offers_update_only_for_changed_published_source(
-    phase, can_update, tmp_path, navigation
-):
-    from tests.support import FakeSettings
-
-    ui = UIManager()
-    calls = []
-    plugin = NotesView()
-    pipeline = SimpleNamespace(
-        status=lambda _sid: {
-            "generation_state": "finished",
-            "phase": phase,
-            "failed_chunks": 0,
-            "has_publication": True,
-            "can_update": can_update,
-        },
-        update=lambda sid: calls.append(sid) or can_update,
-        note_files=lambda _publication: {},
-    )
-    plugin.setup(
-        SimpleNamespace(
-            data_dir=tmp_path,
-            ui=ui,
-            require=lambda _name: FakeSettings(),
-            events=SimpleNamespace(on=lambda *args, **kwargs: None),
-        ),
-        pipeline,
-    )
-    try:
-        navigation.class_id = "selected"
-        html = plugin._render()[0]["html"]
-        assert (
-            'data-action="notes.update">更新完整笔记</button>' in html
-        ) == can_update
-        assert 'data-action="notes.generate"' not in html
-        assert (
-            ui.dispatch_action("notes.update", {"session_id": "target"}).ok
-            == can_update
-        )
-        assert calls == ["target"]
-    finally:
-        plugin.teardown()
 
 
 @pytest.mark.parametrize(

@@ -205,7 +205,7 @@ def wait_for_idle(runtime, conversation_id, updates):
         updates.get(timeout=max(0, deadline - time.monotonic()))
 
 
-def test_strict_dependency_gates_reject_raw_transcript_fallback(tmp_path):
+def test_plan_and_dialogue_dependency_gates(tmp_path):
     # Only raw transcript exists (no note_knowledge.md): must block plan & teaching!
     raw_dir = tmp_path / "sessions" / "raw-only"
     raw_dir.mkdir(parents=True)
@@ -236,7 +236,7 @@ def test_strict_dependency_gates_reject_raw_transcript_fallback(tmp_path):
         assert "尚未生成教案" in conv.messages()[-1]["text"]
 
 
-def test_teaching_uses_class_identity_and_persists_plan(tmp_path):
+def test_class_identity_and_plan_persistence(tmp_path):
     legacy_id = "4bd1f7c9e250"
     legacy = tmp_path / "conversations" / legacy_id
     legacy.mkdir(parents=True)
@@ -293,7 +293,7 @@ def test_teaching_uses_class_identity_and_persists_plan(tmp_path):
         assert (conversation.directory / "plan.md").is_file()
 
 
-def test_plan_logs_draft_preview_and_review_gate(tmp_path):
+def test_plan_draft_and_review_gate(tmp_path):
     write_note(tmp_path, "lecture", "一致收敛与连续性保持定理", with_source=True)
     writer_ready = threading.Event()
     reviewer_ready = threading.Event()
@@ -401,7 +401,7 @@ def test_plan_logs_draft_preview_and_review_gate(tmp_path):
             subscription.cancel()
 
 
-def test_steering_and_restore_history_in_free_mode(tmp_path):
+def test_free_mode_queuing_and_steering(tmp_path):
     write_note(tmp_path, "lecture", "Lecture-specific material")
     started = threading.Event()
     allow_ready = threading.Event()
@@ -459,7 +459,7 @@ def test_steering_and_restore_history_in_free_mode(tmp_path):
         ]
 
 
-def test_socratic_three_stage_discovery_isolation_and_learning_writeback(tmp_path):
+def test_socratic_discovery_flow_and_writeback(tmp_path):
     write_note(tmp_path, "lecture", "一致收敛定义与连续函数列一致收敛定理")
 
     def respond(sdk, params):

@@ -37,7 +37,7 @@ class ScopedPlugin(Plugin):
         ctx.meta.register("scoped", lambda: "ok")
 
 
-def test_context_injects_plugin_id_and_cleanup_removes_everything(
+def test_context_plugin_id_and_cleanup(
     tmp_path: Path,
 ) -> None:
     runtime = build_runtime(load_config(data_dir=tmp_path), plugins=[ScopedPlugin()])
@@ -110,7 +110,7 @@ def test_declared_soft_dependency_allows_access(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_register_service_must_match_declared_provides() -> None:
+def test_register_service_checks_provides() -> None:
     class WrongName(Plugin):
         id = "wrong"
         provides = ("wrong",)
@@ -134,7 +134,7 @@ def test_register_service_must_match_declared_provides() -> None:
         ctx.register_service("wrong", WrongName())
 
 
-def test_shared_tab_keeps_other_owner_and_drops_when_last_leaves() -> None:
+def test_shared_tab_ownership() -> None:
     ui = UIManager()
     ui.add_tab(Side.RIGHT, "note", "笔记", plugin_id="notes")
     ui.add_toolbox_item("note", "note.a", "A", plugin_id="notes")
@@ -150,7 +150,7 @@ def test_shared_tab_keeps_other_owner_and_drops_when_last_leaves() -> None:
     assert not ui.has_tab("note")
 
 
-def test_service_registry_replace_injected_and_refuse_private_calls() -> None:
+def test_service_registry_ownership_and_calls() -> None:
     registry = ServiceRegistry()
     registry.register("llm", object(), plugin_id="<injected>")
     real = object()
@@ -293,7 +293,7 @@ def test_dynamic_load_validates_dependencies(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_missing_optional_dependency_is_not_an_error(tmp_path: Path) -> None:
+def test_missing_optional_dependency(tmp_path: Path) -> None:
     class Soft(Plugin):
         id = "soft"
         optional_requires = ("absent",)

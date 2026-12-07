@@ -96,7 +96,7 @@ def test_fences_blockquotes_and_multiline_math(tmp_path):
     ]
 
 
-def test_quote_content_is_protected_but_delimiters_are_checked(tmp_path):
+def test_quotes_protect_body_not_delimiters(tmp_path):
     report = check_text(tmp_path, '“显著。中文AI” "显著。中文AI"．')
     assert {issue["rule"] for issue in report["issues"]} == {"G17"}
     assert [issue["col"] for issue in report["issues"]] == [1, 9, 11]
@@ -140,7 +140,7 @@ def test_missing_file_raises(tmp_path):
         )
 
 
-def test_json_checks_text_values_and_reports_source_line(tmp_path):
+def test_json_checks_values_with_lines(tmp_path):
     path = tmp_path / "practice.json"
     path.write_text(
         '{\n  "显著。": ["显著。", "普通文本．"],\n  "answer": "结果\\u3002"\n}\n',

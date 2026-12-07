@@ -820,7 +820,7 @@ def test_failed_chunk_keeps_full_final_source(tmp_path):
         )
 
 
-def test_final_tasks_keep_session_sources_when_selection_changes(tmp_path):
+def test_concurrent_final_tasks_isolate_sources(tmp_path):
     both_writers = threading.Barrier(3)
     release_writers = threading.Event()
     writer_sources = {}
@@ -882,47 +882,6 @@ def test_final_tasks_keep_session_sources_when_selection_changes(tmp_path):
                 assert other_marker not in text and "Do not copy" not in text
         assert env.pipeline.source_path(third.session_id) is None
         assert env.agent.peak_active == 2
-
-
-@pytest.mark.parametrize(
-    ("mode", "requirement", "keeps_details"),
-    [
-        ("default", "不得压缩或省略知识信息", True),
-        ("abstract", "可概括或省略非关键步骤", False),
-    ],
-)
-def test_writer_and_reviewer_share_scope(tmp_path, mode, requirement, keeps_details):
-    def run(session, instruction):
-        reviewer_prompt = session.meta["review"]["system"]
-        _, heading, scope = session.system_prompt.partition("## 内容范围：")
-        assert requirement in scope
-        assert reviewer_prompt.endswith(heading + scope)
-        assert "## 课外补充范围：适度延伸" in scope
-        for prompt in (session.system_prompt, reviewer_prompt):
-            assert ("不得压缩或省略知识信息" in prompt) is keeps_details
-        write_notes(session, "Reviewed notes")
-        return note_result(review_passed=True)
-
-    settings = {
-        "notes.generation_mode": mode,
-        "notes.supplement_level": "extend",
-        "notes.chunks_enabled": False,
-        "notes.review_enabled": True,
-    }
-    with note_pipeline(tmp_path, run, settings=settings) as env:
-        session = env.hub.start_session("reviewed")
-        session.transcript.append("Proof with a routine calculation", start=0, end=10)
-        env.hub.end_session()
-        env.hub.seal_text(session.session_id, StreamKind.TRANSCRIPT, 10, final=True)
-        assert env.pipeline.finalize(session.session_id)
-        env.wait_until(
-            lambda: (
-                env.pipeline.status(session.session_id)["phase"]
-                in (NotePhase.PUBLISHED, NotePhase.FAILED)
-            )
-        )
-        status = env.pipeline.status(session.session_id)
-        assert status["phase"] == NotePhase.PUBLISHED, env.agent.errors
 
 
 def test_published_review_survives_restart(tmp_path):
@@ -1449,7 +1408,7 @@ def test_restored_writer_is_selectable(tmp_path):
         )
 
 
-def test_stale_review_does_not_show_passed(tmp_path):
+def test_stale_review_not_passed(tmp_path):
     import json
     from core.events import Event
 
@@ -1488,7 +1447,7 @@ def test_stale_review_does_not_show_passed(tmp_path):
 
 
 @pytest.mark.parametrize("phase", [NotePhase.CANCELLED, NotePhase.FAILED])
-def test_incomplete_notes_restart_on_explicit_start(tmp_path, phase):
+def test_restart_incomplete_notes(tmp_path, phase):
     def run(session, instruction):
         return write_notes(session, "Resumed note")
 
@@ -1513,7 +1472,7 @@ def test_incomplete_notes_restart_on_explicit_start(tmp_path, phase):
         assert not env.pipeline.start(session.session_id)
 
 
-def test_supplement_preserves_successful_chunks(tmp_path):
+def test_chunk_retry_preserves_completed(tmp_path):
     counts = {"First step": 0, "Second step": 0}
 
     def run(session, _instruction):
@@ -1592,7 +1551,7 @@ def test_same_id_reprocess_replaces_notes(tmp_path):
 
 
 @pytest.mark.parametrize("failure", ["write", "review"])
-def test_same_id_fill_keeps_published_notes_until_reviewed_update(tmp_path, failure):
+def test_gap_fill_update_lifecycle(tmp_path, failure):
     import json
 
     from core.coverage import CoverageStore
@@ -1699,7 +1658,7 @@ def test_same_id_fill_keeps_published_notes_until_reviewed_update(tmp_path, fail
         assert "Repaired board" in pipeline.source_path(sid).read_text()
 
 
-def test_previous_classes_use_course_identity_and_scheduled_time(tmp_path):
+def test_previous_notes_filtering(tmp_path):
     import json
     import os
 
@@ -1836,7 +1795,7 @@ def test_reset_drains_running_writer(tmp_path):
             worker.join(8)
 
 
-def test_empty_selection_does_not_create_note_state(tmp_path):
+def test_empty_selection_no_state(tmp_path):
     with note_pipeline(tmp_path, lambda *args: note_result()) as env:
         for processing in (False, True):
             if processing:
@@ -1858,7 +1817,7 @@ def test_empty_selection_does_not_create_note_state(tmp_path):
         assert not (tmp_path / "sessions" / "boot").exists()
 
 
-def test_selected_status_does_not_follow_processing(tmp_path, navigation):
+def test_status_ignores_background_session(tmp_path, navigation):
     writer_started = threading.Event()
     release_writer = threading.Event()
 

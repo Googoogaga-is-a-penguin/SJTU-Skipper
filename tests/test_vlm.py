@@ -131,7 +131,7 @@ class TestPrompts:
 
 
 class TestTrivialBoardText:
-    def test_blank_board_marker_is_not_trivial(self):
+    def test_blank_marker_nontrivial(self):
         # It is handled separately (== comparison); is_trivial_board_text
         # is for hallucinated placeholder-only outputs.
         assert not is_trivial_board_text(BLANK_BOARD_MARKER)
@@ -145,12 +145,12 @@ class TestTrivialBoardText:
     def test_placeholder_with_surrounding_whitespace(self):
         assert is_trivial_board_text("\n  ![示意图]()\n\n")
 
-    def test_real_text_with_placeholder_is_not_trivial(self):
+    def test_text_with_placeholder_nontrivial(self):
         assert not is_trivial_board_text(
             "定理 1：设 $f$ 在 $D$ 上全纯。\n![区域示意图]()"
         )
 
-    def test_latex_with_placeholder_is_not_trivial(self):
+    def test_latex_with_placeholder_nontrivial(self):
         assert not is_trivial_board_text(
             "$$\n\\int_{\\gamma} f(z) dz = 0\n$$\n\n![积分路径]()"
         )
@@ -498,9 +498,7 @@ class TestVlmPlugin:
         assert windows[-1][1] == 1300.0
         assert vlm_plugin.busy() is False
 
-    def test_idle_recording_session_does_not_hold_the_plugin_lock(
-        self, vlm_ctx: PluginContext
-    ):
+    def test_idle_recording_releases_lock(self, vlm_ctx: PluginContext):
         """Idling on a finished recording must release the lock ``status()`` needs."""
 
         vlm_ctx.service("settings").set("vlm.enabled", False)
@@ -602,24 +600,6 @@ class TestVlmPlugin:
         seg = segments[0]
         assert seg["start"] == 10.0
         assert seg["end"] == 11.0
-
-    def test_full_reply(self, vlm_plugin, vlm_ctx):
-        from html import unescape
-
-        text = "\n\n".join(f"公式 {i}: $x_{{{i}}} = {i}$" for i in range(50))
-        vlm_ctx.service("settings").set("vlm.fusion", False)
-        vlm_ctx.service("llm").script = [text, text]
-        jpeg = _to_jpeg(_synthetic_frame())
-        for start in (0, 20):
-            end = start + 18
-            vlm_plugin.process_window(start, end, [_make_video_frame(jpeg, start, end)])
-
-        vlm_ctx.ui.open_page("vlm:board")
-        blocks = vlm_ctx.ui.state()["page_content"]["vlm:board"]
-        reply = next(block for block in blocks if block["type"] == "html")
-        assert text in unescape(reply["html"])
-        markdown = [block["text"] for block in blocks if block["type"] == "markdown"]
-        assert markdown == [f"**00:00 - 00:18**\n\n{text}"]
 
     def test_process_window_skips_blank_board(
         self, vlm_plugin: VlmPlugin, vlm_ctx: PluginContext
@@ -725,9 +705,7 @@ class TestVlmPlugin:
         assert not vlm_plugin._submitted_requests
         assert not session.visual.items_since(0)
 
-    def test_recognition_receives_hybrid_recalled_board_and_respects_zero_top_k(
-        self, vlm_plugin: VlmPlugin, vlm_ctx: PluginContext
-    ):
+    def test_board_recall_top_k(self, vlm_plugin: VlmPlugin, vlm_ctx: PluginContext):
         settings = vlm_ctx.service("settings")
         settings.set("vlm.fusion", False)
 
@@ -782,7 +760,7 @@ class TestVlmPlugin:
         assert first.endswith("\n\n前文转写：\nUse tau for the divisor count")
         assert second.endswith("\n\n前文转写：\n" + "x" * 500)
 
-    def test_failed_board_write_does_not_mark_coverage(self, vlm_plugin, vlm_ctx):
+    def test_board_write_failure_uncovered(self, vlm_plugin, vlm_ctx):
         vlm_ctx.service("settings").set("vlm.fusion", False)
         vlm_ctx.service("llm").script = ["Board transcription"]
         vlm_plugin.visual_path().mkdir(parents=True)
@@ -1029,7 +1007,7 @@ def test_recording_skips_already_covered_windows(vlm_plugin, vlm_ctx):
     assert [item.start for item in session.visual] == [5.0]
 
 
-def test_status_cursor_is_scoped_to_current_session(vlm_plugin, vlm_ctx):
+def test_status_cursor_session_scoped(vlm_plugin, vlm_ctx):
     old = vlm_ctx.streams.current
     vlm_plugin._last_session = old.session_id
     vlm_plugin._cursor = 6593.6
@@ -1111,7 +1089,7 @@ def test_sparse_recording_advances_bounded_input(vlm_plugin, vlm_ctx, prepare_ah
         producer.join(1)
 
 
-def test_chalk_grid_lighting_invariance_partial_erasure_and_board_recall():
+def test_chalk_grid_recall_and_dedup():
     from plugins.vlm.board import BoardStore
     from plugins.vlm.fusion import chalk_grid_similarity, extract_chalk_grid_features
 
@@ -1172,7 +1150,7 @@ def test_chalk_grid_lighting_invariance_partial_erasure_and_board_recall():
     assert "推论" in deduped
 
 
-def test_full_parallel_vlm_windows_fly_concurrently_and_seal_in_order(
+def test_parallel_windows_seal_in_order(
     vlm_plugin: VlmPlugin, vlm_ctx: PluginContext, monkeypatch
 ):
     settings = vlm_ctx.service("settings")

@@ -65,7 +65,7 @@ def test_continuation_requires_same_class(monkeypatch):
     manager.stop()
 
 
-def test_fill_uses_target_id_and_preserves_artifacts(monkeypatch, tmp_path):
+def test_fill_preserves_target_artifacts(monkeypatch, tmp_path):
     completed_source(monkeypatch)
     hub = StreamHub()
     target = "12345-20261110-0755"

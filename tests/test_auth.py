@@ -31,7 +31,7 @@ def test_store_accepts_configured_plaintext_password(tmp_path: Path) -> None:
     assert store.verify("u", "p")
 
 
-def test_store_creates_an_account_when_missing(tmp_path: Path) -> None:
+def test_store_creates_default_account(tmp_path: Path) -> None:
     store = AuthStore(tmp_path / "auth.json")
     raw = json.loads((tmp_path / "auth.json").read_text("utf-8"))
     assert raw["users"]

@@ -67,9 +67,7 @@ def test_empty_selection_hides_notes(selected, navigation, notes_app):
 
 
 @pytest.mark.parametrize("target", ["", "boot"])
-def test_invalid_read_target_does_not_use_selection(
-    target, tmp_path, navigation, notes_app
-):
+def test_invalid_read_target_rejected(target, tmp_path, navigation, notes_app):
     navigation.class_id = "selected"
     notes = tmp_path / "sessions" / "selected" / "notes"
     notes.mkdir(parents=True)

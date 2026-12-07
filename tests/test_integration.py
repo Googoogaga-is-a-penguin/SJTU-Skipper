@@ -183,7 +183,7 @@ def test_whole_lecture_publishes_notes_and_source(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_selection_question_runs_a_read_only_agent_and_inserts_the_answer(
+def test_instant_ask_inserts_answer(
     tmp_path: Path,
 ) -> None:
 

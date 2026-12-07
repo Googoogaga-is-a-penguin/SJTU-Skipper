@@ -15,7 +15,7 @@ from benchmarks.notebench import (
 )
 
 
-def test_l0_static_gate_passes_clean_notes_and_catches_all_violation_classes():
+def test_l0_static_gate():
     clean = NoteTriplet(
         knowledge=(
             "# 完整笔记：知识\n\n"
@@ -70,7 +70,7 @@ def test_l0_static_gate_passes_clean_notes_and_catches_all_violation_classes():
     assert broken_report.stc_errors >= 1
 
 
-def test_l1_decomposed_aku_judge_and_l2_position_swap_bias_neutralization():
+def test_l1_and_l2_judges():
     cases = load_builtin_cases()
     assert len(cases) >= 2
     case = next(c for c in cases if c.case_id == "real_analysis_uniform_convergence")

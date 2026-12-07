@@ -18,7 +18,7 @@ def test_on_emit_and_flush() -> None:
         bus.stop()
 
 
-def test_emit_before_start_is_drained_by_flush() -> None:
+def test_flush_drains_prestart_events() -> None:
     bus = EventBus()
     seen: list[int] = []
     bus.on("demo", lambda e: seen.append(e.get("value")))
@@ -75,7 +75,7 @@ def test_handler_exception_emits_error_event() -> None:
         bus.stop()
 
 
-def test_named_and_typed_events_reach_each_others_subscribers() -> None:
+def test_named_and_typed_events_interop() -> None:
     bus = EventBus()
     event_type = bus.define("custom.event")
     received = []

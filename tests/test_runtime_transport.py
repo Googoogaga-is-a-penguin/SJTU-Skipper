@@ -70,7 +70,7 @@ def client(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("store_unavailable", [False, True])
-def test_usage_frame_does_not_enter_request_stream(client, caplog, store_unavailable):
+def test_usage_frame_intercepted(client, caplog, store_unavailable):
     if store_unavailable:
         client.usage.path.write_text("Not a directory", encoding="utf-8")
     usage = {
@@ -115,7 +115,7 @@ def test_usage_frame_does_not_enter_request_stream(client, caplog, store_unavail
         assert groups[None][0].input_tokens == 50
 
 
-def test_legacy_usage_retains_known_call_count_across_writes(client):
+def test_legacy_usage_call_counts(client):
     store = client.usage
     store.path.mkdir()
     (store.path / "class-class-1.json").write_text(
@@ -193,7 +193,7 @@ def test_callback_can_call_runtime(client):
 
 
 @pytest.mark.parametrize("handler", [None, "raises", "invalid_result"])
-def test_callback_errors_do_not_stop_reader(client, handler):
+def test_callback_errors_preserve_reader(client, handler):
     if handler == "raises":
 
         def callback(request):
@@ -219,7 +219,7 @@ def test_callback_errors_do_not_stop_reader(client, handler):
     assert client.call(IpcMethod.INFO) == {"nested": True}
 
 
-def test_close_releases_call_before_callback_finishes(client):
+def test_close_unblocks_pending_callback(client):
     started = threading.Event()
     release = threading.Event()
     workers = []
@@ -272,7 +272,7 @@ def test_role_bootstrap_preserves_saved_selectors(tmp_path):
     assert "obsolete" not in SettingsStore(tmp_path / "settings.json").get("llm.roles")
 
 
-def test_role_sync_persists_without_reader_deadlock(client):
+def test_role_sync_without_deadlock(client):
     result = queue.Queue()
 
     def register():
@@ -314,7 +314,7 @@ def test_role_sync_restores_later_registration(client):
     assert client._saved_role_selectors["first"] == "lecture/updated"
 
 
-def test_deferred_default_and_unload_do_not_cycle(tmp_path):
+def test_deferred_default_no_cycle(tmp_path):
     runtime = RuntimeClient(tmp_path)
     runtime._saved_role_selectors = {
         "default": "@later:high",

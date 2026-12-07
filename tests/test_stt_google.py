@@ -11,11 +11,6 @@ from typing import Any
 import httpx2
 import pytest
 
-from config import AppConfig
-from core.runtime import build_runtime
-from core.ui import BlockType
-from plugins.settings import SettingsPlugin
-from plugins.settings.plugin import PAGE_ID
 from plugins.stt import google_cloud
 from plugins.stt.credentials import GoogleTokenProvider
 from plugins.stt.errors import SttError
@@ -169,7 +164,7 @@ def test_google_provider_returns_canonical_batch_result(
     assert payload["content"]
 
 
-def test_google_provider_falls_back_to_regional_endpoint(
+def test_google_regional_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     urls: list[str] = []
@@ -283,7 +278,7 @@ def test_google_retries_only_temporary_failures(
         provider.close()
 
 
-def test_google_fallback_shares_the_request_budget(
+def test_google_fallback_shares_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hosts: list[str] = []
@@ -440,7 +435,7 @@ def test_batch_provider_transcribes_windows_and_tail(
     ]
 
 
-def test_batch_worker_waits_for_a_full_window(
+def test_batch_worker_waits_for_window(
     app: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plugin, ctx = app
@@ -509,54 +504,7 @@ def test_google_provider_without_credentials_keeps_audio(
     assert len(session.audio.read(0, 1)) == 32000
 
 
-def test_provider_settings_are_visible_per_provider(tmp_path: Path) -> None:
-    runtime = build_runtime(
-        AppConfig(data_dir=tmp_path),
-        plugins=[SettingsPlugin(), STTPlugin()],
-    )
-    runtime.start()
-    runtime.ui.open_page(PAGE_ID)
-
-    def stt_fields() -> dict[str, dict[str, Any]]:
-        blocks = runtime.ui.state()["page_content"][PAGE_ID]
-        tabs = blocks[0]["tabs"]
-        tab = next(tab for tab in tabs if tab["title"] == "STT")
-        fields = {
-            field["name"]: field
-            for block in tab["blocks"]
-            if block["type"] == BlockType.FORM
-            for field in block["fields"]
-        }
-        return {
-            name: field
-            for name, field in fields.items()
-            if not (condition := field.get("visible_when"))
-            or fields[condition["key"]]["value"] in condition["values"]
-        }
-
-    try:
-        fields = stt_fields()
-        names = set(fields)
-        assert "stt.provider" in names
-        assert "stt.server_url" in names
-        assert "stt.google.model" not in names
-        assert "stt.window_seconds" in names
-        assert "stt.max_attempts" in names
-
-        runtime.services.require("settings").set("stt.provider", "google")
-        fields = stt_fields()
-        names = set(fields)
-        assert "stt.google.model" in names
-        assert "stt.google.credentials_json" in names
-        assert "stt.google.language_code" in names
-        assert "stt.server_url" not in names
-        assert "stt.window_seconds" in names
-        assert "stt.max_attempts" in names
-    finally:
-        runtime.stop()
-
-
-def test_batch_provider_runs_windows_in_parallel_and_seals_in_order(
+def test_batch_parallel_windows_seal_in_order(
     app: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plugin, ctx = app

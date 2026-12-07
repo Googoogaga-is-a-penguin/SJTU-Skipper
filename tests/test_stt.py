@@ -192,7 +192,7 @@ class Client:
         pass
 
 
-def test_settings_discard_legacy_keys_and_keep_current_values(tmp_path: Path) -> None:
+def test_settings_discard_legacy_keys(tmp_path: Path) -> None:
     ctx = make_ctx(
         tmp_path,
         {
@@ -293,7 +293,7 @@ def test_bounded_structured_retry(
         (None, "invalid transcription", 1),
     ],
 )
-def test_http_retries_transport_failures_but_not_invalid_responses(
+def test_http_transport_error_retries(
     monkeypatch: pytest.MonkeyPatch,
     failure: type[httpx2.HTTPError] | None,
     message: str,
@@ -416,9 +416,7 @@ def test_stream_window_releases_producer_buffer(app, monkeypatch):
         producer.join(timeout=1)
 
 
-def test_accepted_and_partial_do_not_commit_or_trim(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_partial_events_no_commit(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     plugin, ctx = app
     session = ctx.streams.current
     session.audio.append(b"\x00\x00" * 64000)
@@ -621,7 +619,7 @@ def test_stopping_stream_interrupts_reconnect_wait(app, monkeypatch):
     assert plugin.status()["cursor"] == 0
 
 
-def test_old_session_event_does_not_write_new_session(app: Any) -> None:
+def test_stale_session_event_ignored(app: Any) -> None:
     plugin, ctx = app
     old = ctx.streams.current
     old.audio.append(b"\x00\x00" * 16000)
@@ -644,7 +642,7 @@ def test_old_session_event_does_not_write_new_session(app: Any) -> None:
     assert len(old.transcript) == 0
 
 
-def test_failed_range_is_not_successful_coverage(app: Any) -> None:
+def test_failed_range_uncovered(app: Any) -> None:
     plugin, ctx = app
     session = ctx.streams.current
     plugin._fail(session, 1, 2, SttError("Rejected.", status_code=400))
@@ -724,9 +722,7 @@ def test_session_topic(app: Any) -> None:
     assert plugin._context_hint(ctx.streams.current) == "这是一堂复分析课程。"
 
 
-def test_service_reports_tail_as_busy_and_flushing(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_tail_flush_reports_busy(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     plugin, ctx = app
     session = ctx.streams.current
     flushing = threading.Event()
@@ -757,7 +753,7 @@ def test_service_reports_tail_as_busy_and_flushing(
 
 
 @pytest.mark.parametrize("offline", [False, True])
-def test_stream_mode_is_explicit_in_query_and_start(
+def test_stream_mode_query_and_start(
     monkeypatch: pytest.MonkeyPatch, offline: bool
 ) -> None:
     sent = []
@@ -789,9 +785,7 @@ def test_stream_mode_is_explicit_in_query_and_start(
         client.close()
 
 
-def test_live_eof_rounding_does_not_reopen_stream(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_live_eof_no_reopen(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     plugin, ctx = app
     client = Client()
     monkeypatch.setattr(plugin, "_new_client", lambda: client)
@@ -831,7 +825,7 @@ def test_only_processed_audio_seals(app, monkeypatch):
     )
 
 
-def test_stop_callback_does_not_wait_for_tail(app):
+def test_stop_callback_nonblocking(app):
     import threading
 
     plugin, ctx = app

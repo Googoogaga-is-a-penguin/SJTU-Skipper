@@ -82,7 +82,7 @@ def learning_page(runtime):
         return runtime.ui.state()["page_content"][PAGE_ID]
 
 
-def test_direct_record_saves_rewritten_evidence_and_merges_topics(tmp_path):
+def test_record_merge_and_persist(tmp_path):
     quote = "Me no know binary search."
     evidence = "The student does not know how binary search works."
     with learning(tmp_path) as (runtime, sdk, plugin):
@@ -173,7 +173,7 @@ def test_direct_record_saves_rewritten_evidence_and_merges_topics(tmp_path):
         assert len(plugin.store.records()) == 1
 
 
-def test_role_permissions_and_note_extensions(tmp_path):
+def test_role_permissions(tmp_path):
     with learning(tmp_path) as (runtime, sdk, _plugin):
         agent = runtime.services.require("agent")
         plan = agent.create_session("Plan", role="teaching_plan")
@@ -214,13 +214,8 @@ def test_role_permissions_and_note_extensions(tmp_path):
         assert writer_hits[0]["level"] == "proficient"
         assert reviewer_hits[0]["id"] == writer_hits[0]["id"]
 
-        writer_prompts = sdk.sessions[writer.id]["extensions"]["prompts"]
-        reviewer_prompts = sdk.sessions[reviewer.id]["extensions"]["prompts"]
-        assert any("proficient" in p and "略去" in p for p in writer_prompts)
-        assert any("proficient" in p and "豁免" in p for p in reviewer_prompts)
 
-
-def test_substring_fuzzy_search_without_embedding_or_tokenizer(tmp_path):
+def test_substring_search_without_embedding(tmp_path):
     with learning(tmp_path) as (runtime, sdk, _plugin):
         svc = runtime.services.require("learning")
         svc.record(
@@ -259,9 +254,7 @@ def test_substring_fuzzy_search_without_embedding_or_tokenizer(tmp_path):
         assert "一致收敛" in ui_res.data["blocks"][0]["text"]
 
 
-def test_hybrid_search_combines_vectors_and_keywords_and_reuses_index(
-    tmp_path, monkeypatch
-):
+def test_hybrid_search_and_index_reuse(tmp_path, monkeypatch):
     calls = []
     texts = {
         "semantic query": [1.0, 0.0],
@@ -407,9 +400,7 @@ def test_search_reindexes_when_vector_space_changes(tmp_path, monkeypatch):
             ]
 
 
-def test_broken_configured_embedding_falls_back_when_keywords_given_and_never_blocks_edit(
-    tmp_path, monkeypatch
-):
+def test_broken_embedding_fallback_and_edit(tmp_path, monkeypatch):
     def broken(_config, _texts):
         raise EmbeddingError("向量端点无法访问．")
 

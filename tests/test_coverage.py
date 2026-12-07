@@ -37,7 +37,7 @@ def test_store_persists_across_instances(tmp_path: Path) -> None:
     assert again.gaps(MediaKind.AUDIO, 0, 100) == [(50.0, 100.0)]
 
 
-def test_concurrent_stores_merge_instead_of_clobbering(tmp_path: Path) -> None:
+def test_concurrent_stores_merge(tmp_path: Path) -> None:
     """STT and VLM each own a store over the same file; neither may lose ranges."""
 
     stt = CoverageStore(tmp_path, "sess-merge")

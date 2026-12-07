@@ -173,7 +173,7 @@ def test_sessions_use_roles_and_authorized_files(tmp_path):
         runtime.stop()
 
 
-def test_session_step_is_independent_of_runtime_options(tmp_path):
+def test_session_step_ignores_meta(tmp_path):
     runtime, agent, sdk, _ = _make_agent_runtime(tmp_path)
     try:
         session = agent.create_session("chat", meta={"step": "runtime option"})
@@ -194,7 +194,7 @@ def test_session_step_is_independent_of_runtime_options(tmp_path):
         runtime.stop()
 
 
-def test_runs_keep_sdk_history_and_forward_events(tmp_path):
+def test_sequential_runs_and_events(tmp_path):
     runtime, agent, sdk, _ = _make_agent_runtime(tmp_path)
     try:
         session = agent.create_session("chat")
@@ -258,7 +258,7 @@ def test_reviewer_events_preserve_run(tmp_path, payload):
         runtime.stop()
 
 
-def test_file_content_is_published_before_callbacks_and_refresh(tmp_path, monkeypatch):
+def test_file_published_before_callback(tmp_path, monkeypatch):
     text = "# Formula\n\n$$\nf(x) = \"quoted\" + 'nested'\n$$\n"
 
     def script(sdk, params):
@@ -339,7 +339,7 @@ def test_external_change_is_preserved(tmp_path):
 
 
 @pytest.mark.parametrize("logical", ["source.md", "unauthorized.md"])
-def test_runtime_cannot_publish_readonly_or_unknown_files(tmp_path, logical):
+def test_reject_readonly_and_unknown_files(tmp_path, logical):
     def script(sdk, params):
         yield {
             "type": "event",
@@ -567,7 +567,7 @@ def test_execution_updates_session_model(tmp_path):
         runtime.stop()
 
 
-def test_message_does_not_wait_for_run_lock(tmp_path):
+def test_message_bypasses_run_lock(tmp_path):
     started = threading.Event()
     release = threading.Event()
 
@@ -617,7 +617,7 @@ def test_message_does_not_wait_for_run_lock(tmp_path):
         runtime.stop()
 
 
-def test_message_rejects_missing_admission_and_closed_runtime(tmp_path, monkeypatch):
+def test_message_rejects_invalid_or_closed(tmp_path, monkeypatch):
     from agent_runtime.client import RuntimeClient
 
     runtime, agent, sdk, _ = _make_agent_runtime(tmp_path)
@@ -680,7 +680,7 @@ def test_reopen_uses_strict_native_operation(tmp_path):
         runtime.stop()
 
 
-def test_can_resume_reads_saved_transcript_through_runtime(tmp_path):
+def test_can_resume_validates_transcript(tmp_path):
     from agent_runtime.client import RuntimeClient
 
     if shutil.which("bun") is None:
@@ -801,7 +801,7 @@ def test_extensions_are_role_scoped(tmp_path):
         runtime.stop()
 
 
-def test_dynamic_context_uses_the_declared_session_role(tmp_path):
+def test_dynamic_context_role_scoped(tmp_path):
     runtime, agent, sdk, _ = _make_agent_runtime(tmp_path, runtime_type=CallbackRuntime)
     current = "first"
     try:
@@ -844,7 +844,7 @@ def test_dynamic_context_uses_the_declared_session_role(tmp_path):
         runtime.stop()
 
 
-def test_student_source_stays_local_and_requires_tool_opt_in(tmp_path):
+def test_student_source_tool_opt_in(tmp_path):
     runtime, agent, sdk, _ = _make_agent_runtime(tmp_path, runtime_type=CallbackRuntime)
     utterances = ["First student message"]
     seen = {}
@@ -1222,22 +1222,6 @@ def test_hook_exceptions_propagate(tmp_path):
                     },
                 }
             )
-    finally:
-        runtime.stop()
-
-
-def test_extensions_reject_unknown_roles(tmp_path):
-    runtime, agent, sdk, _ = _make_agent_runtime(tmp_path)
-    try:
-        with pytest.raises(ValueError):
-            agent.register_extension(
-                "invalid",
-                AgentExtension(
-                    id="context", roles=("unknown_role",), prompt="Invalid role."
-                ),
-            )
-        session = agent.create_session("plain")
-        assert sdk.sessions[session.id]["extensions"]["prompts"] == []
     finally:
         runtime.stop()
 

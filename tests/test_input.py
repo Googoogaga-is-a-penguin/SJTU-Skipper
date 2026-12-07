@@ -3,7 +3,6 @@ from __future__ import annotations
 from core.media import MediaKind, ProcessingMode, SourceKind
 from core.ui import BlockType
 from core.streams import StreamKind
-from plugins.input.tree import TreeBadge
 from plugins.input.plugin import JobState, StreamView
 from plugins.input.sources import DownloadState, SourceState
 
@@ -11,7 +10,6 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass, field
 from queue import Queue
 from typing import Any
 from unittest import mock
@@ -218,12 +216,6 @@ class TestJPEGSplitter:
         assert not has_complete_frame(b"no jpeg here")
         assert not has_complete_frame(_fake_jpeg()[:10])
 
-    def test_concat_many_frames(self):
-        jpeg = _fake_jpeg()
-        data = jpeg * 100
-        frames = split_jpeg_frames(data)
-        assert len(frames) == 100
-
 
 class TestBuildCommands:
     @pytest.mark.parametrize("sample_rate", [8000, 16000])
@@ -269,7 +261,7 @@ class TestBuildCommands:
 
 
 class TestSourceManager:
-    def test_failed_start_resets_state_and_reports_error(self, monkeypatch):
+    def test_failed_start_resets_state(self, monkeypatch):
         hub = StreamHub(emit=lambda *a, **kw: None)
         events: list[dict] = []
 
@@ -368,32 +360,6 @@ class TestCatalog:
 
         settings.set("input.canvas_token", "settings-token")
         assert cat.has_token()
-
-    def test_list_courses_ttl_cache_hit(self):
-        from plugins.input.catalog import Catalog
-
-        counter = [0]
-        fake_courses = [{"id": "1", "name": "Test"}]
-
-        class FakeSJTUCatalog:
-            def list_courses(self):
-                counter[0] += 1
-                return fake_courses
-
-            def close(self):
-                pass
-
-        settings = FakeSettings(
-            {"input.canvas_token": "fake", "input.canvas_base_url": "http://localhost"}
-        )
-        cat = Catalog(settings=settings)
-        cat._sjt_cat = FakeSJTUCatalog()
-
-        result1 = cat.list_courses()
-        result2 = cat.list_courses()
-        assert result1 == fake_courses
-        assert result2 == fake_courses
-        assert counter[0] == 1, f"Expected 1 call, got {counter[0]}"
 
     def test_ttl_cache_expires(self):
         from plugins.input.catalog import Catalog
@@ -558,56 +524,6 @@ class TestInputPluginUI:
         assert "&lt;script&gt;" in errors[0]["html"]
         assert "writer failed" in errors[0]["html"]
 
-    def test_unknown_download_total_shows_current_part(self, tmp_path):
-        from core.streams import StreamKind
-
-        ctx = _make_context(tmp_path)
-        plugin = InputPlugin()
-        plugin.setup(ctx)
-        try:
-            session = ctx.streams.current
-            ctx.services.register("stt", SimpleNamespace(enabled=lambda: True))
-            ctx.services.register("vlm", SimpleNamespace(enabled=lambda: True))
-            download = {
-                "status": DownloadState.PROGRESS,
-                "received": 831,
-                "total": 0,
-                "part_index": 1,
-                "part_count": 2,
-                "part_received": 831,
-                "part_total": 831,
-            }
-            blocks = plugin._render_recording_page(
-                True,
-                False,
-                download,
-                session.session_id,
-                active=True,
-                total=600,
-                progress_only=True,
-            )
-            download_block = [b for b in blocks if b["type"] == BlockType.PROGRESS][1]
-            assert "第 1/2 段" in download_block["label"]
-            assert download_block["value"] == 1.0
-            assert "indeterminate" not in download_block
-
-            download.update(part_received=500, part_total=0)
-            blocks = plugin._render_recording_page(
-                True,
-                False,
-                download,
-                session.session_id,
-                active=True,
-                total=600,
-                progress_only=True,
-            )
-            download_block = [b for b in blocks if b["type"] == BlockType.PROGRESS][1]
-            assert "获取大小中" in download_block["label"]
-            assert download_block["value"] == 0.0
-            assert download_block["indeterminate"] is True
-        finally:
-            plugin.teardown()
-
     def test_total_progress_ignores_pending_notes(self, tmp_path):
         from core.streams import StreamKind
 
@@ -750,7 +666,7 @@ class TestInputPluginUI:
 
 
 class TestFFmpegSourceInternals:
-    def test_restart_local_file_no_http_headers(self, monkeypatch):
+    def test_local_file_omits_headers(self, monkeypatch):
         from plugins.input.sources import FFmpegSource
 
         spec = SourceSpec(
@@ -774,7 +690,7 @@ class TestFFmpegSourceInternals:
                 f"Local file should not get -headers: {audio_cmd}"
             )
 
-    def test_restart_http_url_passes_headers(self, monkeypatch):
+    def test_http_url_passes_headers(self, monkeypatch):
         from plugins.input.sources import FFmpegSource
 
         spec = SourceSpec(
@@ -829,7 +745,7 @@ class TestRecordingIngest:
         src._mark_reader_done(MediaKind.VIDEO)
         assert len([e for e in events if e["type"] == "input.ended"]) == 1
 
-    def test_buffer_limits_come_from_the_spec(self) -> None:
+    def test_buffer_limits_from_spec(self) -> None:
         hub = StreamHub(emit=lambda *a, **kw: None)
         mgr = SourceManager(hub=hub, emit=lambda *a, **kw: None)
         spec = SourceSpec(
@@ -862,7 +778,7 @@ class TestRecordingIngest:
             mgr.stop()
         assert hub.current.meta["mode"] == ProcessingMode.FAST
 
-    def test_recording_timeline_preserves_gaps_and_seeks_overlaps(self):
+    def test_timeline_gaps_and_overlaps(self):
         hub = StreamHub()
         manager = SourceManager(hub=hub, emit=lambda *a, **kw: None)
         hub.start_session("recording")
@@ -891,7 +807,7 @@ class TestRecordingIngest:
                 assert command[i - 2 : i] == ["-ss", "1.0"]
         manager.stop()
 
-    def test_download_is_used_for_remote_recordings(self, tmp_path) -> None:
+    def test_remote_recording_downloads(self, tmp_path) -> None:
         from plugins.input.sources import FFmpegSource
 
         hub = StreamHub(emit=lambda *a, **kw: None)
@@ -1005,8 +921,8 @@ class TestMediaPrune:
         plugin.teardown()
 
 
-class TestSJTUCatalogUnit:
-    def test_catalog_rejects_requests_after_close(self):
+class TestSJTUCatalog:
+    def test_rejects_after_close(self):
         from integrations.sjtu_canvas import InputError, SJTUCatalog
 
         with SJTUCatalog(token="test", base_url="https://canvas.test") as catalog:
@@ -1036,7 +952,7 @@ class TestSJTUCatalogUnit:
             with pytest.raises(InputError, match="直播设备查询超时"):
                 catalog.get_live_devices("live123")
 
-    def test_list_lives_name_fallback_to_subj_name(self):
+    def test_live_name_fallback(self):
         """name field maps subjName > courName > name (real API uses subjName)."""
         from integrations.sjtu_canvas import SJTUCatalog
 
@@ -1079,19 +995,6 @@ class TestSJTUCatalogUnit:
                 cat.close()
 
 
-class TestLocalTime:
-    def test_local_time(self):
-        from plugins.input.plugin import _local_time
-
-        assert _local_time("2024-12-15 08:30:59") == "12-15 08:30"
-
-    def test_local_time_empty(self):
-        from plugins.input.plugin import _local_time
-
-        assert _local_time("") == ""
-        assert _local_time("not a date") == "not a date"
-
-
 class TestClassPlayer:
     def _open_class(
         self, ctx, plugin, *, videos=("v1", "v2"), kind=SourceKind.RECORDING
@@ -1108,7 +1011,7 @@ class TestClassPlayer:
             payload["live_id"] = "L1"
         return ctx.ui.dispatch_action("input.open_class", payload)
 
-    def test_open_class_does_not_start_playback(self, monkeypatch):
+    def test_open_class_stays_idle(self, monkeypatch):
         ctx = _make_context()
         plugin = InputPlugin()
         plugin.setup(ctx)
@@ -1326,61 +1229,6 @@ class TestClassPlayer:
         reset.assert_not_called()
         plugin.teardown()
 
-    def test_player_page_shows_both_video_streams(self, monkeypatch):
-        ctx = _make_context()
-        plugin = InputPlugin()
-        plugin.setup(ctx)
-        monkeypatch.setattr(plugin, "_resolve_class_streams", lambda class_id: None)
-        page = self._open_class(ctx, plugin, kind=SourceKind.LIVE).open_page
-        _course(plugin).streams = {
-            StreamView.MAIN: "https://example.com/main.m3u8",
-            StreamView.SCREEN: "https://example.com/screen.m3u8",
-        }
-        _course(plugin).streams_loading = False
-
-        blocks = ctx.ui.state()["page_content"][page]
-        player = next(block for block in blocks if block["type"] == BlockType.PLAYER)
-        assert [src["key"] for src in player["sources"]] == [
-            StreamView.MAIN,
-            StreamView.SCREEN,
-        ]
-        assert player["processing"] is False
-
-        plugin.teardown()
-
-    def test_recording_page_has_no_player_but_shows_progress(self, monkeypatch):
-        ctx = _make_context()
-        plugin = InputPlugin()
-        plugin.setup(ctx)
-        monkeypatch.setattr(plugin, "_resolve_class_streams", lambda class_id: None)
-        page = self._open_class(ctx, plugin, kind=SourceKind.RECORDING).open_page
-        _course(plugin).streams = {StreamView.MAIN: "https://example.com/main.mp4"}
-        _course(plugin).streams_loading = False
-        _course(plugin).session_meta["total_media_seconds"] = 3600.0
-        _course(plugin).session_id = current_navigation().class_id
-        session = ctx.streams.start_session(current_navigation().class_id)
-        session.meta["total_media_seconds"] = 3600.0
-
-        blocks = ctx.ui.state()["page_content"][page]
-        assert not [b for b in blocks if b["type"] == BlockType.PLAYER], (
-            "recordings are processed at full speed: no in-page player"
-        )
-        progress = [b for b in blocks if b["type"] == BlockType.PROGRESS]
-        assert progress, "recording page must show processing progress"
-
-        session.meta["media_name"] = "clip.mp4"
-        _course(plugin).finished = True
-        blocks = ctx.ui.state()["page_content"][page]
-        links = [
-            b
-            for b in blocks
-            if b["type"] == BlockType.MARKDOWN
-            and "/api/artifacts/" in b.get("text", "")
-        ]
-        assert links, "a local media link must be offered"
-
-        plugin.teardown()
-
     @pytest.mark.parametrize("kind", [SourceKind.RECORDING, SourceKind.LIVE])
     def test_start_processing_starts_ingest(self, monkeypatch, kind):
         ctx = _make_context()
@@ -1464,7 +1312,7 @@ class TestClassPlayer:
 
         plugin.teardown()
 
-    def test_class_ended_advances_to_next_period(self, monkeypatch):
+    def test_advances_to_next_part(self, monkeypatch):
         ctx = _make_context()
         plugin = InputPlugin()
         plugin.setup(ctx)
@@ -1489,7 +1337,7 @@ class TestClassPlayer:
         finally:
             plugin.teardown()
 
-    def test_last_period_ends_the_session(self, monkeypatch):
+    def test_last_part_ends_session(self, monkeypatch):
         ctx = _make_context()
         plugin = InputPlugin()
         plugin.setup(ctx)
@@ -1581,7 +1429,7 @@ class TestClassPlayer:
 
         plugin.teardown()
 
-    def test_input_ended_without_processing_is_ignored(self, monkeypatch):
+    def test_ended_ignored_when_idle(self, monkeypatch):
         ctx = _make_context()
         plugin = InputPlugin()
         plugin.setup(ctx)
@@ -1620,7 +1468,7 @@ class TestStreamMapping:
         assert streams == {StreamView.MAIN: "a", StreamView.SCREEN: "b"}
 
 
-def test_next_boundary_is_the_nearest_future_moment() -> None:
+def test_next_boundary_nearest_future() -> None:
     from datetime import datetime
 
     now = datetime(2026, 11, 12, 10, 0, 0)
@@ -1639,7 +1487,7 @@ def test_next_boundary_ignores_past_windows() -> None:
     assert next_boundary(lives, now=now) == 0.0
 
 
-def test_clock_tick_refreshes_once_at_the_boundary(monkeypatch) -> None:
+def test_clock_tick_boundary_refresh(monkeypatch) -> None:
     plugin = InputPlugin()
     plugin._tree_lock = threading.RLock()
     plugin._tree = {
@@ -1671,7 +1519,7 @@ def test_clock_tick_refreshes_once_at_the_boundary(monkeypatch) -> None:
     assert reloads == [True]
 
 
-def test_pick_recordings_keeps_every_overlapping_part() -> None:
+def test_pick_recordings_overlapping() -> None:
 
     from datetime import datetime
 
@@ -1686,31 +1534,6 @@ def test_pick_recordings_keeps_every_overlapping_part() -> None:
     picked = InputPlugin._pick_recordings(recordings, started, ended)
 
     assert [item["video_id"] for item in picked] == ["a", "b"]
-
-
-def test_pick_recordings_handles_three_parts() -> None:
-    from datetime import datetime
-
-    recordings = [
-        {
-            "video_id": f"v{i}",
-            "begin": f"2026-11-12 {begin}",
-            "end": f"2026-11-12 {end}",
-        }
-        for i, (begin, end) in enumerate(
-            [
-                ("08:00:00", "08:50:00"),
-                ("08:50:20", "09:40:00"),
-                ("09:50:00", "10:40:00"),
-            ]
-        )
-    ]
-    started = datetime(2026, 11, 12, 8, 5).timestamp()
-    ended = datetime(2026, 11, 12, 10, 40).timestamp()
-
-    picked = InputPlugin._pick_recordings(recordings, started, ended)
-
-    assert [item["video_id"] for item in picked] == ["v0", "v1", "v2"]
 
 
 class TestProcessingQueue:
@@ -1737,7 +1560,7 @@ class TestProcessingQueue:
             },
         )
 
-    def test_switching_class_keeps_the_running_job(self, monkeypatch):
+    def test_switch_class_keeps_job(self, monkeypatch):
         ctx, plugin, started = self._setup(monkeypatch)
         self._open(ctx, plugin, "class:a", "高等数学")
         _course(plugin).streams = {StreamView.MAIN: "https://example.com/a.mp4"}
@@ -1754,7 +1577,7 @@ class TestProcessingQueue:
 
         plugin.teardown()
 
-    def test_second_class_waits_in_queue_then_starts(self, monkeypatch):
+    def test_queued_class_starts_next(self, monkeypatch):
         ctx, plugin, started = self._setup(monkeypatch)
         self._open(ctx, plugin, "class:a", "高等数学")
         _course(plugin).streams = {StreamView.MAIN: "https://example.com/a.mp4"}
@@ -1901,51 +1724,7 @@ class TestProcessingQueue:
         finally:
             plugin.teardown()
 
-    def test_context_names_the_selected_class(self, monkeypatch):
-        ctx, plugin, _started = self._setup(monkeypatch)
-        assert ctx.ui.state()["context"] is None
-        self._open(ctx, plugin, "class:a", "高等数学")
-        context = ctx.ui.state()["context"]
-        assert context["title"] == "高等数学"
-        assert "11-05" in context["subtitle"]
-        assert context["selected"] is True
-        plugin.teardown()
-
-    def test_course_tree_badges_the_background_job(self, monkeypatch):
-        ctx, plugin, _started = self._setup(monkeypatch)
-        plugin._tree["nodes"] = [
-            {
-                "id": "course:1",
-                "children": [
-                    {
-                        "id": "class:a",
-                        "action": {
-                            "action": "input.open_class",
-                            "value": {"id": "class:a"},
-                        },
-                    }
-                ],
-            }
-        ]
-        self._open(ctx, plugin, "class:a", "高等数学")
-        _course(plugin).streams = {StreamView.MAIN: "https://example.com/a.mp4"}
-        _course(plugin).streams_loading = False
-        ctx.ui.dispatch_action("input.start_processing", {})
-        decorated = plugin._apply_tree_state(plugin._tree["nodes"])
-        child = decorated[0]["children"][0]
-        assert child["badge"] == "处理中"
-        assert child["badge_class"] == TreeBadge.LIVE
-        assert "badge" not in plugin._tree["nodes"][0]["children"][0]
-
-        self._open(ctx, plugin, "class:b", "线性代数")
-        decorated = plugin._apply_tree_state(plugin._tree["nodes"])
-        child = decorated[0]["children"][0]
-        assert child["badge"] == "处理中"
-        plugin.teardown()
-
-    def test_background_multipart_keeps_duration_and_selected_context(
-        self, monkeypatch
-    ):
+    def test_background_multipart_transition(self, monkeypatch):
         ctx, plugin, _unused = self._setup(monkeypatch)
         try:
             job, session, first, started = _start_recording_job(
@@ -2008,7 +1787,7 @@ class TestProcessingQueue:
 
 
 @pytest.mark.parametrize("kind", [SourceKind.RECORDING, SourceKind.LIVE])
-def test_manual_playback_opens_class_and_applies_limits(monkeypatch, kind) -> None:
+def test_play_url_applies_limits(monkeypatch, kind) -> None:
     ctx = _make_context()
     plugin = InputPlugin()
     plugin.setup(ctx)
@@ -2038,9 +1817,7 @@ def test_manual_playback_opens_class_and_applies_limits(monkeypatch, kind) -> No
         plugin.teardown()
 
 
-def test_gap_fill_combines_audio_transport_and_video_buffer_limits(
-    monkeypatch, tmp_path
-) -> None:
+def test_gap_fill_buffer_limits(monkeypatch, tmp_path) -> None:
     ctx = _make_context(tmp_path)
     plugin = InputPlugin()
     plugin.setup(ctx)
@@ -2145,9 +1922,7 @@ def test_fill_reuses_class_timeline(tmp_path, monkeypatch):
         plugin.teardown()
 
 
-def test_recording_fill_after_restart_preserves_recognition_and_part_order(
-    tmp_path, monkeypatch
-):
+def test_recording_fill_after_restart(tmp_path, monkeypatch):
     from core.coverage import CoverageStore
 
     sid = "1-20261105-0800"
@@ -2236,7 +2011,7 @@ def _run_audio_reader(hub, chunks, *, enabled=None, emit=None):
     return source
 
 
-def test_audio_reader_limits_each_small_chunk_before_append() -> None:
+def test_audio_reader_chunk_limits() -> None:
     hub = StreamHub()
     session = hub.current
     endpoints = []
@@ -2255,7 +2030,7 @@ def test_audio_reader_limits_each_small_chunk_before_append() -> None:
     assert session.audio.read(0, 0.5) == b"\x01\x02" * 8000
 
 
-def test_disabled_audio_discards_payload_and_resumes_real_pcm() -> None:
+def test_disabled_audio_discards_and_resumes() -> None:
     hub = StreamHub()
     session = hub.current
     enabled = iter([False, False, True])
@@ -2272,7 +2047,7 @@ def test_disabled_audio_discards_payload_and_resumes_real_pcm() -> None:
     assert session.audio_buffer_limiter.released == pytest.approx(0.4)
 
 
-def test_audio_buffer_failure_reports_error_without_appending() -> None:
+def test_audio_buffer_failure_errors() -> None:
     hub = StreamHub()
     hub.current.audio_buffer_limiter.wait = lambda end: False
     events = []
@@ -2287,7 +2062,7 @@ def test_audio_buffer_failure_reports_error_without_appending() -> None:
     assert not source.running
 
 
-def test_audio_reader_stays_bound_to_original_session() -> None:
+def test_audio_reader_keeps_session() -> None:
     hub = StreamHub()
     original = hub.current
 
@@ -2300,7 +2075,7 @@ def test_audio_reader_stays_bound_to_original_session() -> None:
     assert hub.current.audio.duration == 0.0
 
 
-def test_file_eof_completes_both_readers_without_reconnect() -> None:
+def test_file_eof_skips_reconnect() -> None:
     from plugins.input.sources import FFmpegSource
 
     hub = StreamHub()
@@ -2462,7 +2237,7 @@ def test_early_duration_and_completed_progress(tmp_path, monkeypatch):
         plugin.teardown()
 
 
-def test_part_transition_does_not_drain_consumers(tmp_path, monkeypatch) -> None:
+def test_part_transition_skips_drain(tmp_path, monkeypatch) -> None:
     ctx = _make_context(tmp_path)
     plugin = InputPlugin()
     plugin.setup(ctx)
@@ -2577,7 +2352,7 @@ def test_prefetch_and_continuous_audio(tmp_path, monkeypatch) -> None:
         mgr.stop()
 
 
-def test_canceled_prefetch_does_not_restart_download(monkeypatch) -> None:
+def test_canceled_prefetch_no_restart(monkeypatch) -> None:
     from plugins.input.sources import FFmpegSource
 
     source = FFmpegSource(

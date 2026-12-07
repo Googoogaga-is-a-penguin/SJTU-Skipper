@@ -319,7 +319,7 @@ def test_live_accumulates_execution() -> None:
     assert final["collapsed"] is False
 
 
-def test_live_hides_channel_without_agent_action() -> None:
+def test_live_hides_send_action() -> None:
     ui = Mock()
     ui.has_action.return_value = False
     plugin = SimpleNamespace(ctx=SimpleNamespace(ui=ui, logger=Mock()))
@@ -329,7 +329,7 @@ def test_live_hides_channel_without_agent_action() -> None:
     assert activity["send_values"] == {}
 
 
-def test_completed_qa_message_does_not_reopen_or_finish_twice(tmp_path):
+def test_completed_qa_rejects_message(tmp_path):
     runtime, sdk = _build(tmp_path, None)
     try:
         note = _open_note(runtime, tmp_path)
@@ -369,7 +369,7 @@ def test_completed_qa_message_does_not_reopen_or_finish_twice(tmp_path):
         runtime.stop()
 
 
-def test_live_qa_messages_keep_one_owning_run(tmp_path):
+def test_live_qa_forwards_message(tmp_path):
     import threading
 
     started = threading.Event()

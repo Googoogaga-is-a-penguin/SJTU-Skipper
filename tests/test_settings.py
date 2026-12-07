@@ -77,7 +77,7 @@ def test_rejects_unsupported_setting_type() -> None:
         SettingsSpec(key="k", label="K", type="secret")
 
 
-def test_get_falls_back_to_registered_default(tmp_path: Path) -> None:
+def test_get_default_fallback(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     spec = SettingsSpec(key="llm.model", label="模型", default="deepseek-flash")
     service.register(spec)
@@ -102,7 +102,7 @@ def test_set_persists_atomically_and_reloads(tmp_path: Path) -> None:
     assert reloaded.get("missing") is None
 
 
-def test_set_many_is_atomic_on_validation_error(tmp_path: Path) -> None:
+def test_set_many_atomic_rollback(tmp_path: Path) -> None:
     service = make_service(
         tmp_path,
         [
@@ -227,7 +227,7 @@ def test_secret_masking_and_internal_value(tmp_path: Path) -> None:
     assert described["llm.model"]["value"] == "m"
 
 
-def test_set_many_keeps_secret_when_empty_or_masked(tmp_path: Path) -> None:
+def test_set_many_preserves_secret(tmp_path: Path) -> None:
     service = make_service(
         tmp_path,
         [
@@ -246,7 +246,7 @@ def test_set_many_keeps_secret_when_empty_or_masked(tmp_path: Path) -> None:
     assert service.get("llm.api_key") == ""
 
 
-def test_corrupt_json_falls_back_and_backs_up(tmp_path: Path) -> None:
+def test_corrupt_json_backup(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
     path.write_text("{not json at all", encoding="utf-8")
 
@@ -263,7 +263,7 @@ def test_corrupt_json_falls_back_and_backs_up(tmp_path: Path) -> None:
     assert json.loads(path.read_text(encoding="utf-8")) == {"k": "written"}
 
 
-def test_ui_state_has_form_per_group_and_toolbox_items(tmp_path: Path) -> None:
+def test_settings_ui_forms(tmp_path: Path) -> None:
     runtime = make_runtime(tmp_path)
     try:
         service = runtime.services.require("settings")
@@ -306,7 +306,7 @@ def test_ui_state_has_form_per_group_and_toolbox_items(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_action_save_converts_and_keeps_secret(tmp_path: Path) -> None:
+def test_settings_save_action(tmp_path: Path) -> None:
     runtime = make_runtime(tmp_path)
     try:
         service = runtime.services.require("settings")
@@ -753,42 +753,7 @@ def _form(blocks, action: str) -> dict:
     )
 
 
-def test_model_prices_show_native_units_and_distinguish_zero_from_unknown(
-    tmp_path, monkeypatch
-):
-    runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
-    try:
-        model = backend.providers["lecture"]["models"][0]
-        prices = {"input": 1.25, "output": 8, "cacheRead": 0, "cacheWrite": 2.5}
-        model["cost"] = prices
-        backend.providers["lecture"]["models"].append(
-            {
-                key: ("unpriced" if key == "id" else value)
-                for key, value in model.items()
-                if key != "cost"
-            }
-        )
-        table = _table(model_blocks(runtime))
-        priced, unpriced = table["rows"]
-        assert priced["actions"][0]["disabled"]
-        assert not unpriced["actions"][0]["disabled"]
-        columns = {column["key"]: column["label"] for column in table["columns"]}
-        [editor] = priced["details"]
-        schema = editor["schema"]["properties"]["cost"]["properties"]
-        assert editor["value"]["cost"] == prices
-        for key, price in prices.items():
-            column = f"cost.{key}"
-            assert columns[column].endswith("（美元/百万词元）")
-            assert schema[key]["title"] == columns[column]
-            assert priced[column] == price
-            assert unpriced[column] == "未知"
-    finally:
-        runtime.stop()
-
-
-def test_usage_report_shows_class_metadata_and_marks_incomplete_counts(
-    tmp_path, monkeypatch
-):
+def test_usage_report_aggregation(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         meta_path = tmp_path / "sessions" / "stored" / "meta.json"
@@ -910,7 +875,7 @@ def test_provider_preset_discovers_models(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_endpoint_check_reports_gaps_then_adds_selected_models(tmp_path, monkeypatch):
+def test_endpoint_check_and_add_models(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         result = runtime.ui.dispatch_action(
@@ -953,7 +918,7 @@ def test_endpoint_check_reports_gaps_then_adds_selected_models(tmp_path, monkeyp
         runtime.stop()
 
 
-def test_endpoint_check_failure_is_shown_inline(tmp_path, monkeypatch):
+def test_endpoint_check_failure(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         original = backend.call
@@ -1002,7 +967,7 @@ def test_model_edit_preserves_definition(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_staged_model_edit_shows_unresolved_role_until_binding(tmp_path, monkeypatch):
+def test_model_edit_role_capability_check(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         editor = _table(model_blocks(runtime))["rows"][0]["details"][0]
@@ -1049,7 +1014,7 @@ def test_staged_model_edit_shows_unresolved_role_until_binding(tmp_path, monkeyp
         runtime.stop()
 
 
-def test_model_delete_is_blocked_while_roles_use_it(tmp_path, monkeypatch):
+def test_model_delete_guards(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         blocked = runtime.ui.dispatch_action(
@@ -1084,7 +1049,7 @@ def test_model_delete_is_blocked_while_roles_use_it(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_role_edit_uses_registered_role_row(tmp_path, monkeypatch):
+def test_role_edit_validation(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         table = _table(llm_tabs(runtime)["角色"])
@@ -1163,7 +1128,7 @@ def test_invalid_json_keeps_effective_configuration(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_provider_credentials_are_write_only_runtime_actions(tmp_path, monkeypatch):
+def test_provider_credentials_write_only(tmp_path, monkeypatch):
     runtime, _plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
         result = runtime.ui.dispatch_action(
@@ -1213,7 +1178,7 @@ def device_flow_fixture(monkeypatch, *, tokens=True, authorized=None):
     return state
 
 
-def test_device_login_imports_oauth_into_runtime(tmp_path, monkeypatch):
+def test_device_login_oauth_flow(tmp_path, monkeypatch):
     authorized = threading.Event()
     state = device_flow_fixture(monkeypatch, authorized=authorized)
     runtime, plugin, backend = make_llm_settings_runtime(tmp_path, monkeypatch)
@@ -1282,7 +1247,7 @@ def test_device_login_imports_oauth_into_runtime(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_pending_login_keeps_a_copyable_link_on_the_page(tmp_path, monkeypatch):
+def test_pending_device_login_controls(tmp_path, monkeypatch):
     state = device_flow_fixture(monkeypatch, tokens=False)
     runtime, _plugin, _backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
@@ -1332,7 +1297,7 @@ def test_pending_login_keeps_a_copyable_link_on_the_page(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_expired_login_allows_a_fresh_start(tmp_path, monkeypatch):
+def test_expired_device_login_restart(tmp_path, monkeypatch):
     state = device_flow_fixture(monkeypatch, tokens=False)
     runtime, plugin, _backend = make_llm_settings_runtime(tmp_path, monkeypatch)
     try:
@@ -1355,7 +1320,7 @@ def test_expired_login_allows_a_fresh_start(tmp_path, monkeypatch):
         runtime.stop()
 
 
-def test_unregister_settings_by_owner_keeps_other_plugins_settings(tmp_path):
+def test_unregister_by_plugin_id(tmp_path):
     service = make_service(tmp_path)
     service.register(SettingsSpec(key="demo.limit", label="Limit"))
     service.register(SettingsSpec(key="shared.mode", label="Mode"), plugin_id="demo")

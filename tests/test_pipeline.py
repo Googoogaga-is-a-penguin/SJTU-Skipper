@@ -9,7 +9,7 @@ from core.streams import MediaBufferLimiter
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_blocked_reader_resumes_on_release_or_close(monkeypatch, cancel: bool) -> None:
+def test_limiter_release_and_close(monkeypatch, cancel: bool) -> None:
     limiter = MediaBufferLimiter("audio", limit=5.0)
     assert limiter.wait(5.0)
     waiting = threading.Event()

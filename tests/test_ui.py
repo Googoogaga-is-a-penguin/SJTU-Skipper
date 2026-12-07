@@ -131,7 +131,7 @@ def test_page_navigation_is_request_scoped(navigation) -> None:
     assert ui.state()["open_pages"] == ["first"]
 
 
-def test_task_queue_state_excludes_finished_tasks() -> None:
+def test_task_queue_excludes_finished() -> None:
     ui = UIManager()
     ui.register_task_provider(
         lambda: [
@@ -287,7 +287,7 @@ class TestMathRendering:
         assert "<p>$$\na_1 = b_2\n$$</p>" in html
         assert "由换元可得" in html
 
-    def test_blank_lines_inside_display_math_are_removed(self) -> None:
+    def test_display_math_strips_blank_lines(self) -> None:
         from core.ui import render_markdown
 
         html = render_markdown("$$\nA\n\nB\n$$")
@@ -301,7 +301,7 @@ class TestMathRendering:
 
 
 class TestNoteMarkers:
-    def test_inline_fill_parses_markdown_and_resolves_footnotes(self) -> None:
+    def test_inline_fill_marker(self) -> None:
         from core.ui import render_markdown
 
         html = render_markdown(
@@ -323,7 +323,7 @@ class TestNoteMarkers:
         assert "Justification." in soup.find(id=reference["href"][1:]).get_text()
         assert mark.next_sibling == " after."
 
-    def test_blocks_parse_headings_math_and_shared_footnotes(self) -> None:
+    def test_block_markers_and_footnotes(self) -> None:
         from core.ui import render_markdown, render_toc
 
         markdown = (
@@ -353,7 +353,7 @@ class TestNoteMarkers:
         assert "Basis for the step." in soup.find(id=refs[0]["href"][1:]).get_text()
         assert 'href="#missing-step">Missing step</a>' in render_toc(markdown)
 
-    def test_marker_delimiters_in_code_stay_literal(self) -> None:
+    def test_code_ignores_marker_delimiters(self) -> None:
         from core.ui import render_markdown
 
         markdown = (
@@ -368,7 +368,7 @@ class TestNoteMarkers:
         assert soup.select_one(".md-extra > p:last-child").get_text() == "Still inside."
         assert soup.select_one(".md-fill, .md-fill-inline") is None
 
-    def test_broken_markers_do_not_consume_following_markdown(self) -> None:
+    def test_broken_markers_stay_literal(self) -> None:
         from core.ui import render_markdown
 
         html = render_markdown(

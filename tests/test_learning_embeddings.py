@@ -229,7 +229,7 @@ def test_malformed_batch_is_an_error(data) -> None:
 
 
 @pytest.mark.parametrize("status", [307, 401])
-def test_http_error_hides_body_and_does_not_redirect(status: int) -> None:
+def test_http_error_no_leak_or_redirect(status: int) -> None:
     visited = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:

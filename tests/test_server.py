@@ -235,7 +235,7 @@ def test_conversation_navigation_uses_its_class(navigation_client):
     }
 
 
-def test_navigation_does_not_retain_request_state(navigation_client):
+def test_navigation_is_stateless(navigation_client):
     test_client, sid, _opened = navigation_client
     page = f"input:session:{sid}"
     route = {
@@ -265,7 +265,7 @@ def test_navigation_registers_notes_only_once(navigation_client):
     assert opened == [(page, "notice")]
 
 
-def test_unpublished_note_tab_does_not_block_class(navigation_client):
+def test_unpublished_note_pruned_from_tabs(navigation_client):
     test_client, _, _opened = navigation_client
     sid = "empty-notes"
     (test_client.app.state.runtime.data_dir / "sessions" / sid).mkdir()

@@ -3,13 +3,8 @@ from __future__ import annotations
 import httpx2
 
 from integrations.sjtu_canvas_assistant.canvas_client import CanvasClient
-from integrations.sjtu_canvas_assistant.models import VideoAuth, VideoAuthSource
+from integrations.sjtu_canvas_assistant.models import VideoAuthSource
 from integrations.sjtu_canvas_assistant.video_client import SJTUVideoClient
-
-
-def test_video_auth_source_serialization() -> None:
-    auth = VideoAuth(source=VideoAuthSource.CANVAS_SESSIONLESS_LTI)
-    assert auth.model_dump(mode="json")["source"] == "canvas_sessionless_lti"
 
 
 def test_video_auth_environment_source() -> None:

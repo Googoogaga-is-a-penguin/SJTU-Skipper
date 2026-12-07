@@ -44,7 +44,7 @@ def _tabs(runtime: Any, page_id: str) -> list[dict[str, Any]]:
     return next(block for block in blocks if block["type"] == BlockType.TABS)["tabs"]
 
 
-def test_selection_actions_are_scoped_to_page_and_owner(tmp_path: Path) -> None:
+def test_selection_actions_scoped_to_owner(tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path)
     try:
         path = _note(tmp_path)
@@ -94,7 +94,7 @@ def test_selection_actions_are_not_global(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_qa_begin_and_finish_render_blocks(tmp_path: Path) -> None:
+def test_qa_begin_and_finish(tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path)
     try:
         path = _note(tmp_path)
@@ -131,7 +131,7 @@ def test_qa_begin_and_finish_render_blocks(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_qa_delete_action_removes_the_pair(tmp_path: Path) -> None:
+def test_qa_delete_action(tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path)
     try:
         path = _note(tmp_path)
@@ -219,7 +219,7 @@ def test_qa_begin_rejects_unknown_path(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_qa_block_persists_intensity_and_fold(tmp_path: Path) -> None:
+def test_qa_persists_intensity_and_fold(tmp_path: Path) -> None:
     runtime = _make_runtime(tmp_path)
     try:
         path = _note(tmp_path)
@@ -256,7 +256,7 @@ def test_qa_block_persists_intensity_and_fold(tmp_path: Path) -> None:
         runtime.stop()
 
 
-def test_insert_block_falls_back_to_the_end() -> None:
+def test_insert_block_fallback() -> None:
     text = "# 标题\n\n第一段。\n\n第二段。\n"
     block = qa.build_block("qa-1", "2026-11-10 10:00", question="Q", answer="A")
     updated, anchored = qa.insert_block(text, block, "完全不存在的文字")
@@ -265,7 +265,7 @@ def test_insert_block_falls_back_to_the_end() -> None:
     assert "第一段。" in updated
 
 
-def test_rendered_math_does_not_break_anchoring() -> None:
+def test_rendered_math_anchoring() -> None:
     text = "# 标题\n\n第二段内容，讲定理 $a^2+b^2=c^2$ 的证明。\n\n后文段落。\n"
     block = qa.build_block("qa-2", "2026-11-10 10:00", question="Q", answer="A")
     # The browser returns rendered text (no $...$), so the exact line cannot

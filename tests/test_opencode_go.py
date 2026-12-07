@@ -60,7 +60,7 @@ def test_device_flow_resolves_relative_verification_uri(monkeypatch) -> None:
     )
 
 
-def test_device_flow_falls_back_to_the_plain_verification_uri(monkeypatch) -> None:
+def test_fallback_verification_uri(monkeypatch) -> None:
     def fake_post(url, *, json, timeout):
         return httpx2.Response(
             200,

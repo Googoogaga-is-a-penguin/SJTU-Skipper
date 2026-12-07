@@ -54,7 +54,7 @@ def pipeline_context(tmp_path, script):
         pipeline.teardown()
 
 
-def test_stop_cancels_all_active_sdk_sessions(tmp_path):
+def test_stop_cancels_active_sessions(tmp_path):
     started = queue.Queue()
 
     def script(sdk, params):
@@ -92,7 +92,7 @@ def test_stop_cancels_all_active_sdk_sessions(tmp_path):
         )
 
 
-def test_target_writer_publishes_preview_before_approval(tmp_path):
+def test_writer_publishes_preview(tmp_path):
     release = threading.Event()
     changed = threading.Event()
 
@@ -196,7 +196,7 @@ def test_chunk_only_completion_releases_generation(tmp_path):
             )
 
 
-def test_repeated_writer_runs_keep_one_activity_record(tmp_path):
+def test_repeated_runs_share_activity(tmp_path):
     count = 0
 
     def script(sdk, params):
@@ -247,7 +247,7 @@ def test_completed_chunk_message_is_rejected(tmp_path):
         assert not any(method == IpcMethod.REOPEN_SESSION for method, _ in sdk.calls)
 
 
-def test_live_message_releases_condition_before_ipc(tmp_path):
+def test_message_releases_lock_before_ipc(tmp_path):
     entered = threading.Event()
     released = threading.Event()
     running = threading.Event()
