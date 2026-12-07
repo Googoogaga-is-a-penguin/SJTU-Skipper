@@ -892,15 +892,22 @@ class STTPlugin(Plugin):
                             drain(wait_all=True)
                             return
                         if in_flight:
-                            session.audio.wait_for(harvest_cursor + 1 / 16000, timeout=0.02)
+                            session.audio.wait_for(
+                                harvest_cursor + 1 / 16000, timeout=0.02
+                            )
                         else:
-                            session.audio.wait_for(harvest_cursor + 1 / 16000, timeout=0.05)
+                            session.audio.wait_for(
+                                harvest_cursor + 1 / 16000, timeout=0.05
+                            )
                         continue
 
                     limit = min(available, harvest_cursor + window)
                     interval = self._next_interval(session, harvest_cursor, limit)
                     if interval is None:
-                        if self._finished(session) or available >= harvest_cursor + window - EPS:
+                        if (
+                            self._finished(session)
+                            or available >= harvest_cursor + window - EPS
+                        ):
                             in_flight.append(("skip", harvest_cursor, limit, None))
                             harvest_cursor = limit
                             drain()

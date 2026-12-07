@@ -140,7 +140,8 @@ def test_direct_record_saves_rewritten_evidence_and_merges_topics(tmp_path):
         assert len(cards["items"]) == 1
         assert "能独立运用" in cards["items"][0]["title"]
         assert not any(
-            block.get("id") == "learning.suggestions" for block in learning_settings(runtime)
+            block.get("id") == "learning.suggestions"
+            for block in learning_settings(runtime)
         )
 
         # Inline edit via UI action
@@ -204,7 +205,9 @@ def test_role_permissions_and_note_extensions(tmp_path):
         )
         assert not saved.get("isError")
 
-        writer_hits = search(sdk, writer, "求不定积分的方法", keywords=["分部积分", "parts"])
+        writer_hits = search(
+            sdk, writer, "求不定积分的方法", keywords=["分部积分", "parts"]
+        )
         reviewer_hits = search(
             sdk, reviewer, "integration techniques", keywords=["integration by parts"]
         )
@@ -244,7 +247,9 @@ def test_substring_fuzzy_search_without_embedding_or_tokenizer(tmp_path):
         assert "控制收敛定理" in res[0]["topic"]
 
         # Unmatched substring returns empty list cleanly without EmbeddingError
-        assert search(sdk, writer, "拉格朗日乘数法", keywords=["Lagrange", "乘数"]) == []
+        assert (
+            search(sdk, writer, "拉格朗日乘数法", keywords=["Lagrange", "乘数"]) == []
+        )
 
         # UI search works without embedding configuration
         ui_res = runtime.ui.dispatch_action(
@@ -282,9 +287,13 @@ def test_hybrid_search_combines_vectors_and_keywords_and_reuses_index(
         id1 = plugin.store.create(
             plugin.store._assessment_cls("分部积分")
             if hasattr(plugin.store, "_assessment_cls")
-            else __import__("plugins.learning.store", fromlist=["Assessment"]).Assessment(
+            else __import__(
+                "plugins.learning.store", fromlist=["Assessment"]
+            ).Assessment(
                 "分部积分",
-                __import__("plugins.learning.store", fromlist=["Level"]).Level.UNFAMILIAR,
+                __import__(
+                    "plugins.learning.store", fromlist=["Level"]
+                ).Level.UNFAMILIAR,
                 "I do not know this method.",
             )
         )

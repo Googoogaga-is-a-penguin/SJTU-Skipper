@@ -52,7 +52,9 @@ SAMPLE_PLAN = {
             "formulation": {
                 "opening_question": "如果要消除这种依赖位置的速度差异，你会如何用 $\\varepsilon$-$N$ 量词顺序定义这种更强的收敛？",
                 "target_statement": "对任意 $\\varepsilon > 0$，存在 $N \\in \\mathbb{N}$，使得当 $n > N$ 时，对所有 $x \\in D$ 恒有 $|f_n(x) - f(x)| < \\varepsilon$．",
-                "boundary_probes": ["把『对所有 $x$』放在『存在 $N$』前面和后面有什么区别？"],
+                "boundary_probes": [
+                    "把『对所有 $x$』放在『存在 $N$』前面和后面有什么区别？"
+                ],
                 "hints": [
                     "注意存在量词 $N$ 与全称量词 $x$ 的先后次序．",
                     "$N$ 只允许依赖 $\\varepsilon$，不能依赖 $x$．",
@@ -86,7 +88,9 @@ SAMPLE_PLAN = {
                 "opening_question": "请尝试完整陈述『连续函数列一致收敛』所能保证的极限函数连续性定理（写明前提与结论）．",
                 "target_statement": "设函数列 $\\{f_n\\}$ 在区间 $D$ 上每项都在 $x_0 \\in D$ 处连续，且在 $D$ 上一致收敛于 $f$，则 $f$ 在 $x_0$ 处连续．",
                 "boundary_probes": ["若仅在去掉 $x_0$ 的邻域一致收敛结论还成立吗？"],
-                "hints": ["需要两个条件：每项 $f_n$ 连续，以及 $f_n$ 在 $D$ 上一致收敛于 $f$．"],
+                "hints": [
+                    "需要两个条件：每项 $f_n$ 连续，以及 $f_n$ 在 $D$ 上一致收敛于 $f$．"
+                ],
             },
             "proof": {
                 "milestones": [
@@ -388,7 +392,9 @@ def test_plan_logs_draft_preview_and_review_gate(tmp_path):
             ):
                 (published,) = runtime.ui.state()["page_content"][preview.open_page]
                 assert "一致收敛与极限交换" in published["text"]
-            assert (tmp_path / "conversations" / conversation_id / "plan.json").is_file()
+            assert (
+                tmp_path / "conversations" / conversation_id / "plan.json"
+            ).is_file()
         finally:
             review.set()
             publish.set()
@@ -484,7 +490,10 @@ def test_socratic_three_stage_discovery_isolation_and_learning_writeback(tmp_pat
                     )
                 )
                 return
-            if reply == "对任意 eps>0 存在公共 N，使 n>N 时对所有 x 都有 |f_n(x)-f(x)|<eps":
+            if (
+                reply
+                == "对任意 eps>0 存在公共 N，使 n>N 时对所有 x 都有 |f_n(x)-f(x)|<eps"
+            ):
                 yield answer(json.dumps({"verdict": "achieved", "gap_or_flaw": ""}))
                 return
             if reply == "区间 [0,1) 上 sup x^n = 1 不趋于 0":
@@ -515,13 +524,20 @@ def test_socratic_three_stage_discovery_isolation_and_learning_writeback(tmp_pat
                 )
             )
         elif "学生正在回答前置知识诊断题" in instruction:
-            yield answer("很好，$|a - c| \\le |a - b| + |b - c|$ 正是后续三项拆分的基础．")
+            yield answer(
+                "很好，$|a - c| \\le |a - b| + |b - c|$ 正是后续三项拆分的基础．"
+            )
         elif "什么是上确界" in instruction:
-            yield answer("上确界是集合的最小上界．试想在 $[0, 1)$ 上 $x^n$ 能无限接近哪个值？")
+            yield answer(
+                "上确界是集合的最小上界．试想在 $[0, 1)$ 上 $x^n$ 能无限接近哪个值？"
+            )
         else:
             # Misconception Socratic counterexample probe
             assert "退化回了逐点收敛" in instruction
-            assert SAMPLE_PLAN["units"][0]["formulation"]["target_statement"] not in instruction
+            assert (
+                SAMPLE_PLAN["units"][0]["formulation"]["target_statement"]
+                not in instruction
+            )
             yield answer(
                 "如果对每个 $x$ 各自选 $N$，刚才的 $f_n(x)=x^n$ 是否也满足你的说法？怎样调整量词顺序才能用一个 $N$ 管住所有 $x$？"
             )
@@ -622,7 +638,10 @@ def test_socratic_three_stage_discovery_isolation_and_learning_writeback(tmp_pat
         assert "单元 2/2 · 动机探索" in conv.messages()[-1]["text"]
 
         press(runtime, conv, "hint")
-        assert SAMPLE_PLAN["units"][1]["motivation"]["hints"][0] in conv.messages()[-1]["text"]
+        assert (
+            SAMPLE_PLAN["units"][1]["motivation"]["hints"][0]
+            in conv.messages()[-1]["text"]
+        )
 
         submit(runtime, conv, "插入 f_N 过渡")
         submit(runtime, conv, "每项连续且一致收敛则极限连续")
@@ -639,6 +658,8 @@ def test_socratic_three_stage_discovery_isolation_and_learning_writeback(tmp_pat
         assert "单元 2/2" in conv.messages()[-1]["text"]
         press(runtime, conv, "explain")  # reveals motivation
         press(runtime, conv, "explain")  # reveals formulation
-        press(runtime, conv, "explain")  # reveals proof -> finishes unit with revealed=True
+        press(
+            runtime, conv, "explain"
+        )  # reveals proof -> finishes unit with revealed=True
         u2_after_reveal = learning_svc.search("连续性", keywords=["Uniform limit"])
         assert u2_after_reveal[0]["level"] == "impression"

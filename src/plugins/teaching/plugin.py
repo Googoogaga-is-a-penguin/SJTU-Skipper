@@ -126,7 +126,6 @@ def _has_meaningful_body(markdown_text: str) -> bool:
     )
 
 
-
 def _validate_plan_completion(context: dict[str, Any]) -> dict[str, str] | None:
     workspace = context.get("workspace") or {}
     plan_file = workspace.get(PLAN_JSON_NAME)
@@ -135,9 +134,13 @@ def _validate_plan_completion(context: dict[str, Any]) -> dict[str, str] | None:
     try:
         content = Path(plan_file).read_text("utf-8")
     except OSError:
-        return {"continue": "未能读取 plan.json．请将完整教案保存至 plan.json 后调用 request_review．"}
+        return {
+            "continue": "未能读取 plan.json．请将完整教案保存至 plan.json 后调用 request_review．"
+        }
     if not content.strip():
-        return {"continue": "plan.json 为空．请写入结构化教案 JSON 并调用 request_review．"}
+        return {
+            "continue": "plan.json 为空．请写入结构化教案 JSON 并调用 request_review．"
+        }
     try:
         parse_discovery_plan(content)
     except ValueError as exc:
@@ -266,9 +269,7 @@ class TeachingPlugin(Plugin):
                 "该课次完整知识笔记正在生成中，尚未通过审阅发布．请等待笔记发布后再生成教案．"
             )
         if not _has_meaningful_body(cleaned):
-            raise ValueError(
-                "该课次完整知识笔记内容为空．请先生成有效的完整知识笔记．"
-            )
+            raise ValueError("该课次完整知识笔记内容为空．请先生成有效的完整知识笔记．")
 
         note_copy = directory / NOTE_KNOWLEDGE_NAME
         note_copy.write_text(cleaned + "\n", "utf-8")
@@ -302,7 +303,9 @@ class TeachingPlugin(Plugin):
             )
         return parse_discovery_plan(plan_path.read_text("utf-8"))
 
-    def _load_plan_optional(self, conversation: Conversation | None) -> DiscoveryPlan | None:
+    def _load_plan_optional(
+        self, conversation: Conversation | None
+    ) -> DiscoveryPlan | None:
         if conversation is None or conversation.kind != KIND:
             return None
         path = conversation.directory / PLAN_JSON_NAME
@@ -530,18 +533,18 @@ class TeachingPlugin(Plugin):
         if active_view is not None:
             dialogue.extend(
                 [
-                    button("跳过本单元", TeachingAction.SKIP, extra_disabled=not has_plan),
-                    button("暂停探索", TeachingAction.PAUSE, extra_disabled=not has_plan),
+                    button(
+                        "跳过本单元", TeachingAction.SKIP, extra_disabled=not has_plan
+                    ),
+                    button(
+                        "暂停探索", TeachingAction.PAUSE, extra_disabled=not has_plan
+                    ),
                 ]
             )
         else:
             label = "开始自主探索"
             if progress is not None and plan is not None:
-                label = (
-                    "继续探索"
-                    if progress.unit < len(plan.units)
-                    else "重做探索"
-                )
+                label = "继续探索" if progress.unit < len(plan.units) else "重做探索"
             dialogue.append(
                 button(
                     label,
@@ -791,9 +794,7 @@ class TeachingPlugin(Plugin):
                 with self._lock:
                     try:
                         parsed = parse_discovery_plan(content)
-                        draft_md_path.write_text(
-                            render_plan_markdown(parsed), "utf-8"
-                        )
+                        draft_md_path.write_text(render_plan_markdown(parsed), "utf-8")
                     except ValueError:
                         if content.strip():
                             draft_md_path.write_text(
@@ -846,9 +847,7 @@ class TeachingPlugin(Plugin):
     # ------------------------------------------------------------------
     # Learning write-back helper
     # ------------------------------------------------------------------
-    def _record_learning_direct(
-        self, topic: str, level: str, evidence: str
-    ) -> None:
+    def _record_learning_direct(self, topic: str, level: str, evidence: str) -> None:
         learning = self.ctx.service("learning")
         if learning is None or not topic.strip() or not evidence.strip():
             return
@@ -1208,9 +1207,7 @@ class TeachingPlugin(Plugin):
         with TemporaryDirectory(prefix="skipper-teaching-") as root:
             directory = Path(root)
             plan_md = conversation.directory / PLAN_MD_NAME
-            workspace = self._source_workspace(
-                sid, directory, include_plan=plan_md
-            )
+            workspace = self._source_workspace(sid, directory, include_plan=plan_md)
             history = _recent_history(messages)
             if history:
                 path = directory / HISTORY_NAME
@@ -1302,9 +1299,7 @@ class TeachingPlugin(Plugin):
             return
 
         if action == TeachingAction.PREREQUISITE and not turn.prerequisite:
-            prereq_candidates = (
-                active.unit.prerequisites if active is not None else ()
-            )
+            prereq_candidates = active.unit.prerequisites if active is not None else ()
             context_desc = (
                 f"当前探索单元：{active.unit.topic}\n候选前置概念：{'、'.join(prereq_candidates) or '由当前问题推断'}\n当前问题：{active.prompt_question}"
                 if active is not None
@@ -1343,9 +1338,7 @@ class TeachingPlugin(Plugin):
         if turn.question and action in (TeachingAction.HINT, TeachingAction.EXPLAIN):
             if active is not None and not turn.prerequisite:
                 if action == TeachingAction.EXPLAIN:
-                    reveal_prefix = (
-                        f"**揭晓当前阶段要点**\n\n{active.reference}"
-                    )
+                    reveal_prefix = f"**揭晓当前阶段要点**\n\n{active.reference}"
                     self._advance_stage(
                         conversation,
                         plan,

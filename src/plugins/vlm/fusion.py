@@ -178,12 +178,15 @@ def extract_chalk_grid_features(
     target_w = min(w, 320)
     if w > target_w:
         target_h = max(4, int(round(h * (target_w / w))))
-        mask_f = np.asarray(
-            Image.fromarray((mask.astype(np.uint8) * 255)).resize(
-                (target_w, target_h), Image.BILINEAR
-            ),
-            dtype=np.float32,
-        ) / 255.0
+        mask_f = (
+            np.asarray(
+                Image.fromarray((mask.astype(np.uint8) * 255)).resize(
+                    (target_w, target_h), Image.BILINEAR
+                ),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
     else:
         mask_f = mask.astype(np.float32)
 
@@ -259,9 +262,7 @@ def chalk_grid_similarity(
             patch_scores.append(0.0)
             continue
         cos = float(np.dot(q_hist[idx], c_hist[idx]))
-        dens_ratio = min(q_dens[idx], c_dens[idx]) / max(
-            q_dens[idx], c_dens[idx], 1e-6
-        )
+        dens_ratio = min(q_dens[idx], c_dens[idx]) / max(q_dens[idx], c_dens[idx], 1e-6)
         score = cos * (0.65 + 0.35 * (dens_ratio**0.5))
         patch_scores.append(score)
 

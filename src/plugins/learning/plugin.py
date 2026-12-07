@@ -527,9 +527,7 @@ class LearningPlugin(Plugin):
                 kw_scores > 0.0, 1.2 / (60.0 + kw_rank), 0.0
             )
             scores = (
-                0.5 * dense_scores
-                + 0.5 * np.minimum(1.0, kw_scores / 2.5)
-                + 10.0 * rrf
+                0.5 * dense_scores + 0.5 * np.minimum(1.0, kw_scores / 2.5) + 10.0 * rrf
             )
         else:
             scores = dense_scores
@@ -561,9 +559,7 @@ class LearningPlugin(Plugin):
         ):
             keywords = [item.strip() for item in raw_keywords if item.strip()]
         else:
-            return _tool_error(
-                LearningError("关键词列表必须是字符串组成的数组．")
-            )
+            return _tool_error(LearningError("关键词列表必须是字符串组成的数组．"))
         if type(limit) is not int or limit < 1:
             return _tool_error(LearningError("搜索结果数量必须是正整数．"))
         try:
@@ -791,7 +787,11 @@ class LearningPlugin(Plugin):
             }
         ]
         if not records:
-            blocks.append(_text("暂无学情记录．问答与教学过程中会自动记录，也可点击上方按钮手动编辑．"))
+            blocks.append(
+                _text(
+                    "暂无学情记录．问答与教学过程中会自动记录，也可点击上方按钮手动编辑．"
+                )
+            )
             return blocks
         for record in reversed(records[-8:]):
             blocks.append(

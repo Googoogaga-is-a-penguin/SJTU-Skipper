@@ -245,7 +245,9 @@ def parse_discovery_plan(text: str) -> DiscoveryPlan:
         if not isinstance(mot_raw, dict):
             raise ValueError(f"units[{idx}].motivation 必须是对象．")
         motivation = MotivationStage(
-            scenario=_req_str(mot_raw.get("scenario"), f"units[{idx}].motivation.scenario"),
+            scenario=_req_str(
+                mot_raw.get("scenario"), f"units[{idx}].motivation.scenario"
+            ),
             opening_question=_req_str(
                 mot_raw.get("opening_question"),
                 f"units[{idx}].motivation.opening_question",
@@ -257,7 +259,9 @@ def parse_discovery_plan(text: str) -> DiscoveryPlan:
             hints=_str_tuple(
                 mot_raw.get("hints"),
                 f"units[{idx}].motivation.hints",
-                fallback=("观察上述情景中朴素结论失效的具体位置，思考需要补充怎样的控制条件．",),
+                fallback=(
+                    "观察上述情景中朴素结论失效的具体位置，思考需要补充怎样的控制条件．",
+                ),
             ),
         )
 
@@ -282,7 +286,8 @@ def parse_discovery_plan(text: str) -> DiscoveryPlan:
             hints=_str_tuple(
                 form_raw.get("hints"),
                 f"units[{idx}].formulation.hints",
-                fallback=probes or ("对照前一步动机，检查命题的量词次序与全部必要前提是否齐备．",),
+                fallback=probes
+                or ("对照前一步动机，检查命题的量词次序与全部必要前提是否齐备．",),
             ),
         )
 
@@ -302,7 +307,9 @@ def parse_discovery_plan(text: str) -> DiscoveryPlan:
                 hints=_str_tuple(
                     m.get("hints"),
                     f"units[{idx}].proof.milestones.hints",
-                    fallback=("结合本步推理目标与已确立的定理前提，写出关键不等式或构造．",),
+                    fallback=(
+                        "结合本步推理目标与已确立的定理前提，写出关键不等式或构造．",
+                    ),
                 ),
                 reference_step=_req_str(
                     m.get("reference_step"),
@@ -372,9 +379,7 @@ def render_plan_markdown(plan: DiscoveryPlan) -> str:
             )
         lines.extend(["", "### 3. 自主推导与证明", ""])
         for m_idx, ms in enumerate(unit.proof.milestones, 1):
-            lines.append(
-                f"{m_idx}. **{ms.goal}** — 提问：{ms.opening_question}"
-            )
+            lines.append(f"{m_idx}. **{ms.goal}** — 提问：{ms.opening_question}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -425,7 +430,7 @@ def resolve_stage_view(
     ms_idx = min(progress.milestone, total_ms - 1)
     ms = unit.proof.milestones[ms_idx]
     prior_steps = "\n".join(
-        f"- 已完成步骤 {i + 1}：{ unit.proof.milestones[i].reference_step }"
+        f"- 已完成步骤 {i + 1}：{unit.proof.milestones[i].reference_step}"
         for i in range(ms_idx)
     )
     ctx_parts = [
@@ -448,15 +453,15 @@ def resolve_stage_view(
     )
 
 
-def format_stage_entry(plan: DiscoveryPlan, progress: DiscoveryProgress) -> tuple[str, str]:
+def format_stage_entry(
+    plan: DiscoveryPlan, progress: DiscoveryProgress
+) -> tuple[str, str]:
     """Return ``(intro_body, question)`` when entering a stage."""
     view = resolve_stage_view(plan, progress)
     if view is None:
         return ("本课全部核心概念与定理的自主探索已完成．", "")
     unit = view.unit
-    header = (
-        f"**单元 {view.unit_index + 1}/{view.total_units} · {STAGE_LABELS[view.stage]}**"
-    )
+    header = f"**单元 {view.unit_index + 1}/{view.total_units} · {STAGE_LABELS[view.stage]}**"
     if view.stage == Stage.MOTIVATION:
         # Notice: do NOT reveal theorem statement during motivation!
         body = f"{header}\n\n{unit.motivation.scenario}"
@@ -470,10 +475,7 @@ def format_stage_entry(plan: DiscoveryPlan, progress: DiscoveryProgress) -> tupl
         else ""
     )
     if view.milestone_index == 0:
-        body = (
-            f"{header}{step_tag}\n\n"
-            f"命题表述：\n{unit.formulation.target_statement}"
-        )
+        body = f"{header}{step_tag}\n\n命题表述：\n{unit.formulation.target_statement}"
     else:
         body = f"{header}{step_tag}"
     return body, view.prompt_question

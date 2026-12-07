@@ -63,9 +63,7 @@ def _check_latex(filename: str, text: str) -> list[str]:
     return issues
 
 
-def _check_markers(
-    filename: str, text: str, *, supplement_level: str
-) -> list[str]:
+def _check_markers(filename: str, text: str, *, supplement_level: str) -> list[str]:
     cleaned = _strip_code(text)
     issues: list[str] = []
 

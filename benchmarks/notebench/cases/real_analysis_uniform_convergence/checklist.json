@@ -4,9 +4,7 @@
       "id": "aku_uniform_def",
       "title": "一致收敛定义与上确界范数等价刻画",
       "must_cover": "给出 $\\varepsilon$-$N$ 定义及 $\\sup_{x \\in D} |f_n(x) - f(x)| \\to 0$ 等价条件",
-      "required_conditions": [
-        "$N$ 仅依赖 $\\varepsilon$ 而与 $x \\in D$ 无关"
-      ]
+      "required_conditions": ["$N$ 仅依赖 $\\varepsilon$ 而与 $x \\in D$ 无关"]
     },
     {
       "id": "aku_m_test",
@@ -31,9 +29,7 @@
       "id": "aku_example",
       "title": "三角级数乘 $x$ 的逐项积分例题",
       "must_cover": "验证 $|x\\cos(nx)/n^3| \\le \\pi/n^3$ 一致收敛后逐项积分得出 $\\sum_{n=1}^\\infty \\frac{(-1)^n - 1}{n^5}$",
-      "required_conditions": [
-        "先在 $[0, \\pi]$ 上验证一致收敛再交换积分与求和"
-      ]
+      "required_conditions": ["先在 $[0, \\pi]$ 上验证一致收敛再交换积分与求和"]
     }
   ],
   "corrupted_repairs": [
@@ -52,13 +48,7 @@
     "第五周周四 23:59 前在 Canvas 提交习题集 4（第 3.2 节第 2、5、8 题）",
     "下周三随堂小测范围为逐点收敛与一致收敛判别（不含幂级数）"
   ],
-  "gossip_topics": [
-    "东川路大风骑车去上院差点吹飞眼镜与添衣提醒"
-  ],
-  "proficient_topics": [
-    "Integration by parts (分部积分)"
-  ],
-  "unfamiliar_topics": [
-    "Weierstrass M-test (魏尔斯特拉斯优级数判别法)"
-  ]
+  "gossip_topics": ["东川路大风骑车去上院差点吹飞眼镜与添衣提醒"],
+  "proficient_topics": ["Integration by parts (分部积分)"],
+  "unfamiliar_topics": ["Weierstrass M-test (魏尔斯特拉斯优级数判别法)"]
 }

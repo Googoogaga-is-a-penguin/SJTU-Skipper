@@ -29,7 +29,9 @@ def _read_triplet(directory: Path) -> NoteTriplet | None:
         return None
     return NoteTriplet(
         knowledge=k.read_text(encoding="utf-8"),
-        gossip=g.read_text(encoding="utf-8") if g.is_file() else "# 完整笔记：闲话与分享\n",
+        gossip=g.read_text(encoding="utf-8")
+        if g.is_file()
+        else "# 完整笔记：闲话与分享\n",
         notice=n.read_text(encoding="utf-8") if n.is_file() else "# 完整笔记：通知\n",
     )
 
@@ -113,7 +115,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Directory containing candidate note_knowledge.md / note_gossip.md / note_notice.md",
     )
-    parser.add_argument("--base-url", default="", help="OpenAI-compatible Judge base URL")
+    parser.add_argument(
+        "--base-url", default="", help="OpenAI-compatible Judge base URL"
+    )
     parser.add_argument("--api-key", default="", help="Judge API key")
     parser.add_argument("--model", default="deepseek-chat", help="Judge model ID")
     args = parser.parse_args(argv)

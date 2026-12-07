@@ -73,9 +73,7 @@ def test_l0_static_gate_passes_clean_notes_and_catches_all_violation_classes():
 def test_l1_decomposed_aku_judge_and_l2_position_swap_bias_neutralization():
     cases = load_builtin_cases()
     assert len(cases) >= 2
-    case = next(
-        c for c in cases if c.case_id == "real_analysis_uniform_convergence"
-    )
+    case = next(c for c in cases if c.case_id == "real_analysis_uniform_convergence")
     assert case.baseline is not None
     assert len(case.mock_learning) == 2
 
@@ -83,11 +81,23 @@ def test_l1_decomposed_aku_judge_and_l2_position_swap_bias_neutralization():
         return json.dumps(
             {
                 "aku_results": [
-                    {"id": "aku_uniform_def", "covered": True, "conditions_preserved": True},
+                    {
+                        "id": "aku_uniform_def",
+                        "covered": True,
+                        "conditions_preserved": True,
+                    },
                     {"id": "aku_m_test", "covered": True, "conditions_preserved": True},
                     # Covered theorem, but dropped finite closed interval condition!
-                    {"id": "aku_termwise_int", "covered": True, "conditions_preserved": False},
-                    {"id": "aku_example", "covered": True, "conditions_preserved": True},
+                    {
+                        "id": "aku_termwise_int",
+                        "covered": True,
+                        "conditions_preserved": False,
+                    },
+                    {
+                        "id": "aku_example",
+                        "covered": True,
+                        "conditions_preserved": True,
+                    },
                 ],
                 "repairs": [
                     {"id": "rep_asr_mtest", "fixed": True},

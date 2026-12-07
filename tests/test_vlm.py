@@ -1146,7 +1146,9 @@ def test_chalk_grid_lighting_invariance_partial_erasure_and_board_recall():
     assert sim_match > sim_unrel + 0.15
 
     store = BoardStore()
-    store.record(0.0, 20.0, r"定理 1：$\int_a^b f(x) dx = F(b) - F(a)$", grid_features=desc_t0)
+    store.record(
+        0.0, 20.0, r"定理 1：$\int_a^b f(x) dx = F(b) - F(a)$", grid_features=desc_t0
+    )
     for idx in range(1, 5):
         store.record(
             idx * 100.0,
@@ -1160,7 +1162,9 @@ def test_chalk_grid_lighting_invariance_partial_erasure_and_board_recall():
 
     # Normalized LaTeX whitespace dedup keeps sign changes while dropping spacing noise
     deduped = store.deduplicate(
-        r"定理 1：$\int_a^b f(x)dx=F(b)-F(a)$" + "\n\n" + r"推论：$\int_a^b f(x)dx=F(b)+F(a)$",
+        r"定理 1：$\int_a^b f(x)dx=F(b)-F(a)$"
+        + "\n\n"
+        + r"推论：$\int_a^b f(x)dx=F(b)+F(a)$",
         recent_window_limit=2,
         recalled_units=recalled,
     )
@@ -1229,7 +1233,9 @@ def test_full_parallel_vlm_windows_fly_concurrently_and_seal_in_order(
     # Completed out of order, but sealed strictly in watermark order!
     assert completion_order[0] == 35.0
     assert [item.start for item in session.visual] == expected_starts
-    rows = [json.loads(line) for line in vlm_plugin.visual_path().read_text().splitlines()]
+    rows = [
+        json.loads(line) for line in vlm_plugin.visual_path().read_text().splitlines()
+    ]
     assert [row["start"] for row in rows] == expected_starts
     assert session.visual_progress.final
     assert session.video_buffer_limiter.released == 40.0

@@ -89,26 +89,20 @@
 
 ### 依赖
 
-| 依赖             | 要求                                               |
-| ---------------- | -------------------------------------------------- |
-| Python           | ≥ 3.13                                             |
-| Bun              | ≥ 1.4.4                                            |
-| uv               | 最新版                                             |
-| ffmpeg / ffprobe | 解码与转码                                         |
-| Nix              | 可选，仓库自带 devShell（当前声明 `x86_64-linux`） |
+| 依赖   | 要求    |
+| ------ | ------- |
+| Python | ≥ 3.13  |
+| Bun    | ≥ 1.4.4 |
+| uv     | -       |
+| ffmpeg | -       |
 
 ```bash
 git clone https://github.com/itheamyvalgulious/SJTU-Skipper.git
 cd SJTU-Skipper
-
-# 可选：进入 Nix devShell，获得 Python / Bun / uv / ffmpeg
 nix develop
-
 uv sync --locked --extra dev
 bun install --frozen-lockfile
 ```
-
-不使用 Nix 时，自行安装上表依赖，再执行同样的 `uv sync` 与 `bun install`．
 
 ### 启动
 

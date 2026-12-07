@@ -4,40 +4,24 @@
       "id": "aku_real_eig",
       "title": "实对称矩阵特征值必为实数",
       "must_cover": "在 $\\mathbb{C}^n$ 中利用 $\\bar{v}^T A v$ 与 $A^T = A$（且 $A$ 为实矩阵）推出 $\\bar{\\lambda} = \\lambda$",
-      "required_conditions": [
-        "$A$ 为实对称矩阵（$\\bar{A} = A$ 且 $A^T = A$）",
-        "$v \\neq 0$"
-      ]
+      "required_conditions": ["$A$ 为实对称矩阵（$\\bar{A} = A$ 且 $A^T = A$）", "$v \\neq 0$"]
     },
     {
       "id": "aku_orth_inv",
       "title": "正交补不变子空间引理与谱定理归纳证明",
       "must_cover": "完整展示 $w \\perp u_1 \\implies u_1^T(Aw) = (Au_1)^T w = 0$ 从而 $W$ 对 $A$ 不变，并对维数归纳得出 $Q^T A Q = \\Lambda$",
-      "required_conditions": [
-        "$A^T = A$",
-        "$Q \\in O(n)$（即 $Q^T Q = I$）"
-      ]
+      "required_conditions": ["$A^T = A$", "$Q \\in O(n)$（即 $Q^T Q = I$）"]
     },
     {
       "id": "aku_2x2_example",
       "title": "二阶实对称矩阵正交对角化例题与非对称反例",
       "must_cover": "给出 $\\begin{pmatrix}2&1\\\\1&2\\end{pmatrix}$ 的特征值 $3, 1$ 与单位正交特征向量，并保留非对称不可对角化反例",
-      "required_conditions": [
-        "特征向量须单位化组成正交矩阵 $Q$"
-      ]
+      "required_conditions": ["特征向量须单位化组成正交矩阵 $Q$"]
     }
   ],
   "corrupted_repairs": [],
-  "notices": [
-    "本周五下午 14:00 习题课教室由下院 105 改至中院 204"
-  ],
-  "gossip_topics": [
-    "周末在玉兰苑喝咖啡与助教感叹期中卷符号习惯"
-  ],
-  "proficient_topics": [
-    "Characteristic polynomial (特征多项式求根)"
-  ],
-  "unfamiliar_topics": [
-    "Orthogonal complement invariance (正交补子空间的不变性)"
-  ]
+  "notices": ["本周五下午 14:00 习题课教室由下院 105 改至中院 204"],
+  "gossip_topics": ["周末在玉兰苑喝咖啡与助教感叹期中卷符号习惯"],
+  "proficient_topics": ["Characteristic polynomial (特征多项式求根)"],
+  "unfamiliar_topics": ["Orthogonal complement invariance (正交补子空间的不变性)"]
 }

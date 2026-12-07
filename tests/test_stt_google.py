@@ -574,7 +574,9 @@ def test_batch_provider_runs_windows_in_parallel_and_seals_in_order(
         def metadata(self, context: str = "") -> dict[str, str]:
             return {"language": "Chinese", "context": context}
 
-        def transcribe(self, wav: bytes, *, language: str, context: str) -> dict[str, Any]:
+        def transcribe(
+            self, wav: bytes, *, language: str, context: str
+        ) -> dict[str, Any]:
             duration = wav_duration(wav)
             # Identify window by amplitude encoded in PCM bytes
             with wave.open(io.BytesIO(wav), "rb") as w:
