@@ -43,7 +43,7 @@ export async function completionHooks(
           return null;
         } catch (error) {
           return {
-            continue: `${error instanceof Error ? error.message : String(error)}\nReturn a corrected JSON report that satisfies the review schema.`,
+            continue: `${error instanceof Error ? error.message : String(error)}\nReturn ONLY a raw JSON object (no leading explanation, no markdown code fences) that satisfies the review schema.`,
           };
         }
       },

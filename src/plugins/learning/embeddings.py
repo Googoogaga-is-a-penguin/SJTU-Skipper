@@ -26,12 +26,12 @@ _KEY_ENDPOINT = "learning.embedding_key_endpoint"
 _SPECS = (
     SettingsSpec(
         key=BASE_URL,
-        label="向量端点地址",
+        label="向量端点地址（可选）",
         default="",
         hidden=True,
         readonly=True,
         placeholder="http://127.0.0.1:8080/v1",
-        description="请求会发送搜索文本和知识点名称．",
+        description="留空时自动使用关键词子串模糊检索；配置后启用向量与关键词混合检索．",
     ),
     SettingsSpec(key=MODEL, label="模型 ID", default="", hidden=True, readonly=True),
     SettingsSpec(
@@ -78,10 +78,16 @@ class EmbeddingSettings:
         )
         ctx.ui.register_action(SAVE_ACTION, self._save)
 
-    def snapshot(self) -> EmbeddingConfig:
+    def optional_snapshot(self) -> EmbeddingConfig | None:
         with self._lock:
             config = self._read()
         if not config.base_url or not config.model:
+            return None
+        return config
+
+    def snapshot(self) -> EmbeddingConfig:
+        config = self.optional_snapshot()
+        if config is None:
             raise EmbeddingError("请在设置的学情分区填写向量端点地址和模型 ID．")
         return config
 
@@ -183,7 +189,15 @@ def _normalize_base_url(value: Any) -> str:
 class EmbeddingClient:
     def __init__(self, *, transport: httpx2.BaseTransport | None = None) -> None:
         self._http = httpx2.Client(
-            timeout=60.0, transport=transport, follow_redirects=False
+            timeout=60.0,
+            transport=transport,
+            follow_redirects=False,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (compatible; Google-Agent; "
+                    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+                )
+            },
         )
 
     def close(self) -> None:

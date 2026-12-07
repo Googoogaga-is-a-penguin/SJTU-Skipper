@@ -185,17 +185,17 @@ class GoogleSpeechClient:
     # ------------------------------------------------------------------
     # Request
     # ------------------------------------------------------------------
-    def recognize(
+    def recognize_with_config(
         self,
         wav: bytes,
         *,
         duration: float | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    ) -> list[SpeechSegment]:
-        """Transcribe a WAV container."""
+    ) -> tuple[list[SpeechSegment], SpeechConfig]:
+        """Transcribe a WAV container and return ``(segments, used_config)`` thread-safely."""
 
         if not wav:
-            return []
+            return [], self._config
         candidates = iter(self._candidates())
         config = next(candidates)
         content = base64.b64encode(wav).decode("ascii")
@@ -233,7 +233,20 @@ class GoogleSpeechClient:
                 continue
             segments = _parse_results(data, duration)
             self._used_config = config
-            return segments
+            return segments, config
+
+    def recognize(
+        self,
+        wav: bytes,
+        *,
+        duration: float | None = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    ) -> list[SpeechSegment]:
+        """Transcribe a WAV container."""
+        segments, _ = self.recognize_with_config(
+            wav, duration=duration, max_attempts=max_attempts
+        )
+        return segments
 
     def _post(self, config: SpeechConfig, token: str, content: str) -> Any:
         payload = {
@@ -352,10 +365,9 @@ class GoogleProvider:
         client = self._speech_client(language)
         if self._cancel.is_set():
             raise SttError(CANCELLED)
-        segments = client.recognize(
+        segments, used = client.recognize_with_config(
             wav, duration=duration, max_attempts=attempt_limit(self._get)
         )
-        used = client.used_config
         return {
             "duration_ms": round(duration * 1000),
             "model": used.model,

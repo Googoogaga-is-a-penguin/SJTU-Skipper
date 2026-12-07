@@ -210,6 +210,7 @@ def test_loop_gap_continues_recording(vlm_plugin, vlm_ctx):
     settings = vlm_ctx.service("settings")
     settings.set("vlm.window_seconds", 5.0)
     settings.set("vlm.cadence_recording_seconds", 5.0)
+    settings.set("vlm.concurrency", 1)
     session = vlm_ctx.streams.current
     session.meta["mode"] = ProcessingMode.FAST
     for _ in range(10):
@@ -724,14 +725,18 @@ class TestVlmPlugin:
         assert not vlm_plugin._submitted_requests
         assert not session.visual.items_since(0)
 
-    def test_recognition_does_not_receive_previous_transcription(
+    def test_recognition_receives_hybrid_recalled_board_and_respects_zero_top_k(
         self, vlm_plugin: VlmPlugin, vlm_ctx: PluginContext
     ):
         settings = vlm_ctx.service("settings")
         settings.set("vlm.fusion", False)
 
         fake_llm = vlm_ctx.service("llm")
-        fake_llm.script = ["定理 A：$x=1$。", "新增：定理 B：$y=2$。"]
+        fake_llm.script = [
+            "定理 A：$x=1$。",
+            "新增：定理 B：$y=2$。",
+            "定理 C：$z=3$。",
+        ]
 
         arr = _synthetic_frame()
         jpeg = _to_jpeg(arr)
@@ -744,8 +749,19 @@ class TestVlmPlugin:
         evidence, image = input_message["content"]
         assert input_message["role"] == "user"
         assert image["type"] == "image_url"
-        assert evidence == {"type": "text", "text": "采样时间：00:05 - 00:06"}
+        assert "采样时间：00:05 - 00:06" in evidence["text"]
+        assert "已记录板书" in evidence["text"]
+        assert "定理 A：$x=1$。" in evidence["text"]
+        assert BLANK_BOARD_MARKER in evidence["text"]
         assert "定理 A" not in instruction["content"]
+
+        settings.set("vlm.board_recall_top_k", 0)
+        vlm_plugin.process_window(10.0, 11.0, [_make_video_frame(jpeg, 10.0, 11.0)])
+        _, disabled_msg = fake_llm.calls[2][1]["messages"]
+        assert disabled_msg["content"][0] == {
+            "type": "text",
+            "text": "采样时间：00:10 - 00:11",
+        }
 
     def test_recognition_uses_only_bounded_prior_speech(self, vlm_plugin, vlm_ctx):
         vlm_ctx.service("settings").set("vlm.fusion", False)
@@ -868,6 +884,7 @@ def test_prepare_overlaps_recognition(vlm_plugin, vlm_ctx, monkeypatch):
     settings = vlm_ctx.service("settings")
     settings.set("vlm.window_seconds", 5.0)
     settings.set("vlm.cadence_recording_seconds", 5.0)
+    settings.set("vlm.concurrency", 1)
     session = vlm_ctx.streams.current
     session.meta["mode"] = ProcessingMode.FAST
     session.video_buffer_limiter.configure(0)
@@ -1092,3 +1109,127 @@ def test_sparse_recording_advances_bounded_input(vlm_plugin, vlm_ctx, prepare_ah
     finally:
         session.video_buffer_limiter.close()
         producer.join(1)
+
+
+def test_chalk_grid_lighting_invariance_partial_erasure_and_board_recall():
+    from plugins.vlm.board import BoardStore
+    from plugins.vlm.fusion import chalk_grid_similarity, extract_chalk_grid_features
+
+    # Panel 1 (left): horizontal chalk strokes; Panel 3 (right): diagonal strokes
+    board_t0 = np.full((HEIGHT, WIDTH), 30, dtype=np.uint8)
+    for y in range(60, 260, 25):
+        board_t0[y : y + 3, 30:140] = 210
+    for i in range(120):
+        board_t0[80 + i, 420 + i] = 215
+
+    # Unrelated board: purely vertical strokes on middle panels
+    unrelated = np.full((HEIGHT, WIDTH), 30, dtype=np.uint8)
+    for x in range(180, 380, 20):
+        unrelated[50:300, x : x + 3] = 210
+
+    # At t=600: room lighting shifts +55 brighter, camera pans +4px,
+    # right panel is erased and replaced with vertical strokes,
+    # while left panel (Theorem 1) remains untouched!
+    board_t600 = np.full((HEIGHT, WIDTH), 85, dtype=np.uint8)
+    for y in range(60, 260, 25):
+        board_t600[y + 3 : y + 6, 34:144] = 245
+    for x in range(440, 580, 22):
+        board_t600[70:280, x : x + 3] = 240
+
+    desc_t0 = extract_chalk_grid_features(board_t0)
+    desc_unrel = extract_chalk_grid_features(unrelated)
+    desc_t600 = extract_chalk_grid_features(board_t600)
+
+    sim_match = chalk_grid_similarity(desc_t600, desc_t0)
+    sim_unrel = chalk_grid_similarity(desc_t600, desc_unrel)
+    assert sim_match > 0.70
+    assert sim_match > sim_unrel + 0.15
+
+    store = BoardStore()
+    store.record(0.0, 20.0, r"定理 1：$\int_a^b f(x) dx = F(b) - F(a)$", grid_features=desc_t0)
+    for idx in range(1, 5):
+        store.record(
+            idx * 100.0,
+            idx * 100.0 + 20.0,
+            f"无关推导 {idx}：$u_{idx} = v_{idx}$",
+            grid_features=desc_unrel,
+        )
+
+    recalled = store.recall(600.0, grid_features=desc_t600, top_k=2)
+    assert any("定理 1" in u for u in recalled)
+
+    # Normalized LaTeX whitespace dedup keeps sign changes while dropping spacing noise
+    deduped = store.deduplicate(
+        r"定理 1：$\int_a^b f(x)dx=F(b)-F(a)$" + "\n\n" + r"推论：$\int_a^b f(x)dx=F(b)+F(a)$",
+        recent_window_limit=2,
+        recalled_units=recalled,
+    )
+    assert "定理 1" not in deduped
+    assert "推论" in deduped
+
+
+def test_full_parallel_vlm_windows_fly_concurrently_and_seal_in_order(
+    vlm_plugin: VlmPlugin, vlm_ctx: PluginContext, monkeypatch
+):
+    settings = vlm_ctx.service("settings")
+    settings.set("vlm.enabled", True)
+    settings.set("vlm.window_seconds", 5.0)
+    settings.set("vlm.cadence_recording_seconds", 5.0)
+    settings.set("vlm.concurrency", 8)
+    settings.set("vlm.fusion", False)
+
+    session = vlm_ctx.streams.current
+    session.meta["mode"] = ProcessingMode.FAST
+    session.video_buffer_limiter.configure(10.0)
+    jpeg = _to_jpeg(_synthetic_frame())
+
+    # 8 windows (0..40s), while buffer limit is only 10s!
+    # Decoupled harvester must release frames immediately so producer never deadlocks
+    # and all 8 VLM calls enter concurrently.
+    barrier = threading.Barrier(8)
+    completion_order: list[float] = []
+    lock = threading.Lock()
+
+    def parallel_recognize(prepared, *, session=None):
+        barrier.wait(timeout=3.0)
+        # Force reverse completion order: 35 finishes first, 0 finishes last
+        time.sleep((35.0 - prepared.start) * 0.008)
+        with lock:
+            completion_order.append(prepared.start)
+        return {
+            "image_path": str(prepared.image_path),
+            "text": f"并行板书 $w_{{{int(prepared.start)}}}$",
+            "grid_features": prepared.grid_features,
+            "recalled_units": (),
+        }
+
+    monkeypatch.setattr(vlm_plugin, "_recognize_window", parallel_recognize)
+
+    def produce():
+        for _ in range(40):
+            assert session.video_buffer_limiter.wait(session.video.duration)
+            session.video.append_frame(jpeg, duration=1.0)
+        session.video_input_done = True
+
+    producer = threading.Thread(target=produce, daemon=True)
+    producer.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not session.visual_progress.final and time.monotonic() < deadline:
+            if vlm_plugin._select_session() is session:
+                vlm_plugin._processing_session = session
+                vlm_plugin._run_recording_session()
+            else:
+                session.video.wait_for(session.video.duration + 1.0, timeout=0.02)
+    finally:
+        session.video_buffer_limiter.close()
+        producer.join(timeout=2.0)
+
+    expected_starts = [float(i * 5) for i in range(8)]
+    # Completed out of order, but sealed strictly in watermark order!
+    assert completion_order[0] == 35.0
+    assert [item.start for item in session.visual] == expected_starts
+    rows = [json.loads(line) for line in vlm_plugin.visual_path().read_text().splitlines()]
+    assert [row["start"] for row in rows] == expected_starts
+    assert session.visual_progress.final
+    assert session.video_buffer_limiter.released == 40.0

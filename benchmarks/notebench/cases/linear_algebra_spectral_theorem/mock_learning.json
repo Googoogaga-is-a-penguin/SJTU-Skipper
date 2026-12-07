@@ -1,0 +1,12 @@
+[
+  {
+    "topic": "Characteristic polynomial (特征多项式求根)",
+    "level": "proficient",
+    "evidence": "学生能独立快速求解二阶与三阶矩阵的特征多项式．"
+  },
+  {
+    "topic": "Orthogonal complement invariance (正交补子空间的不变性)",
+    "level": "unfamiliar",
+    "evidence": "学生尚不清楚如何利用对称性证明特征向量的正交补仍是 $A$-不变子空间．"
+  }
+]
