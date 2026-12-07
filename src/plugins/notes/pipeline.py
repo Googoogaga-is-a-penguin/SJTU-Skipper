@@ -107,7 +107,7 @@ class NotesPipeline:
             ),
             (
                 "concurrency",
-                8,
+                16,
                 SettingType.INT,
                 "笔记任务并发数",
                 "任务并发",
@@ -202,7 +202,7 @@ class NotesPipeline:
         self.writer_messages = {}
         self.continuations = {}
         self.closed = False
-        self.limit = max(1, int(self.setting("notes.concurrency", 8)))
+        self.limit = max(1, int(self.setting("notes.concurrency", 16)))
         self.pool = ThreadPoolExecutor(
             max_workers=self.limit, thread_name_prefix="notes"
         )

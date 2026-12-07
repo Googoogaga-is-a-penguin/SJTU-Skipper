@@ -255,3 +255,38 @@ test("added targets and source changes invalidate approval", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("parseReviewReport extracts fenced or prose-prefixed JSON reports", () => {
+  const fenced = [
+    "I verified all three notes against lecture_source.md.",
+    "```json",
+    JSON.stringify({
+      correct: true,
+      explanation: "All conditions and proofs match.",
+      confidence: 0.95,
+      findings: [],
+    }),
+    "```",
+  ].join("\n");
+  expect(parseReviewReport(fenced, ["note_knowledge.md"]).correct).toBe(true);
+
+  const trailing = `Analysis complete:\n${JSON.stringify({
+    correct: false,
+    explanation: "Missing closed interval condition",
+    confidence: 0.9,
+    findings: [
+      {
+        title: "Add finite closed interval hypothesis",
+        body: "Theorem requires [a, b] bounded.",
+        priority: 1,
+        confidence: 0.9,
+        file_path: "note_knowledge.md",
+        line_start: 3,
+        line_end: 5,
+      },
+    ],
+  })}`;
+  const parsed = parseReviewReport(trailing, ["note_knowledge.md"]);
+  expect(parsed.correct).toBe(false);
+  expect(parsed.findings).toHaveLength(1);
+});

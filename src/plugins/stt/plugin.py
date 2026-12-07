@@ -4,6 +4,8 @@ import json
 import logging
 import threading
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -326,7 +328,7 @@ class STTPlugin(Plugin):
                 key="stt.send_window_seconds",
                 label="待确认音频上限（秒）",
                 type=SettingType.FLOAT,
-                default=120.0,
+                default=600.0,
                 group="STT",
                 section="缓冲与批量处理",
                 description="录播已发送但服务尚未确认接收的音频达到上限时暂停发送．",
@@ -335,13 +337,12 @@ class STTPlugin(Plugin):
             ),
             SettingsSpec(
                 key="stt.concurrency",
-                label="录播推理并发数",
+                label="识别并发数",
                 type=SettingType.INT,
-                default=1,
+                default=16,
                 group="STT",
                 section="缓冲与批量处理",
-                description="服务端可将请求的并发数限制为可用容量．",
-                visible_when=compatible,
+                description="录播流式推理或批量窗口并行识别的最大并发数．",
                 order=130,
             ),
             SettingsSpec(
@@ -770,52 +771,177 @@ class STTPlugin(Plugin):
                 if end <= start + EPS:
                     return
 
+    def _commit_batch_result(
+        self, session: Any, a: float, b: float, result: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        if (
+            self._stop.is_set()
+            or self._ctx.streams.get_session(session.session_id) is not session
+        ):
+            raise SttError(CANCELLED)
+        if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
+            raise SttError("The STT service returned an invalid transcription.")
+        try:
+            processed = float(result["duration_ms"]) / 1000
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SttError(
+                "The STT service returned an invalid transcription."
+            ) from exc
+        if abs(processed - (b - a)) > 0.002:
+            raise SttError("The STT service did not process the complete upload.")
+        state = self._state(session)
+        if result.get("model"):
+            state.model = str(result["model"])
+        if result.get("language"):
+            state.language = str(result["language"])
+        items: list[dict[str, Any]] = []
+        for segment in result["segments"]:
+            if not isinstance(segment, dict):
+                continue
+            try:
+                start = max(a, min(a + float(segment["start_ms"]) / 1000, b))
+                end = min(b, a + float(segment["end_ms"]) / 1000)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SttError("The STT service returned an invalid segment.") from exc
+            if end <= start:
+                continue
+            item = self._append(
+                session,
+                start,
+                end,
+                str(segment.get("text", "")),
+                {key: segment[key] for key in ("anomaly",) if key in segment},
+            )
+            if item is not None:
+                items.append(
+                    {
+                        "start": round(item.start, 3),
+                        "end": round(item.end, 3),
+                        "text": item.text,
+                    }
+                )
+        self._success(session, a, b)
+        state.scheduled = max(state.scheduled, b)
+        return items
+
     def _run_windows(self, session: Any, provider: Any) -> None:
-        """Transcribe a batch-only provider in bounded, uncovered windows."""
+        """Transcribe a batch-only provider in bounded, concurrent windows with in-order sealing."""
 
         state = self._state(session)
         window = self._window_seconds(provider)
-        while not self._cancelled(session):
-            available = session.audio.duration
-            start = state.scheduled
-            if start >= available - EPS:
-                if self._finished(session):
-                    return
-                session.audio.wait_for(start + 1 / 16000, timeout=0.05)
-                continue
-            limit = min(available, start + window)
-            interval = self._next_interval(session, start, limit)
-            if interval is None:
-                if self._finished(session) or available >= start + window - EPS:
-                    self._skip(session, limit)
+        concurrency = max(1, min(64, int(self._setting("stt.concurrency", 16))))
+        harvest_cursor = state.scheduled
+        in_flight: deque[tuple[str, float, float, Future | None]] = deque()
+        last_started_gate: threading.Event | None = None
+
+        def _invoke_transcribe(
+            prev_gate: threading.Event | None,
+            curr_gate: threading.Event,
+            wav_bytes: bytes,
+            meta: dict[str, Any],
+        ) -> dict[str, Any]:
+            if prev_gate is not None:
+                prev_gate.wait(timeout=2.0)
+            curr_gate.set()
+            return provider.transcribe(wav_bytes, **meta)
+
+        def drain(*, wait_one: bool = False, wait_all: bool = False) -> None:
+            while in_flight:
+                kind, a, b, fut = in_flight[0]
+                if kind == "skip":
+                    in_flight.popleft()
+                    self._skip(session, b)
                     continue
-                session.audio.wait_for(available + 1 / 16000, timeout=0.05)
-                continue
-            lo, hi = interval
-            hi = min(hi, limit)
-            if (
-                not self._finished(session)
-                and available < start + window - EPS
-                and hi >= available - EPS
-            ):
-                # The buffered run reaches the live edge; wait for a full
-                # window (or EOF) so batch requests do not cut words apart.
-                session.audio.wait_for(available + 1 / 16000, timeout=0.05)
-                continue
-            if lo > start + EPS:
-                self._skip(session, lo)
-            state.flushing = True
+                assert fut is not None
+                if not (fut.done() or wait_one or wait_all):
+                    break
+                in_flight.popleft()
+                wait_one = False
+                state.flushing = True
+                try:
+                    result = fut.result()
+                    self._commit_batch_result(session, a, b, result)
+                except Exception as exc:
+                    if self._cancelled(session):
+                        for _, _, _, rem in in_flight:
+                            if rem is not None:
+                                rem.cancel()
+                        in_flight.clear()
+                        return
+                    failed_from = max(a, state.scheduled)
+                    if failed_from < b - EPS:
+                        self._fail(session, failed_from, b, exc)
+                    self._skip(session, b)
+                finally:
+                    state.flushing = bool(in_flight)
+
+        with ThreadPoolExecutor(
+            max_workers=concurrency, thread_name_prefix="stt-batch"
+        ) as pool:
             try:
-                self._transcribe_span(session, provider, lo, hi)
-            except Exception as exc:
-                if self._cancelled(session):
-                    return
-                failed_from = max(lo, self._state(session).scheduled)
-                if failed_from < hi - EPS:
-                    self._fail(session, failed_from, hi, exc)
-                self._skip(session, hi)
+                while not self._cancelled(session):
+                    active_tasks = sum(1 for k, _, _, _ in in_flight if k == "task")
+                    drain(wait_one=(active_tasks >= concurrency))
+                    if self._cancelled(session):
+                        return
+
+                    available = session.audio.duration
+                    harvest_cursor = max(harvest_cursor, state.scheduled)
+                    if harvest_cursor >= available - EPS:
+                        if self._finished(session):
+                            drain(wait_all=True)
+                            return
+                        if in_flight:
+                            session.audio.wait_for(harvest_cursor + 1 / 16000, timeout=0.02)
+                        else:
+                            session.audio.wait_for(harvest_cursor + 1 / 16000, timeout=0.05)
+                        continue
+
+                    limit = min(available, harvest_cursor + window)
+                    interval = self._next_interval(session, harvest_cursor, limit)
+                    if interval is None:
+                        if self._finished(session) or available >= harvest_cursor + window - EPS:
+                            in_flight.append(("skip", harvest_cursor, limit, None))
+                            harvest_cursor = limit
+                            drain()
+                            continue
+                        session.audio.wait_for(available + 1 / 16000, timeout=0.05)
+                        continue
+
+                    lo, hi = interval
+                    hi = min(hi, limit)
+                    if (
+                        not self._finished(session)
+                        and available < harvest_cursor + window - EPS
+                        and hi >= available - EPS
+                    ):
+                        session.audio.wait_for(available + 1 / 16000, timeout=0.05)
+                        continue
+
+                    if lo > harvest_cursor + EPS:
+                        in_flight.append(("skip", harvest_cursor, lo, None))
+
+                    metadata = provider.metadata(self._context_hint(session))
+                    for begin, finish in session.audio.buffered_ranges(lo, hi):
+                        for a, b in self._covered(session).gaps(begin, finish):
+                            wav = session.audio.read_as_wav(a, b)
+                            curr_gate = threading.Event()
+                            fut = pool.submit(
+                                _invoke_transcribe,
+                                last_started_gate,
+                                curr_gate,
+                                wav,
+                                metadata,
+                            )
+                            last_started_gate = curr_gate
+                            in_flight.append(("task", a, b, fut))
+                    harvest_cursor = hi
+                    state.flushing = True
+                    drain()
             finally:
-                state.flushing = False
+                for _, _, _, fut in in_flight:
+                    if fut is not None:
+                        fut.cancel()
 
     def _successful_end(self, session: Any, start: float) -> float:
         for lo, hi in self._covered(session).intervals:
@@ -828,7 +954,7 @@ class STTPlugin(Plugin):
         offline = session.meta.get("mode") == ProcessingMode.FAST
         stream = client.stream(
             offline=offline,
-            concurrency=max(1, int(self._setting("stt.concurrency", 1))),
+            concurrency=max(1, int(self._setting("stt.concurrency", 16))),
             **client.metadata(self._context_hint(session)),
         )
         state.model = str(stream.metadata.get("model", ""))
@@ -881,12 +1007,7 @@ class STTPlugin(Plugin):
                 hi = gaps[0][1] if gaps and gaps[0][0] <= sent + EPS else sent
                 end = min(hi, sent + 0.2)
                 credit = (
-                    min(
-                        120.0,
-                        max(
-                            0.2, float(self._setting("stt.send_window_seconds", 120.0))
-                        ),
-                    )
+                    max(0.2, float(self._setting("stt.send_window_seconds", 600.0)))
                     if offline
                     else 1.0
                 )

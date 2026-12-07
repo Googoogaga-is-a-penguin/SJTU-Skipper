@@ -1,4 +1,4 @@
-"""Store confirmed assessments, suggestions, and derived vectors."""
+"""Store student learning assessments and derived vectors."""
 
 from __future__ import annotations
 
@@ -44,14 +44,6 @@ class Record:
 
 
 @dataclass(frozen=True, slots=True)
-class Suggestion:
-    id: int
-    record_id: int | None
-    prior: Assessment | None
-    proposed: Assessment
-
-
-@dataclass(frozen=True, slots=True)
 class VectorSpace:
     endpoint: str
     request_model: str
@@ -66,6 +58,10 @@ def _assessment(row: sqlite3.Row, prefix: str = "") -> Assessment:
     return Assessment(
         row[f"{prefix}topic"], Level(row[f"{prefix}level"]), row[f"{prefix}evidence"]
     )
+
+
+def _norm_topic(topic: str) -> str:
+    return " ".join(topic.strip().lower().split())
 
 
 class LearningStore:
@@ -83,23 +79,13 @@ class LearningStore:
             try:
                 conn.executescript("""
                     PRAGMA foreign_keys = ON;
+                    DROP TABLE IF EXISTS suggestions;
                     CREATE TABLE IF NOT EXISTS assessments (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         topic TEXT NOT NULL,
                         level TEXT NOT NULL,
                         evidence TEXT NOT NULL,
                         revision INTEGER NOT NULL DEFAULT 1
-                    );
-                    CREATE TABLE IF NOT EXISTS suggestions (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        record_id INTEGER,
-                        prior_topic TEXT,
-                        prior_level TEXT,
-                        prior_evidence TEXT,
-                        prior_revision INTEGER,
-                        topic TEXT NOT NULL,
-                        level TEXT NOT NULL,
-                        evidence TEXT NOT NULL
                     );
                     CREATE TABLE IF NOT EXISTS vectors (
                         record_id INTEGER NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
@@ -142,23 +128,34 @@ class LearningStore:
 
     @staticmethod
     def _insert(conn: sqlite3.Connection, assessment: Assessment) -> int:
-        return conn.execute(
-            "INSERT INTO assessments (topic, level, evidence) VALUES (?, ?, ?)",
-            (assessment.topic, assessment.level, assessment.evidence),
-        ).lastrowid
+        return int(
+            conn.execute(
+                "INSERT INTO assessments (topic, level, evidence) VALUES (?, ?, ?)",
+                (
+                    assessment.topic.strip(),
+                    assessment.level,
+                    assessment.evidence.strip(),
+                ),
+            ).lastrowid
+        )
 
     @staticmethod
     def _update(
         conn: sqlite3.Connection, row: sqlite3.Row, assessment: Assessment
     ) -> None:
-        if _assessment(row) == assessment:
+        cleaned = Assessment(
+            assessment.topic.strip(),
+            assessment.level,
+            assessment.evidence.strip(),
+        )
+        if _assessment(row) == cleaned:
             return
         conn.execute(
             """UPDATE assessments SET topic = ?, level = ?, evidence = ?,
                revision = revision + 1 WHERE id = ?""",
-            (assessment.topic, assessment.level, assessment.evidence, row["id"]),
+            (cleaned.topic, cleaned.level, cleaned.evidence, row["id"]),
         )
-        if row["topic"] != assessment.topic:
+        if row["topic"] != cleaned.topic:
             conn.execute("DELETE FROM vectors WHERE record_id = ?", (row["id"],))
 
     def create(self, assessment: Assessment) -> int:
@@ -169,6 +166,27 @@ class LearningStore:
         with self._write() as conn:
             self._update(conn, self._find(conn, record_id), assessment)
 
+    def upsert(
+        self, assessment: Assessment, *, record_id: int | None = None
+    ) -> tuple[int, bool]:
+        """Directly insert or update an assessment without manual confirmation.
+
+        When ``record_id`` is given, updates that exact row. Otherwise merges
+        into an existing row whose normalized topic matches, or inserts a new row.
+        Returns ``(record_id, created)``.
+        """
+        with self._write() as conn:
+            if record_id is not None:
+                row = self._find(conn, record_id)
+                self._update(conn, row, assessment)
+                return int(row["id"]), False
+            target_norm = _norm_topic(assessment.topic)
+            for row in conn.execute("SELECT * FROM assessments ORDER BY id"):
+                if _norm_topic(row["topic"]) == target_norm:
+                    self._update(conn, row, assessment)
+                    return int(row["id"]), False
+            return self._insert(conn, assessment), True
+
     def remove(self, record_id: int) -> None:
         with self._write() as conn:
             if not conn.execute(
@@ -176,72 +194,12 @@ class LearningStore:
             ).rowcount:
                 raise LearningError("学情记录已删除．请刷新列表．")
 
-    def propose(self, proposed: Assessment, *, record_id: int | None = None) -> int:
-        with self._write() as conn:
-            if record_id is None:
-                prior = (None, None, None, None)
-            else:
-                row = self._find(conn, record_id)
-                prior = (row["topic"], row["level"], row["evidence"], row["revision"])
-            return conn.execute(
-                """INSERT INTO suggestions (
-                       record_id, prior_topic, prior_level, prior_evidence, prior_revision,
-                       topic, level, evidence
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (record_id, *prior, proposed.topic, proposed.level, proposed.evidence),
-            ).lastrowid
-
-    def accept(self, suggestion_id: int) -> None:
-        with self._write() as conn:
-            suggestion = conn.execute(
-                "SELECT * FROM suggestions WHERE id = ?", (suggestion_id,)
-            ).fetchone()
-            if suggestion is None:
-                raise LearningError("建议已处理．请刷新列表．")
-            proposed = _assessment(suggestion)
-            record_id = suggestion["record_id"]
-            if record_id is None:
-                self._insert(conn, proposed)
-            else:
-                row = conn.execute(
-                    "SELECT * FROM assessments WHERE id = ?", (record_id,)
-                ).fetchone()
-                if row is None or row["revision"] != suggestion["prior_revision"]:
-                    raise LearningError(
-                        "原记录已修改或删除．请拒绝建议或直接编辑记录．"
-                    )
-                self._update(conn, row, proposed)
-            conn.execute("DELETE FROM suggestions WHERE id = ?", (suggestion_id,))
-
-    def reject(self, suggestion_id: int) -> None:
-        with self._write() as conn:
-            if not conn.execute(
-                "DELETE FROM suggestions WHERE id = ?", (suggestion_id,)
-            ).rowcount:
-                raise LearningError("建议已处理．请刷新列表．")
-
     def records(self) -> list[Record]:
         with self._lock:
             return [
                 Record(row["id"], _assessment(row))
                 for row in self._connection().execute(
                     "SELECT * FROM assessments ORDER BY id"
-                )
-            ]
-
-    def suggestions(self) -> list[Suggestion]:
-        with self._lock:
-            return [
-                Suggestion(
-                    row["id"],
-                    row["record_id"],
-                    _assessment(row, "prior_")
-                    if row["record_id"] is not None
-                    else None,
-                    _assessment(row),
-                )
-                for row in self._connection().execute(
-                    "SELECT * FROM suggestions ORDER BY id"
                 )
             ]
 
@@ -258,6 +216,16 @@ class LearningStore:
     def _check_generation(self, generation: int) -> None:
         if generation != self._index_generation:
             raise LearningError("搜索期间已重建索引．请重新搜索．")
+
+    def all_records(self, generation: int) -> list[Record]:
+        with self._lock:
+            self._check_generation(generation)
+            return [
+                Record(row["id"], _assessment(row))
+                for row in self._connection().execute(
+                    "SELECT * FROM assessments ORDER BY id"
+                )
+            ]
 
     def indexed_records(
         self, space: VectorSpace, generation: int

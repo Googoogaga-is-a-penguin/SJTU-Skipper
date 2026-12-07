@@ -17,7 +17,7 @@ from plugins.learning.embeddings import (
     EmbeddingBatch,
     EmbeddingError,
 )
-from plugins.learning.plugin import LearningPlugin
+from plugins.learning.plugin import PAGE_ID, LearningPlugin
 from plugins.settings import SettingsPlugin
 from test_agent import CallbackRuntime, StubLLMPlugin
 
@@ -27,6 +27,8 @@ def learning(tmp_path):
     sdk = CallbackRuntime()
     sdk.register_role("fixture", "teaching", "Teaching")
     sdk.register_role("fixture", "teaching_plan", "Teaching plan")
+    sdk.register_role("fixture", "note_writer", "Note writer")
+    sdk.register_role("fixture", "note_review", "Note review")
     plugin = LearningPlugin()
     runtime = build_runtime(
         load_config(data_dir=tmp_path),
@@ -75,7 +77,12 @@ def learning_settings(runtime):
     return section["blocks"]
 
 
-def test_suggestions_save_rewritten_evidence_after_confirmation(tmp_path):
+def learning_page(runtime):
+    with navigation_scope(Navigation(page=PAGE_ID, pages=[PAGE_ID])):
+        return runtime.ui.state()["page_content"][PAGE_ID]
+
+
+def test_direct_record_saves_rewritten_evidence_and_merges_topics(tmp_path):
     quote = "Me no know binary search."
     evidence = "The student does not know how binary search works."
     with learning(tmp_path) as (runtime, sdk, plugin):
@@ -85,123 +92,171 @@ def test_suggestions_save_rewritten_evidence_after_confirmation(tmp_path):
         )
         no_source = agent.create_session("No source", role="ask_instant")
         values = assessment("Binary search", evidence=evidence)
-        assert invoke(sdk, no_source, "propose_learning", **values)["isError"]
+        assert invoke(sdk, no_source, "record_learning", **values)["isError"]
         copied = {**values, "evidence": quote}
-        assert invoke(sdk, ask, "propose_learning", **copied)["isError"]
-        assert invoke(sdk, ask, "propose_learning", source_message=2, **values)[
+        assert invoke(sdk, ask, "record_learning", **copied)["isError"]
+        assert invoke(sdk, ask, "record_learning", source_message=2, **values)[
             "isError"
         ]
         for invalid_level in ("unknown", "preferred"):
             invalid = {**values, "level": invalid_level}
-            assert invoke(sdk, ask, "propose_learning", **invalid)["isError"]
+            assert invoke(sdk, ask, "record_learning", **invalid)["isError"]
             assert not runtime.ui.dispatch_action("learning.save", invalid).ok
-        for index in range(12):
-            result = invoke(
-                sdk, ask, "propose_learning", **{**values, "topic": f"Topic {index}"}
-            )
-            assert not result.get("isError")
-        rejected_id, accepted_id = [
-            suggestion.id for suggestion in plugin.store.suggestions()[:2]
-        ]
-        assert len(plugin.store.suggestions()) == 12
-        assert search(sdk, ask, "Binary search") == []
-        assert runtime.ui.dispatch_action("learning.reject", {"id": rejected_id}).ok
 
-    with learning(tmp_path) as (runtime, sdk, plugin):
-        suggestions = plugin.store.suggestions()
-        assert rejected_id not in {suggestion.id for suggestion in suggestions}
-        assert accepted_id in {suggestion.id for suggestion in suggestions}
-        shown = next(
-            block
-            for block in learning_settings(runtime)
-            if block.get("id") == "learning.suggestions"
-        )
-        shown_text = shown["items"][0]["blocks"][0]["text"]
-        assert evidence in shown_text
-        assert quote not in shown_text
-        assert "不了解" in shown_text
-        payload = {"id": accepted_id}
-        assert runtime.ui.dispatch_action("learning.accept", payload).ok
-        assert not runtime.ui.dispatch_action("learning.accept", payload).ok
-        (record,) = plugin.store.records()
-        assert record.assessment.topic == "Topic 1"
-        assert record.assessment.level == "unfamiliar"
-        assert record.assessment.evidence == evidence
+        created = invoke(sdk, ask, "record_learning", **values)
+        assert not created.get("isError"), created
+        assert created["details"]["created"] is True
+        first_id = created["details"]["record_id"]
 
+        # Immediate recall via LLM-written keywords without any embedding endpoint
+        found = search(sdk, ask, "二分查找与折半搜索", keywords=["binary", "二分"])
+        assert len(found) == 1
+        assert found[0]["id"] == first_id
+        assert found[0]["topic"] == "Binary search"
+        assert found[0]["level"] == "unfamiliar"
 
-def test_suggestion_cannot_overwrite_changed_or_deleted_record(tmp_path):
-    quote = "I can use this method without help."
-    with learning(tmp_path) as (runtime, sdk, plugin):
-        agent = runtime.services.require("agent")
-        messages = []
-        teaching = agent.create_session(
-            "Teaching", role="teaching", student_source=lambda: tuple(messages)
-        )
-        plan = agent.create_session("Plan", role="teaching_plan")
-        evidence = "The student can apply the method independently."
-        proposed = assessment("Binary search", level="proficient", evidence=evidence)
-        assert invoke(sdk, teaching, "propose_learning", **proposed)["isError"]
-        messages.append(quote)
-        messages.append("Move on to the next topic.")
-        with pytest.raises(KeyError, match="not declared"):
-            invoke(sdk, plan, "propose_learning", **proposed)
-        assert runtime.ui.dispatch_action(
-            "learning.save", assessment("Binary search")
-        ).ok
-        (record,) = plugin.store.records()
-        result = invoke(
+        # Case-insensitive normalized topic merge when id is omitted
+        merged = invoke(
             sdk,
-            teaching,
-            "propose_learning",
-            id=record.id,
-            source_message=2,
-            **proposed,
+            ask,
+            "record_learning",
+            topic="  binary   search ",
+            level="proficient",
+            evidence="The student can implement binary search independently.",
         )
-        suggestion_id = result["details"]["suggestion_id"]
-        (suggestion,) = plugin.store.suggestions()
-        assert suggestion.prior == record.assessment
+        assert not merged.get("isError")
+        assert merged["details"]["created"] is False
+        assert merged["details"]["record_id"] == first_id
+        (record,) = plugin.store.records()
+        assert record.id == first_id
+        assert record.assessment.level == "proficient"
+
+    # Persisted across restart and editable on dedicated learning:main page
+    with learning(tmp_path) as (runtime, sdk, plugin):
+        opened = runtime.ui.dispatch_action("learning.open_page")
+        assert opened.ok and opened.open_page == PAGE_ID
+        blocks = learning_page(runtime)
+        cards = next(block for block in blocks if block.get("id") == "learning.records")
+        assert len(cards["items"]) == 1
+        assert "能独立运用" in cards["items"][0]["title"]
+        assert not any(
+            block.get("id") == "learning.suggestions" for block in learning_settings(runtime)
+        )
+
+        # Inline edit via UI action
         assert runtime.ui.dispatch_action(
             "learning.save",
             {
-                **assessment("Binary search", level="understand"),
-                "id": str(record.id),
+                "id": str(first_id),
+                "topic": "Binary search (二分查找)",
+                "level": "understand",
+                "evidence": "The student follows the invariant proof step by step.",
             },
         ).ok
-        assert not runtime.ui.dispatch_action(
-            "learning.accept", {"id": suggestion_id}
-        ).ok
-        (before_remove,) = plugin.store.records()
-        assert before_remove.assessment.level == "understand"
-        assert runtime.ui.dispatch_action("learning.remove", {"id": record.id}).ok
-        assert runtime.ui.dispatch_action(
-            "learning.save", assessment("Binary search")
-        ).ok
-        assert not runtime.ui.dispatch_action(
-            "learning.accept", {"id": suggestion_id}
-        ).ok
-        assert len(plugin.store.suggestions()) == 1
-        (replacement,) = plugin.store.records()
-        assert replacement.id != record.id
-        assert replacement.assessment.level == "unfamiliar"
-        assert runtime.ui.dispatch_action("learning.reject", {"id": suggestion_id}).ok
-        result = invoke(
+        (edited,) = plugin.store.records()
+        assert edited.assessment.topic == "Binary search (二分查找)"
+        assert edited.assessment.level == "understand"
+
+        # Service facade direct write & search
+        svc = runtime.services.require("learning")
+        svc_saved = svc.record(
+            "Cauchy-Schwarz inequality (柯西不等式)",
+            "proficient",
+            "The student proved the inner-product inequality independently.",
+        )
+        assert svc_saved["created"] is True
+        hits = svc.search("柯西不等式", keywords=["Cauchy", "柯西"])
+        assert hits[0]["topic"] == "Cauchy-Schwarz inequality (柯西不等式)"
+
+        assert runtime.ui.dispatch_action("learning.remove", {"id": first_id}).ok
+        assert len(plugin.store.records()) == 1
+
+
+def test_role_permissions_and_note_extensions(tmp_path):
+    with learning(tmp_path) as (runtime, sdk, _plugin):
+        agent = runtime.services.require("agent")
+        plan = agent.create_session("Plan", role="teaching_plan")
+        writer = agent.create_session("Writer", role="note_writer")
+        reviewer = agent.create_session("Reviewer", role="note_review")
+        teaching = agent.create_session(
+            "Teaching",
+            role="teaching",
+            student_source=lambda: ("I already mastered integration by parts.",),
+        )
+
+        for session in (plan, writer, reviewer):
+            with pytest.raises(KeyError, match="not declared"):
+                invoke(
+                    sdk,
+                    session,
+                    "record_learning",
+                    **assessment("Integration by parts"),
+                )
+            assert search(sdk, session, "integration", keywords=["integration"]) == []
+
+        saved = invoke(
             sdk,
             teaching,
-            "propose_learning",
-            id=replacement.id,
-            source_message=2,
-            **proposed,
+            "record_learning",
+            topic="Integration by parts (分部积分)",
+            level="proficient",
+            evidence="The student can apply integration by parts fluently.",
         )
-        update_id = result["details"]["suggestion_id"]
-        assert runtime.ui.dispatch_action("learning.accept", {"id": update_id}).ok
-        (updated,) = plugin.store.records()
-        assert updated.id == replacement.id
-        assert updated.assessment.level == "proficient"
-        assert updated.assessment.evidence == evidence
-        assert plugin.store.suggestions() == []
+        assert not saved.get("isError")
+
+        writer_hits = search(sdk, writer, "求不定积分的方法", keywords=["分部积分", "parts"])
+        reviewer_hits = search(
+            sdk, reviewer, "integration techniques", keywords=["integration by parts"]
+        )
+        assert writer_hits[0]["level"] == "proficient"
+        assert reviewer_hits[0]["id"] == writer_hits[0]["id"]
+
+        writer_prompts = sdk.sessions[writer.id]["extensions"]["prompts"]
+        reviewer_prompts = sdk.sessions[reviewer.id]["extensions"]["prompts"]
+        assert any("proficient" in p and "略去" in p for p in writer_prompts)
+        assert any("proficient" in p and "豁免" in p for p in reviewer_prompts)
 
 
-def test_search_ranks_confirmed_records_and_reuses_index(tmp_path, monkeypatch):
+def test_substring_fuzzy_search_without_embedding_or_tokenizer(tmp_path):
+    with learning(tmp_path) as (runtime, sdk, _plugin):
+        svc = runtime.services.require("learning")
+        svc.record(
+            " Dominated convergence theorem (控制收敛定理) ",
+            "unfamiliar",
+            "The student has not studied Lebesgue integral limit interchange.",
+        )
+        svc.record(
+            "Uniform convergence (一致收敛)",
+            "proficient",
+            "The student independently constructs supremum norm bounds.",
+        )
+        writer = runtime.services.require("agent").create_session(
+            "Writer", role="note_writer"
+        )
+        # Pure substring matches without word segmentation
+        res = search(
+            sdk,
+            writer,
+            "极限与积分交换顺序",
+            keywords=["控制收敛", "Lebesgue", "dominated"],
+        )
+        assert len(res) == 1
+        assert "控制收敛定理" in res[0]["topic"]
+
+        # Unmatched substring returns empty list cleanly without EmbeddingError
+        assert search(sdk, writer, "拉格朗日乘数法", keywords=["Lagrange", "乘数"]) == []
+
+        # UI search works without embedding configuration
+        ui_res = runtime.ui.dispatch_action(
+            "learning.search", {"query": "一致收敛", "keywords": "supremum"}
+        )
+        assert ui_res.ok
+        assert "一致收敛" in ui_res.data["blocks"][0]["text"]
+
+
+def test_hybrid_search_combines_vectors_and_keywords_and_reuses_index(
+    tmp_path, monkeypatch
+):
     calls = []
     texts = {
         "semantic query": [1.0, 0.0],
@@ -221,21 +276,27 @@ def test_search_ranks_confirmed_records_and_reuses_index(tmp_path, monkeypatch):
         monkeypatch.setattr(plugin._encoder, "embed", embed)
         configure(runtime)
         agent = runtime.services.require("agent")
-        quote = "I cannot use this method yet."
         ask = agent.create_session(
-            "Ask", role="ask_instant", student_source=lambda: [quote]
+            "Ask", role="ask_instant", student_source=lambda: ["I do not know it."]
         )
-        for topic in ("分部积分", "二分查找", "二分查找"):
-            assert runtime.ui.dispatch_action("learning.save", assessment(topic)).ok
-        pending = invoke(
-            sdk,
-            ask,
-            "propose_learning",
-            **assessment(
-                "Pending topic", evidence="The student cannot apply the method yet."
-            ),
+        id1 = plugin.store.create(
+            plugin.store._assessment_cls("分部积分")
+            if hasattr(plugin.store, "_assessment_cls")
+            else __import__("plugins.learning.store", fromlist=["Assessment"]).Assessment(
+                "分部积分",
+                __import__("plugins.learning.store", fromlist=["Level"]).Level.UNFAMILIAR,
+                "I do not know this method.",
+            )
         )
-        assert not pending.get("isError")
+        from plugins.learning.store import Assessment, Level
+
+        id2 = plugin.store.create(
+            Assessment("二分查找", Level.UNFAMILIAR, "I do not know this method.")
+        )
+        id3 = plugin.store.create(
+            Assessment("二分查找", Level.UNFAMILIAR, "I do not know this method.")
+        )
+        assert id1 < id2 < id3
         learning_settings(runtime)
         assert calls == []
         assert invoke(sdk, ask, "learning_search", query="semantic query", limit=0)[
@@ -246,6 +307,11 @@ def test_search_ranks_confirmed_records_and_reuses_index(tmp_path, monkeypatch):
         assert first["topic"] == second["topic"] == "二分查找"
         assert first["id"] < second["id"]
         assert calls == [["semantic query"], ["分部积分", "二分查找", "二分查找"]]
+
+        # Hybrid boost: passing keyword "分部" boosts "分部积分" even when dense favors "二分查找"
+        calls.clear()
+        hybrid = search(sdk, ask, "semantic query", keywords=["分部"], limit=2)
+        assert hybrid[0]["topic"] == "分部积分"
 
     with learning(tmp_path) as (runtime, sdk, plugin):
         monkeypatch.setattr(plugin._encoder, "embed", embed)
@@ -332,7 +398,9 @@ def test_search_reindexes_when_vector_space_changes(tmp_path, monkeypatch):
             ]
 
 
-def test_search_failure_does_not_prevent_accept_or_edit(tmp_path, monkeypatch):
+def test_broken_configured_embedding_falls_back_when_keywords_given_and_never_blocks_edit(
+    tmp_path, monkeypatch
+):
     def broken(_config, _texts):
         raise EmbeddingError("向量端点无法访问．")
 
@@ -343,27 +411,29 @@ def test_search_failure_does_not_prevent_accept_or_edit(tmp_path, monkeypatch):
         ask = agent.create_session(
             "Ask", role="ask_instant", student_source=lambda: [quote]
         )
-        proposed = invoke(
+        saved = invoke(
             sdk,
             ask,
-            "propose_learning",
+            "record_learning",
             **assessment(
                 "Fourier series",
                 level="understand",
                 evidence="The student can follow the Fourier series derivation.",
             ),
         )
-        assert search(sdk, ask, "query") == []
-        assert runtime.ui.dispatch_action(
-            "learning.accept", {"id": proposed["details"]["suggestion_id"]}
-        ).ok
-        missing = runtime.ui.dispatch_action("learning.search", {"query": "query"})
-        assert not missing.ok and "端点地址和模型 ID" in missing.message
+        assert not saved.get("isError")
+        # Without configured endpoint, pure substring search works seamlessly
+        assert len(search(sdk, ask, "Fourier", keywords=["Fourier"])) == 1
+
+        # With broken configured endpoint: pure query without keywords surfaces error,
+        # while LLM call with keywords gracefully falls back to substring fuzzy match
         configure(runtime)
         failed = runtime.ui.dispatch_action("learning.search", {"query": "query"})
         assert not failed.ok and failed.message == "向量端点无法访问．"
-        assert "blocks" not in failed.data
         assert invoke(sdk, ask, "learning_search", query="query")["isError"]
+        fallback = search(sdk, ask, "Fourier", keywords=["Fourier"])
+        assert len(fallback) == 1 and fallback[0]["topic"] == "Fourier series"
+
         (record,) = plugin.store.records()
         assert runtime.ui.dispatch_action(
             "learning.save",

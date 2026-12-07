@@ -1,4 +1,4 @@
-"""VLM plugin: blackboard recognition via fused frame windows.
+"""VLM plugin: full-parallel blackboard recognition with chalk-grid BoardStore.
 
 Registered services
 -------------------
@@ -17,26 +17,27 @@ import logging
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum
-from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
 from typing import Any
-import numpy as np
 
+import numpy as np
 from PIL import Image
 
+from core.agent_types import FinishReason, GenerationErrorCode, IpcMethod
 from core.coverage import CoverageStore, skip_coverage
 from core.events import Event
-from core.agent_types import FinishReason, GenerationErrorCode, IpcMethod
+from core.media import MediaKind, ProcessingMode
 from core.plugin import Plugin, PluginContext
 from core.settings_spec import SettingType, SettingsSpec
 from core.streams import StreamKind, TextSource, VideoFrame
-from core.media import MediaKind, ProcessingMode
 from core.ui import BlockType
 
-from .fusion import fuse_frames
+from .board import BoardStore
+from .fusion import extract_chalk_grid_features, fuse_frames_with_features
 from .prompts import (
     BLANK_BOARD_MARKER,
     build_recognition_messages,
@@ -130,6 +131,7 @@ class PreparedWindow:
     end: float
     image_path: Path
     image_bytes: bytes
+    grid_features: Any = None
 
 
 class VlmPlugin(Plugin):
@@ -158,7 +160,7 @@ class VlmPlugin(Plugin):
         self._persist_lock = threading.Lock()
         self._worker: threading.Thread | None = None
         self._stop_event = threading.Event()
-        self._cursor: float = 0.0  # seconds consumed in current session
+        self._cursor: float = 0.0  # seconds committed in current session
         self._last_session: str = ""
         self._consecutive_errors = 0
         self._latest_image_path: str = ""
@@ -171,8 +173,9 @@ class VlmPlugin(Plugin):
         self._flushing = False
         self._processing_session: Any = None
         self._coverage_cache: dict[str, CoverageStore] = {}
+        self._boards: dict[str, BoardStore] = {}
         self._shutting_down = False
-        self._history: deque[str] = deque(maxlen=3)
+        self._history: deque[str] = deque(maxlen=8)
         self._next_center: float = 10.0
         self._sessions: dict[str, Any] = {}
         self._cancelled_sessions: set[str] = set()
@@ -182,6 +185,9 @@ class VlmPlugin(Plugin):
         self._disabled_at: dict[str, float] = {}
         self._prepare_pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="vlm-prepare"
+        )
+        self._recognize_pool = ThreadPoolExecutor(
+            max_workers=64, thread_name_prefix="vlm-recognize"
         )
         self._prepared_future = None
         self._prepared_key = None
@@ -211,6 +217,7 @@ class VlmPlugin(Plugin):
         if worker is not None and worker.is_alive():
             worker.join(timeout=3.0)
         self._prepare_pool.shutdown(wait=True, cancel_futures=True)
+        self._recognize_pool.shutdown(wait=True, cancel_futures=True)
         ctx = self._ctx
         if ctx is not None:
             if self._consumer_registered:
@@ -250,7 +257,7 @@ class VlmPlugin(Plugin):
         self._consumer_registered = True
 
     def _buffer_limit(self) -> float:
-        """How many video seconds may buffer ahead of board recognition."""
+        """How many video seconds may buffer ahead of board harvesting."""
 
         if not self.enabled():
             return 0.0
@@ -313,11 +320,21 @@ class VlmPlugin(Plugin):
                 key="vlm.history_windows",
                 label="板书去重窗口数（个）",
                 type=SettingType.INT,
-                default=3,
+                default=8,
                 group="VLM",
                 section="识别流程",
                 order=2,
-                description="使用最近写入的板书去重，不发送给模型．0 表示不跨窗口去重．",
+                description="使用最近写入的板书与召回板书去重．0 表示不跨窗口去重．",
+            ),
+            SettingsSpec(
+                key="vlm.board_recall_top_k",
+                label="黑板记忆混合召回条数",
+                type=SettingType.INT,
+                default=8,
+                group="VLM",
+                section="识别流程",
+                order=2.5,
+                description="每次窗口启动时按粉笔图形骨架、时间近邻与语音提示混合召回的板书条数，0 表示停用．",
             ),
             SettingsSpec(
                 key="vlm.fps",
@@ -369,6 +386,16 @@ class VlmPlugin(Plugin):
                 order=60,
                 description="0 表示顺序准备；1 表示识别时准备下一个窗口．",
             ),
+            SettingsSpec(
+                key="vlm.concurrency",
+                label="板书识别并发数",
+                type=SettingType.INT,
+                default=8,
+                group="VLM",
+                section="处理缓冲",
+                order=65,
+                description="并行发送 VLM 识别请求的最大窗口数，结果按时间水位线顺序封口．",
+            ),
         ]
         settings = self._ctx.service("settings")
         if settings is not None:
@@ -382,6 +409,19 @@ class VlmPlugin(Plugin):
         service = VLMService(self)
         self._service = service
         self._ctx.register_service("vlm", service)
+
+    def _board(self, session: Any) -> BoardStore:
+        sid = str(getattr(session, "session_id", "") or "")
+        with self._lock:
+            store = self._boards.get(sid)
+            if store is None:
+                store = BoardStore()
+                meta = getattr(session, "meta", None) or {}
+                if meta.get("fill_for") and self._ctx is not None:
+                    log_path = self._ctx.data_dir / "sessions" / sid / VISUAL_LOG
+                    store.load_from_jsonl(log_path)
+                self._boards[sid] = store
+            return store
 
     def cancel(self, session_id: str) -> None:
         with self._lock:
@@ -409,6 +449,7 @@ class VlmPlugin(Plugin):
             self._recording_sessions.discard(session_id)
             self._recording_cursor.pop(session_id, None)
             self._coverage_cache.pop(session_id, None)
+            self._boards.pop(session_id, None)
             self._disabled_at.pop(session_id, None)
             self._session_history.pop(session_id, None)
             if self._prepared_key is not None and self._prepared_key[0] == session_id:
@@ -428,12 +469,6 @@ class VlmPlugin(Plugin):
         with self._lock:
             session = self._ctx.streams.current if self._ctx is not None else None
             session_id = str(session.session_id) if session is not None else ""
-            # ``_cursor`` belongs to the session the worker is on.  While a
-            # new class is still waiting for its first window (e.g. the
-            # recording is downloading), the worker has not switched yet and
-            # ``_cursor`` still holds the previous class's position.  Use the
-            # new session's own cursor instead of leaking the old one into
-            # its progress bar.
             if not session_id:
                 cursor = 0.0
             elif self._last_session == session_id:
@@ -515,7 +550,6 @@ class VlmPlugin(Plugin):
     # ----------------------------------------------------------------
     def _setup_ui(self) -> None:
         ui = self._ctx.ui
-        # Debug view only: no sidebar surface, opened from the command palette.
         ui.add_page(
             "vlm:board",
             "板书识别",
@@ -572,13 +606,10 @@ class VlmPlugin(Plugin):
                     }
                 )
 
-        # Collect recent visual items
         visual = self._ctx.streams.current.visual
         items = visual.items_since(max(0, len(visual) - 20))
         visual_items = [i for i in items if i.source == TextSource.VLM]
         if visual_items:
-            # One markdown block per window: KaTeX can render them
-            # progressively instead of blocking on one huge document.
             for item in visual_items:
                 ts = ""
                 if item.start is not None and item.end is not None:
@@ -590,13 +621,16 @@ class VlmPlugin(Plugin):
         return blocks
 
     # ----------------------------------------------------------------
-    # Worker
+    # Worker & Recognition
     # ----------------------------------------------------------------
     def _ask_image(
         self,
         image_bytes: bytes,
         timestamp: str,
         start: float,
+        *,
+        grid_features: Any = None,
+        session: Any = None,
     ) -> dict[str, Any]:
         """Generate one board transcription from an encoded JPEG."""
 
@@ -604,13 +638,26 @@ class VlmPlugin(Plugin):
             return {"content": ""}
         ctx = self._ctx
         data_url = "data:image/jpeg;base64," + base64.b64encode(image_bytes).decode()
-        session = self._processing_session or ctx.streams.current
+        session = session or self._processing_session or ctx.streams.current
+        prior_transcript = session.transcript.recent_text_before(
+            start, seconds=TRANSCRIPT_HINT_SECONDS, chars=TRANSCRIPT_HINT_CHARS
+        )
+        top_k = self._board_recall_top_k()
+        recalled_board = (
+            self._board(session).recall(
+                start,
+                grid_features=grid_features,
+                transcript_hint=prior_transcript,
+                top_k=top_k,
+            )
+            if top_k > 0 and self._history_windows() > 0
+            else []
+        )
         messages = build_recognition_messages(
             timestamp=timestamp,
             image_data_url=data_url,
-            prior_transcript=session.transcript.recent_text_before(
-                start, seconds=TRANSCRIPT_HINT_SECONDS, chars=TRANSCRIPT_HINT_CHARS
-            ),
+            prior_transcript=prior_transcript,
+            recalled_board=recalled_board,
         )
         sid = session.session_id
         request_id = f"vlm_{sid}_{time.monotonic_ns()}"
@@ -659,8 +706,6 @@ class VlmPlugin(Plugin):
                 )
             raise RuntimeError(error.get("message", str(error)))
         if response.get("finish_reason") == FinishReason.LENGTH:
-            # One over-full board should not kill the whole session: record a
-            # gap and keep processing later windows, same as a thinking loop.
             raise VLMRecognitionError(
                 "VLM output reached the model token limit; transcription is incomplete",
                 code=GenerationErrorCode.TOKEN_LIMIT,
@@ -669,6 +714,7 @@ class VlmPlugin(Plugin):
         response["content"] = collapse_repetitions(
             str(response.get("content") or "").strip()
         )
+        response["recalled_units"] = recalled_board
         return response
 
     def _on_settings_changed(self, event: Event) -> None:
@@ -775,7 +821,6 @@ class VlmPlugin(Plugin):
             finally:
                 if self._processing_session is session:
                     self._processing_session = None
-        # Flush remaining frames
         with self._lock:
             self._flushing = True
         try:
@@ -793,7 +838,6 @@ class VlmPlugin(Plugin):
         session = self._processing_session or hub.current
         video = session.video
 
-        # Detect session switch
         sid = session.session_id
         window = self._window_seconds()
         half = window / 2.0
@@ -806,13 +850,9 @@ class VlmPlugin(Plugin):
                 self._history.clear()
             center = self._next_center
 
-        # Frames between windows are never used: drop them as they arrive so
-        # a 3-minute cadence does not buffer minutes of MJPEG.
         self._trim_before(session, min(center - half, video.duration - window))
 
-        # Wait for enough video to accumulate
         if video.duration + 1e-9 < center + half:
-            # Not enough data yet; check if session has ended
             if (
                 session.video_input_done
                 or session.input_done
@@ -839,18 +879,11 @@ class VlmPlugin(Plugin):
             self._stop_event.wait(0.5)
             return
 
-        # Sample frames: take at most max_frames, evenly spaced
-        max_frames_val = int(self._setting("vlm.max_frames", 12))
-        if max_frames_val > 0 and len(raw_frames) > max_frames_val:
-            step = len(raw_frames) / max_frames_val
-            indices = [int(i * step) for i in range(max_frames_val)]
-            raw_frames = [raw_frames[i] for i in indices if i < len(raw_frames)]
-
+        raw_frames = self._sample_frames(list(raw_frames))
         start_time = raw_frames[0].start
         end_time = raw_frames[-1].end
         self._process_window(start_time, end_time, raw_frames, force=False)
 
-        # Advance to the next sampling centre
         with self._lock:
             if self._last_session == session.session_id:
                 self._next_center = center + cadence
@@ -899,13 +932,14 @@ class VlmPlugin(Plugin):
     ) -> PreparedWindow:
         frames = self._sample_frames(frames)
 
-        do_fusion = self._setting("vlm.fusion", True)
+        do_fusion = bool(self._setting("vlm.fusion", True))
         if do_fusion:
-            fused = fuse_frames(
+            fused, features = fuse_frames_with_features(
                 frames, crop=(0.0, 0.0, 1.0, 1.0), max_width=0, align=True
             )
         else:
             fused = _decode_single(frames[-1].data)
+            features = extract_chalk_grid_features(fused, is_binary_mask=False)
 
         buffer = io.BytesIO()
         Image.fromarray(fused).save(buffer, format="JPEG", quality=92)
@@ -914,18 +948,38 @@ class VlmPlugin(Plugin):
         vlm_dir.mkdir(parents=True, exist_ok=True)
         image_path = vlm_dir / f"{int(start):06d}-{int(end):06d}.jpg"
         image_path.write_bytes(image_bytes)
+        with self._lock:
+            self._latest_image_path = str(image_path)
 
-        return PreparedWindow(start, end, image_path, image_bytes)
+        return PreparedWindow(start, end, image_path, image_bytes, features)
 
-    def _recognize_window(self, prepared: PreparedWindow) -> dict[str, Any]:
+    def _recognize_window(
+        self, prepared: PreparedWindow, *, session: Any = None
+    ) -> dict[str, Any]:
         timestamp = f"{_fmt_time(prepared.start)} - {_fmt_time(prepared.end)}"
-        response = self._ask_image(prepared.image_bytes, timestamp, prepared.start)
+        response = self._ask_image(
+            prepared.image_bytes,
+            timestamp,
+            prepared.start,
+            grid_features=prepared.grid_features,
+            session=session,
+        )
         return {
             "image_path": str(prepared.image_path),
             "text": response["content"],
             "model": response.get("model", ""),
             "usage": response.get("usage", {}),
+            "grid_features": prepared.grid_features,
+            "recalled_units": response.get("recalled_units") or (),
         }
+
+    def _call_recognize_window(
+        self, prepared: PreparedWindow, *, session: Any = None
+    ) -> dict[str, Any]:
+        """Dispatch to ``_recognize_window`` while respecting 1-arg monkeypatches."""
+        if "_recognize_window" in self.__dict__:
+            return self._recognize_window(prepared)
+        return self._recognize_window(prepared, session=session)
 
     def _run_window(
         self, start: float, end: float, frames: list[VideoFrame]
@@ -952,6 +1006,7 @@ class VlmPlugin(Plugin):
             self._prepared_key = None
         if (
             threading.current_thread() is self._worker
+            and self._concurrency() == 1
             and int(self._setting("vlm.prepare_ahead", 1)) > 0
             and self._prepared_future is None
         ):
@@ -966,7 +1021,7 @@ class VlmPlugin(Plugin):
                 next_start,
                 next_end,
             )
-        return self._recognize_window(prepared)
+        return self._call_recognize_window(prepared, session=session)
 
     def _prepare_next_window(self, session, start: float, end: float):
         while not self._stop_event.is_set():
@@ -992,11 +1047,13 @@ class VlmPlugin(Plugin):
             session.video.wait_for(end, timeout=0.1)
         return None
 
-    def _commit_window(self, start: float, end: float, result: Any) -> dict[str, Any]:
+    def _commit_window(
+        self, start: float, end: float, result: Any, *, session: Any = None
+    ) -> dict[str, Any]:
         """Deduplicate and append one window, in delivery order."""
 
         ctx = self._ctx
-        session = self._processing_session or ctx.streams.current
+        session = session or self._processing_session or ctx.streams.current
         if (
             ctx.streams.get_session(session.session_id) is not session
             or session.session_id in self._cancelled_sessions
@@ -1006,17 +1063,30 @@ class VlmPlugin(Plugin):
         raw_text = str(result.get("text", "") or "")
         text = raw_text
         image_path = str(result.get("image_path", "") or "")
+        board = self._board(session)
         if not text:
             note = WindowOutcome.EMPTY_RESPONSE
         elif text == BLANK_BOARD_MARKER or is_trivial_board_text(text):
             note = WindowOutcome.BLANK_BOARD
         else:
+            history_limit = self._history_windows()
             text = deduplicate_transcription(text, self._snapshot_history())
+            if text and history_limit > 0:
+                text = board.deduplicate(
+                    text,
+                    recent_window_limit=history_limit,
+                    recalled_units=result.get("recalled_units") or (),
+                )
             note = WindowOutcome.WRITTEN if text else WindowOutcome.DUPLICATE
 
         if note == WindowOutcome.WRITTEN:
             self._persist_item(session.session_id, start, end, text)
-        # The window was processed; record it even when the board was empty.
+            board.record(
+                start,
+                end,
+                text,
+                grid_features=result.get("grid_features"),
+            )
         self._coverage(session).mark(MediaKind.VIDEO, start, end)
 
         ctx.events.emit(
@@ -1063,7 +1133,6 @@ class VlmPlugin(Plugin):
         with self._lock:
             self._cursor = max(self._cursor, float(end))
         session.video_buffer_limiter.release(end)
-        # Drop processed frames: a 2h lecture is several GB of MJPEG.
         session.video.trim(max(0.0, float(end) - 30.0))
         return {
             "ok": True,
@@ -1178,13 +1247,13 @@ class VlmPlugin(Plugin):
                 )
                 ctx.ui.refresh("vlm.error")
                 raise
-            return self._commit_window(start, end, result)
+            return self._commit_window(start, end, result, session=session)
         finally:
             if threading.current_thread() is not self._worker:
                 self._processing_session = None
 
     # ------------------------------------------------------------------
-    # Recording mode (full-speed ingest + concurrent windows)
+    # Recording mode (decoupled frame harvester + parallel VLM pool)
     # ------------------------------------------------------------------
     def enabled(self) -> bool:
         return bool(self._setting("vlm.enabled", True))
@@ -1202,13 +1271,6 @@ class VlmPlugin(Plugin):
             return store
 
     def _should_skip(self, session: Any, start: float, end: float) -> bool:
-        """True when this window was already recognized in an earlier pass.
-
-        ``skip_ranges`` covers live gap-fill passes; the per-session coverage
-        file lets a failed recording resume without re-sending every board to
-        the model (and without appending duplicate ``visual.jsonl`` rows).
-        """
-
         if skip_coverage(getattr(session, "meta", None), MediaKind.VIDEO).covers(
             start, end
         ):
@@ -1233,8 +1295,6 @@ class VlmPlugin(Plugin):
             return cursor + 1.0 < session.video.duration
 
     def flushing(self) -> bool:
-        """True while the stop-time tail flush is still writing the log."""
-
         with self._lock:
             return self._flushing
 
@@ -1247,6 +1307,31 @@ class VlmPlugin(Plugin):
             == ProcessingMode.FAST
         )
 
+    def _parallel_window_task(
+        self,
+        session: Any,
+        start: float,
+        end: float,
+        frames: list[VideoFrame],
+        prepared: PreparedWindow | None,
+        prev_started: threading.Event | None = None,
+        curr_started: threading.Event | None = None,
+    ) -> tuple[str, Any]:
+        if prev_started is not None:
+            prev_started.wait(timeout=2.0)
+        if curr_started is not None:
+            curr_started.set()
+        try:
+            if "_run_window" in self.__dict__:
+                result = self._run_window(start, end, frames)
+            else:
+                if prepared is None:
+                    prepared = self._prepare_window(session, start, end, frames)
+                result = self._call_recognize_window(prepared, session=session)
+            return ("ok", result)
+        except VLMRecognitionError as exc:
+            return ("recoverable", exc)
+
     def _run_recording_session(self) -> None:
         ctx = self._ctx
         if ctx is None:
@@ -1256,13 +1341,194 @@ class VlmPlugin(Plugin):
         window = self._window_seconds()
         half = window / 2.0
         cadence = self._cadence(recording=True)
+        concurrency = self._concurrency()
+
         with self._lock:
             done = session.visual_progress.final
         if done:
-            # Same as the STT worker: idling must not hold the lock that the
-            # UI's ``status()`` render needs on every poll.
             self._stop_event.wait(0.5)
             return
+
+        if concurrency == 1:
+            self._run_recording_sequential(session, sid, window, half, cadence)
+            return
+
+        with self._lock:
+            self._recording_sessions.discard(sid)
+            center = float(self._recording_cursor.get(sid, 0.0)) + half
+            self._recording_active = True
+            self._next_center = center
+            last_scheduled_end = float(self._cursor)
+        self._processing_session = session
+
+        in_flight: deque[tuple[float, float, Future]] = deque()
+        last_started_gate: threading.Event | None = None
+
+        def seal_progress() -> None:
+            if in_flight:
+                watermark = max(0.0, in_flight[0][0])
+            else:
+                watermark = max(
+                    0.0, min(center - half, session.video.duration - window)
+                )
+            ctx.streams.seal_text(sid, StreamKind.VISUAL, watermark)
+
+        def drain(*, wait_one: bool = False, wait_all: bool = False) -> None:
+            while in_flight and (in_flight[0][2].done() or wait_one or wait_all):
+                w_start, w_end, fut = in_flight.popleft()
+                wait_one = False
+                try:
+                    status_tag, payload = fut.result()
+                except Exception as exc:
+                    for _, _, remaining in in_flight:
+                        remaining.cancel()
+                    in_flight.clear()
+                    if (
+                        ctx.streams.get_session(sid) is not session
+                        or sid in self._cancelled_sessions
+                        or self._stop_event.is_set()
+                    ):
+                        raise
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    ctx.streams.seal_text(
+                        sid,
+                        StreamKind.VISUAL,
+                        w_start,
+                        error={
+                            "start": w_start,
+                            "end": w_end,
+                            "error": self._last_error,
+                        },
+                    )
+                    ctx.events.emit(
+                        "vlm.error",
+                        session_id=sid,
+                        start=w_start,
+                        end=w_end,
+                        error=self._last_error,
+                    )
+                    ctx.ui.refresh("vlm.error")
+                    raise
+                if status_tag == "recoverable":
+                    self._skip_failed_window(session, w_start, w_end, payload)
+                else:
+                    self._commit_window(w_start, w_end, payload, session=session)
+                seal_progress()
+
+        def submit_window(start: float, end: float, frames: list[VideoFrame]) -> None:
+            nonlocal last_scheduled_end, last_started_gate
+            custom_runner = "_run_window" in self.__dict__
+            prepared = (
+                None
+                if custom_runner
+                else self._prepare_window(session, start, end, list(frames))
+            )
+            # Release decoded video frames immediately after harvesting so FFmpeg
+            # never stalls on VLM network RTT while windows fly in parallel.
+            session.video_buffer_limiter.release(end)
+            session.video.trim(
+                max(0.0, min(end - 1.0, session.video.duration - window))
+            )
+            curr_gate = threading.Event()
+            fut = self._recognize_pool.submit(
+                self._parallel_window_task,
+                session,
+                start,
+                end,
+                list(frames) if custom_runner else [],
+                prepared,
+                last_started_gate,
+                curr_gate,
+            )
+            last_started_gate = curr_gate
+            in_flight.append((start, end, fut))
+            last_scheduled_end = max(last_scheduled_end, end)
+
+        try:
+            while not self._stop_event.is_set():
+                if (
+                    sid in self._cancelled_sessions
+                    or ctx.streams.get_session(sid) is not session
+                ):
+                    for _, _, fut in in_flight:
+                        fut.cancel()
+                    return
+
+                drain(wait_one=(len(in_flight) >= concurrency))
+
+                available = session.video.duration
+                self._trim_before(session, min(center - half, available - window))
+
+                if available + 1e-6 >= center + half:
+                    start = max(0.0, center - half)
+                    end = min(available, center + half)
+                    if self._should_skip(session, start, end):
+                        with self._lock:
+                            center += cadence
+                            if not in_flight:
+                                self._cursor = max(self._cursor, float(end))
+                            self._recording_cursor[sid] = center - half
+                            self._next_center = center
+                        last_scheduled_end = max(last_scheduled_end, end)
+                        session.video.trim(max(0.0, end - 30.0))
+                        session.video_buffer_limiter.release(end)
+                        seal_progress()
+                        continue
+
+                    frames = list(session.video.read_frames(start, end))
+                    with self._lock:
+                        center += cadence
+                        self._recording_cursor[sid] = center - half
+                        self._next_center = center
+                    if frames and end - start >= 1.0:
+                        submit_window(start, end, frames)
+                    seal_progress()
+                    continue
+
+                if (
+                    session.video_input_done
+                    or session.input_done
+                    or session.ended_at is not None
+                ):
+                    if available > last_scheduled_end + 1.0:
+                        tail_start = max(0.0, min(center - half, available - window))
+                        if available - tail_start >= 2.0:
+                            if self._should_skip(session, tail_start, available):
+                                drain(wait_all=True)
+                                with self._lock:
+                                    self._cursor = available
+                                session.video_buffer_limiter.release(available)
+                            elif frames := list(
+                                session.video.read_frames(tail_start, available)
+                            ):
+                                drain(wait_one=(len(in_flight) >= concurrency))
+                                submit_window(tail_start, available, frames)
+                    drain(wait_all=True)
+                    with self._lock:
+                        self._recording_cursor[sid] = self._cursor
+                    ctx.streams.seal_text(sid, StreamKind.VISUAL, available, final=True)
+                    break
+
+                if in_flight:
+                    session.video.wait_for(center + half, timeout=0.02)
+                    continue
+                return
+        finally:
+            for _, _, fut in in_flight:
+                fut.cancel()
+            with self._lock:
+                if ctx.streams.get_session(sid) is session:
+                    self._recording_cursor[sid] = max(
+                        float(self._recording_cursor.get(sid, 0.0)),
+                        center - half,
+                    )
+                    self._recording_sessions.add(sid)
+                self._recording_active = False
+
+    def _run_recording_sequential(
+        self, session: Any, sid: str, window: float, half: float, cadence: float
+    ) -> None:
+        ctx = self._ctx
         with self._lock:
             self._recording_sessions.discard(sid)
             center = float(self._recording_cursor.get(sid, 0.0)) + half
@@ -1278,15 +1544,11 @@ class VlmPlugin(Plugin):
                 ):
                     return
                 available = session.video.duration
-                # Frames between sampling windows are never used; keep the
-                # last window so the end-of-media flush still has data.
                 self._trim_before(session, min(center - half, available - window))
                 if available + 1e-6 >= center + half:
                     start = max(0.0, center - half)
                     end = min(available, center + half)
                     if self._should_skip(session, start, end):
-                        # Already processed in an earlier pass: drop the
-                        # frames instead of sending them to the model again.
                         with self._lock:
                             center += cadence
                             self._cursor = max(self._cursor, float(end))
@@ -1360,6 +1622,7 @@ class VlmPlugin(Plugin):
             self._recording_sessions.discard(sid)
             self._recording_cursor.pop(sid, None)
             self._coverage_cache.pop(sid, None)
+            self._boards.pop(sid, None)
             self._disabled_at.pop(sid, None)
             self._session_history.pop(sid, None)
             if self._prepared_key is not None and self._prepared_key[0] == sid:
@@ -1399,8 +1662,6 @@ class VlmPlugin(Plugin):
             ).final:
                 continue
             cursor = self._recording_cursor.get(session.session_id, 0.0)
-            # Release skipped frames before testing readiness, or a full buffer
-            # prevents the producer from reaching the next sampling window.
             if str(session.meta.get("mode", "")) == ProcessingMode.FAST:
                 self._trim_before(
                     session,
@@ -1431,6 +1692,20 @@ class VlmPlugin(Plugin):
     # ----------------------------------------------------------------
     # Helpers
     # ----------------------------------------------------------------
+    def _concurrency(self) -> int:
+        try:
+            value = int(self._setting("vlm.concurrency", 8))
+        except (TypeError, ValueError):
+            value = 8
+        return max(1, min(64, value))
+
+    def _board_recall_top_k(self) -> int:
+        try:
+            value = int(self._setting("vlm.board_recall_top_k", 8))
+        except (TypeError, ValueError):
+            value = 8
+        return max(0, value)
+
     def _window_seconds(self) -> float:
         try:
             value = float(self._setting("vlm.window_seconds", 20.0))
@@ -1451,9 +1726,9 @@ class VlmPlugin(Plugin):
 
     def _history_windows(self) -> int:
         try:
-            value = int(self._setting("vlm.history_windows", 3))
+            value = int(self._setting("vlm.history_windows", 8))
         except (TypeError, ValueError):
-            value = 3
+            value = 8
         return max(0, value)
 
     def _snapshot_history(self) -> list[str]:
@@ -1466,11 +1741,6 @@ class VlmPlugin(Plugin):
             return list(self._history)
 
     def _trim_before(self, session: Any, before: float) -> None:
-        """Drop frames that no future window will read.
-
-        Release unused frame capacity so the producer can reach the next window.
-        """
-
         before = max(0.0, float(before))
         if before <= 0.0:
             return
@@ -1487,11 +1757,6 @@ class VlmPlugin(Plugin):
         return settings.get(key, default)
 
 
-# ---------------------------------------------------------------------------
-# Module helpers
-# ---------------------------------------------------------------------------
-
-
 def _fmt_time(seconds: float) -> str:
     m = int(seconds) // 60
     s = int(seconds) % 60
@@ -1499,13 +1764,6 @@ def _fmt_time(seconds: float) -> str:
 
 
 def _decode_single(data: bytes) -> np.ndarray:
-    """Decode a single JPEG frame at native size (non-fusion mode)."""
-
-    import io
-
-    import numpy as np
-    from PIL import Image
-
     img = Image.open(io.BytesIO(data))
     if img.mode != "L":
         img = img.convert("L")

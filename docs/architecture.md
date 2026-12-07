@@ -86,15 +86,15 @@ agent / llm -> JSON Lines IPC -> Bun / OMP SDK
 - 输入失败后仍完成已接收音频的尾段转写；失败状态不因此改为成功．服务端等待尾段结果时继续响应 WebSocket Ping．
 - 禁用 STT 时只推进逻辑音频时间，不保留 PCM 或插入静音．
 
-`google` 使用 Google Cloud Speech-to-Text v2 REST `recognize`，只做批量窗口，没有临时文字．窗口取 `stt.window_seconds` 并受服务商上限约束（v2 为 55 秒），输入结束后处理尾段；模型与区域不匹配时先尝试区域端点，再降级到 `long` 模型．OAuth 凭据支持服务账号 JSON、authorized_user JSON 与 ADC．
+`google` 使用 Google Cloud Speech-to-Text v2 REST `recognize`，只做批量窗口，没有临时文字．窗口取 `stt.window_seconds` 并受服务商上限约束（v2 为 55 秒），按 `stt.concurrency`（默认 16）并行发送批量窗口并按时间水位线顺序封口，输入结束后处理尾段；模型与区域不匹配时先尝试区域端点，再降级到 `long` 模型．OAuth 凭据支持服务账号 JSON、authorized_user JSON 与 ADC．
 
 `stt.server_url` 默认 `http://127.0.0.1:8766`，可由 `STT_SERVER_URL` 初始化．语言通过 `stt.language` 配置．直播与离线转写均使用当前会话的课程名，生成一句课程说明．课程名为空或超过 80 个字符时不发送提示．Google 相关设置位于 `stt.google.*`，凭据文件可用 `GOOGLE_APPLICATION_CREDENTIALS` 初始化．
 
 ### 板书识别
 
-`vlm` 按采样窗口读取视频帧，通过 `picture_parser` 融合图像，再由 `board_recognition` 角色识别．请求按窗口顺序执行，`vlm.prepare_ahead` 控制图像预处理是否提前执行．等待下一窗口期间也释放不再需要的帧，使读取能在媒体缓冲限制内继续，保留末尾一个窗口供结束时处理．
+`vlm` 采用解耦帧收割与全并行识别架构：收割器按采样窗口切片并执行多帧配准融合，提取 4×3 重叠网格的光照无关粉笔骨架方向梯度特征后立即释放视频帧缓冲，使 `FFmpegSource` 不受视觉模型网络延迟阻塞；识别请求在 `vlm.concurrency`（默认 8）线程池内并行执行，完成结果经水位线封口器严格按时间顺序写入 `visual.jsonl` 与文字流．
 
-板书识别接收采样时间和融合图．如果已有前文转写，板书识别最多取采样前 60 秒内的 500 个字符辅助辨认符号，不等待转写．程序用 `vlm.history_windows` 指定的历史窗口去重，再保存板书文本和采样覆盖区间．
+每个会话维护线程安全的 `BoardStore` 黑板记忆库．每次窗口启动时按粉笔骨架图形局部匹配、时间近邻与非阻塞前文转写提示执行三路混合 RRF 召回（`vlm.board_recall_top_k`，默认 8 窗口），将已记录板书注入提示词引导增量输出（无新增时复用 `【黑板暂无板书】`），并在封口阶段按归一化公式与 `vlm.history_windows`（默认 8 窗口）二次去重．前文转写最多取采样前 60 秒内的 500 个字符辅助辨认符号，绝不等待 STT．
 
 板书识别服务临时故障时，应用记录未识别区间并继续处理．已覆盖的录播尾段不再识别．补录成功后，完整笔记不再将该区间视为缺口．
 
@@ -167,9 +167,14 @@ Python 与 Bun 使用带请求 ID 的 JSON Lines 通信．stdout 传 IPC 消息�
 
 ## 交互式教学
 
-教学对话优先使用课次的转写和板书，没有识别记录时使用已发布的知识笔记．教案单独生成，审阅通过后才发布．
+交互式教学执行严格的三级前置门禁，不做原始转写回退：必须先有已发布的完整知识笔记 `note_knowledge.md` 才能生成教案；必须先有经 `teaching_review` 审阅通过的结构化教案 `plan.json`（同步渲染可读 `plan.md`）才能进入教学对话与探索．
 
-分步练习经审阅后保存到教学对话．练习进度与已显示的题目一同保存，重启后可继续．可暂停练习、主动检查前置知识或请求提示与解答．
+教案提取本课次的全部核心定义、引理与定理，按先修依赖组织为统一的纯苏格拉底三阶段自主探索单元：
+1. `motivation`（动机探索）：给出具体问题情景或朴素方法失效反例，引导学生自己发现问题症结并提出需要怎样的新概念或新条件；
+2. `formulation`（命题猜想与表述）：在隐藏标准命题的前提下引导学生用数学语言自主猜想并补全全部必要前提；
+3. `proof`（自主推导与证明）：引导学生分步完成核心证明．
+
+学生作答先由零工具隔离的 `teaching_assess` 输出结构化 JSON 评阅结论；导师 `teaching` 在物理隔离未达阶段答案与标准证明的前提下，仅用极小反例、退化边界或聚焦反问启发学生，并在单元完成或前置检查后通过 `LearningService` 自动直写更新学情．自由问答模式同样支持调用 `learning_search` 与 `record_learning`．
 
 ## UI 与文稿阅读
 
@@ -222,11 +227,16 @@ HTTP 和 WebSocket 共用 `auth.json` 登录保护．登录页允许未登录访
 | `sessions/<sid>/notes/instant_note_{knowledge,gossip,notice}.md` | 片段预览                                           |
 | `conversations/<id>/`                                            | 教学对话、消息和已发布的教案                       |
 | `preference/preferences.sqlite3`                                 | 偏好与待确认建议                                   |
-| `learning/assessments.sqlite3`                                   | 学情、待确认建议与可重建的向量索引                 |
+| `learning/assessments.sqlite3`                                   | 直接生效的学情记录与可选重建的向量索引             |
 | `llm-usage/`                                                     | 按课次保存词元用量与费用估算，每课次一个 JSON 文件 |
 
 媒体流保存在内存，文本日志与覆盖记录供补录和笔记生成使用．退出时先停止输入，再取消分析和笔记任务，关闭 SDK 会话与 Bun 子进程，最后停止时钟和事件总线．
 
-同一数据目录的登录账号共用偏好和学情．学情检索使用单独配置的 OpenAI 兼容向量端点．更换端点或模型后，检索按需生成向量，保留已确认学情．
+同一数据目录的登录账号共用偏好和学情．`learning_search` 采用可选向量相似度与调用方自拟中英文关键词直接子串模糊匹配（无分词器）的混合检索，未配置向量端点时独立工作．`record_learning` 与教学状态机直接写入合并学情，无需手动审批，用户可在独立的 `learning:main` 学情档案页随时新增、编辑或删除．`note_writer` 与 `note_review` 配对接入 `learning_search`，自动从简略写 `proficient` 常规前置推导并在审阅中予以豁免．
 
-学情用英文知识点名称建立索引，Agent 用英文查询．判断依据只保存转写后的内容．
+## 笔记质量评测（Skipper-NoteBench）
+
+`benchmarks/notebench/` 提供三层解耦的笔记水平评测基准：
+- `L0` 确定性静态门禁：联合 `document_stc` 词表规则、LaTeX 定界符配对、`{+…+}` 与 `::: fill` / `::: extra` 非嵌套校验、课外补充范围限制与脚注双射检查；
+- `L1` 原子知识点（AKU）核查裁判：逐项核验核心命题覆盖率、必要前提完整度、ASR/板书纠错率、反向零幻觉忠实度、通知路由准确度及学情自适应详略；
+- `L2` 正反换位对抗裁判：对候选笔记与基线执行 `(A, B)` 与 `(B, A)` 双次换位盲评以消除位置偏置，比较逻辑重组度、跨段符号一致性与表达精炼度．

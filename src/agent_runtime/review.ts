@@ -63,9 +63,51 @@ interface ReviewOperation {
   done: Promise<void>;
   delivery?: ReviewDelivery;
 }
+
+function extractTrailingBalancedJson(text: string): string | undefined {
+  const end = text.lastIndexOf("}");
+  if (end < 0) return undefined;
+  let cursor = text.indexOf("{");
+  while (cursor >= 0 && cursor < end) {
+    const candidate = text.slice(cursor, end + 1);
+    try {
+      JSON.parse(candidate);
+      return candidate;
+    } catch {
+      cursor = text.indexOf("{", cursor + 1);
+    }
+  }
+  return undefined;
+}
+
+function parseReviewJsonPayload(text: string): unknown {
+  const trimmed = text.trim();
+  let primaryError: unknown;
+  try {
+    return JSON.parse(trimmed);
+  } catch (error) {
+    primaryError = error;
+  }
+  const fences = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let index = fences.length - 1; index >= 0; --index) {
+    const block = fences[index]?.[1]?.trim();
+    if (!block) continue;
+    try {
+      return JSON.parse(block);
+    } catch {
+      // Try earlier fenced blocks or trailing balanced object.
+    }
+  }
+  const trailing = extractTrailingBalancedJson(trimmed);
+  if (trailing !== undefined) {
+    return JSON.parse(trailing);
+  }
+  throw primaryError;
+}
+
 export function parseReviewReport(text: string, targets: readonly string[]) {
   try {
-    const report = reviewSchema(JSON.parse(text));
+    const report = reviewSchema(parseReviewJsonPayload(text));
     if (report instanceof type.errors) throw new Error(report.summary);
     for (const finding of report.findings) {
       if (!targets.includes(finding.file_path))

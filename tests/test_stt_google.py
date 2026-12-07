@@ -554,3 +554,65 @@ def test_provider_settings_are_visible_per_provider(tmp_path: Path) -> None:
         assert "stt.max_attempts" in names
     finally:
         runtime.stop()
+
+
+def test_batch_provider_runs_windows_in_parallel_and_seals_in_order(
+    app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, ctx = app
+    barrier = threading.Barrier(3)
+    lock = threading.Lock()
+    finished_order: list[int] = []
+
+    class ParallelBatchClient:
+        supports_stream = False
+        max_window = 1.0
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        def metadata(self, context: str = "") -> dict[str, str]:
+            return {"language": "Chinese", "context": context}
+
+        def transcribe(self, wav: bytes, *, language: str, context: str) -> dict[str, Any]:
+            duration = wav_duration(wav)
+            # Identify window by amplitude encoded in PCM bytes
+            with wave.open(io.BytesIO(wav), "rb") as w:
+                first_sample = int.from_bytes(w.readframes(1), "little", signed=True)
+            barrier.wait(timeout=3.0)
+            time.sleep((4 - first_sample) * 0.015)
+            with lock:
+                finished_order.append(first_sample)
+            return {
+                "duration_ms": round(duration * 1000),
+                "model": "parallel-batch",
+                "language": "Chinese",
+                "segments": [
+                    {
+                        "start_ms": 0,
+                        "end_ms": round(duration * 1000),
+                        "text": f"窗口{first_sample}",
+                    }
+                ],
+            }
+
+        def close(self) -> None:
+            self.closed = True
+
+    import time
+
+    client = ParallelBatchClient()
+    monkeypatch.setattr(plugin, "_new_client", lambda: client)
+    session = ctx.streams.current
+    for idx in (1, 2, 3):
+        sample = idx.to_bytes(2, "little", signed=True)
+        session.audio.append(sample * 16000)
+    session.input_done = True
+    ctx.service("settings").set_many(
+        {"stt.enabled": True, "stt.window_seconds": 1.0, "stt.concurrency": 4}
+    )
+    wait_until(lambda: len(session.transcript) == 3 and not plugin.busy())
+
+    assert finished_order[0] == 3
+    assert [item.text for item in session.transcript] == ["窗口1", "窗口2", "窗口3"]
+    assert plugin.status()["cursor"] == pytest.approx(3.0)

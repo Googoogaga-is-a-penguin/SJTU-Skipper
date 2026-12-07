@@ -48,7 +48,7 @@ agent_runtime = ["*.ts", "prompts/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests"]
+pythonpath = ["src", "tests", "."]
 addopts = "-q"
 filterwarnings = ["ignore::DeprecationWarning"]
 
