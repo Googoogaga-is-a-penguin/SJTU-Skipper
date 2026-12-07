@@ -114,7 +114,7 @@ bun install --frozen-lockfile
 
 > `start.sh` 需要前台运行才能接收 Ctrl+C．不要在命令后加 `&`、`nohup` 或 `setsid`．首次 Ctrl+C 会在 5 秒内优雅退出，再按一次可强制退出．
 
-端口被占用时用 `./start.sh --port 9000`；需要局域网访问时加 `--host 0.0.0.0`，并自行确保认证与 TLS．
+Web 服务默认监听 `127.0.0.1`，可用 `--host` 指定监听地址．
 
 可选配置文件：
 
@@ -125,11 +125,10 @@ cp agent.toml.example agent.toml     # 数据目录、监听地址、插件开�
 
 ## 第一次使用
 
-1. **登录**．首次启动会生成 `data/agent/auth.json`，用户名为 `admin`，随机密码只打印在启动日志中．修改密码后重启服务；忘记密码可编辑该文件的 `users` 字段，删除文件会同时清掉保存的模型凭据．
-2. **配置 Canvas**．在 Canvas 的「账户 → 设置」新建访问令牌，再填入「设置 → Canvas」；Canvas 地址默认 `https://oc.sjtu.edu.cn`．
-3. **配置 STT**．选择「兼容服务」并填写地址（默认 `http://127.0.0.1:8766`）与语言，或选择 Google Cloud Speech-to-Text v2 并填写凭据、项目与模型．兼容 STT 服务需要自行部署，项目不自带识别服务．
-4. **配置 LLM**．在「设置 → LLM」添加提供方（OpenAI 兼容端点、OpenCode Go 或手动配置）、填写 API Key 或完成设备授权、检查端点模型，再把模型分配给各个角色．
-5. **开始上课**．刷新课程列表，展开课程，选择课次，点击「开始处理」．
+1. **配置 Canvas**．在 Canvas 的「账户 → 设置」新建访问令牌，再填入「设置 → Canvas」；Canvas 地址默认 `https://oc.sjtu.edu.cn`．
+2. **配置 STT**．选择「兼容服务」并填写地址（默认 `http://127.0.0.1:8766`）与语言，或选择 Google Cloud Speech-to-Text v2 并填写凭据、项目与模型．兼容 STT 服务需要自行部署，项目不自带识别服务．
+3. **配置 LLM**．在「设置 → LLM」添加提供方（OpenAI 兼容端点、OpenCode Go 或手动配置）、填写 API Key 或完成设备授权、检查端点模型，再把模型分配给各个角色．
+4. **开始上课**．刷新课程列表，展开课程，选择课次，点击「开始处理」．
 
 ## 日常使用
 

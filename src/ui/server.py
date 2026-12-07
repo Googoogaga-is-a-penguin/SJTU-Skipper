@@ -22,8 +22,6 @@ from config import SHUTDOWN_TIMEOUT
 from core.navigation import Navigation, navigation_scope
 from core.runtime import Runtime
 from core.services import ServiceNotFound
-from ui.auth import COOKIE_NAME as AUTH_COOKIE
-from ui.auth import install as install_auth
 
 logger = logging.getLogger("lecture_agent.server")
 STATIC_DIR = Path(__file__).with_name("static")
@@ -209,7 +207,6 @@ def create_app(runtime: Runtime) -> FastAPI:
                 _stop_runtime(runtime)
 
     app = FastAPI(title="Lecture Agent", version="0.1.0", lifespan=lifespan)
-    auth_store = install_auth(app, runtime.config.data_dir)
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -468,9 +465,6 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
-        if auth_store.check(ws.cookies.get(AUTH_COOKIE, "")) is None:
-            await ws.close(code=4401)
-            return
         await ws.accept()
         broadcaster.add(ws)
         try:

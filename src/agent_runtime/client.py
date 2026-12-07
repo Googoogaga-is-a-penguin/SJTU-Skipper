@@ -324,16 +324,17 @@ class RuntimeClient:
                 self._settings_store().update(values)
         if "credentials" in message:
             auth_path = self.data_dir / "auth.json"
-            auth = (
-                json.loads(auth_path.read_text("utf-8")) if auth_path.exists() else {}
-            )
-            auth["llm"] = message["credentials"]
             descriptor, name = tempfile.mkstemp(
                 prefix="auth-", suffix=".tmp", dir=self.data_dir
             )
             try:
                 with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                    json.dump(auth, output, ensure_ascii=False, indent=2)
+                    json.dump(
+                        {"llm": message["credentials"]},
+                        output,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
                 os.replace(name, auth_path)
             finally:
                 Path(name).unlink(missing_ok=True)

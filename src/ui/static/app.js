@@ -287,11 +287,6 @@
       },
       ...options,
     });
-    if (resp.status === 401) {
-      const next = location.pathname + location.search + location.hash;
-      window.location.href = `/login?next=${encodeURIComponent(next)}`;
-      throw new Error("未登录");
-    }
     if (!resp.ok) {
       let detail = resp.statusText;
       try {

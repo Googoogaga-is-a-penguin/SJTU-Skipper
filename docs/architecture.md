@@ -216,14 +216,14 @@ Web 服务由 FastAPI 提供：
 - `/api/media` 转发允许的 SJTU 媒体 URL，并支持范围请求．
 - `/ws` 推送刷新与业务通知．
 
-HTTP 和 WebSocket 共用 `auth.json` 登录保护．登录页允许未登录访问，API 对未登录请求返回 401．默认监听地址为 `127.0.0.1`．
+Web 服务默认监听 `127.0.0.1`．HTTP 和 WebSocket 无需登录．
 
 ## 持久化与退出
 
 | 路径（相对 `data_dir`）                                          | 内容                                   |
 | ---------------------------------------------------------------- | -------------------------------------- |
 | `settings.json`                                                  | 插件设置、模型配置和角色选择器         |
-| `auth.json`                                                      | 登录账号、签名密钥和提供方凭据         |
+| `auth.json`                                                      | 模型提供方凭据                         |
 | `sessions/<sid>/meta.json`                                       | 会话元信息                             |
 | `sessions/<sid>/coverage.json`                                   | 音频与视频处理覆盖区间                 |
 | `sessions/<sid>/transcript.jsonl`、`visual.jsonl`                | 转写与板书记录                         |

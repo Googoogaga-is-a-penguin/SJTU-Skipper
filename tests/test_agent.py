@@ -458,8 +458,6 @@ def test_runtime_json_survives_restart(tmp_path):
 
     if shutil.which("bun") is None:
         pytest.skip("Bun is required for the runtime")
-    auth = {"users": {"alice": {"password": "test"}}, "session_secret": "unchanged"}
-    (tmp_path / "auth.json").write_text(json.dumps(auth))
     client = RuntimeClient(tmp_path)
     client.register_role("ask", "ask_instant", "快速问答")
     try:
@@ -480,8 +478,6 @@ def test_runtime_json_survives_restart(tmp_path):
         saved = json.loads((tmp_path / "settings.json").read_text())
         assert saved["llm.roles"]["ask_instant"] == "@default"
         credentials = json.loads((tmp_path / "auth.json").read_text())
-        assert credentials["users"] == auth["users"]
-        assert credentials["session_secret"] == "unchanged"
         assert credentials["llm"]["deepseek"]["key"] == "test-key"
         assert (tmp_path / "auth.json").stat().st_mode & 0o777 == 0o600
     finally:

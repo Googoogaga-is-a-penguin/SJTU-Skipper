@@ -41,27 +41,26 @@ class DemoUI(Plugin):
 
 
 @contextmanager
-def authenticated_client(tmp_path: Path, plugins: list[Plugin]):
-    (tmp_path / "auth.json").write_text(
-        json.dumps({"users": {"test": {"password": "test"}}}), "utf-8"
-    )
+def web_client(tmp_path: Path, plugins: list[Plugin]):
     cfg = load_config(data_dir=tmp_path)
     runtime = build_runtime(cfg, plugins=plugins, llm=FakeLLM())
     app = create_app(runtime)
     with TestClient(app) as test_client:
-        login = test_client.post(
-            "/login",
-            data={"username": "test", "password": "test"},
-            follow_redirects=False,
-        )
-        assert login.status_code == 303
         yield test_client, cfg
 
 
 @pytest.fixture()
 def client(tmp_path: Path):
-    with authenticated_client(tmp_path, [DemoUI()]) as result:
+    with web_client(tmp_path, [DemoUI()]) as result:
         yield result
+
+
+def test_home_opens_without_login(client) -> None:
+    test_client, _ = client
+    response = test_client.get("/?page=test.page", follow_redirects=False)
+    assert response.status_code == 200
+    assert "<title>SJTU-Skipper</title>" in response.text
+    assert "set-cookie" not in response.headers
 
 
 def test_state_and_action(client) -> None:
@@ -302,7 +301,7 @@ def test_class_pages_restore_and_scope_actions(tmp_path: Path, monkeypatch) -> N
         )
     monkeypatch.setattr(InputPlugin, "_load_tree", lambda self: None)
     a, b = "input:session:class-a", "input:session:class-b"
-    with authenticated_client(tmp_path, [SettingsPlugin(), InputPlugin()]) as (
+    with web_client(tmp_path, [SettingsPlugin(), InputPlugin()]) as (
         client,
         _,
     ):
@@ -324,7 +323,7 @@ def test_class_pages_restore_and_scope_actions(tmp_path: Path, monkeypatch) -> N
         assert route == {"page": b, "class": "class-b", "doc": "", "pages": [a, b]}
         assert runtime.session_id == "boot"
 
-    with authenticated_client(tmp_path, [SettingsPlugin(), InputPlugin()]) as (
+    with web_client(tmp_path, [SettingsPlugin(), InputPlugin()]) as (
         client,
         _,
     ):
@@ -430,10 +429,6 @@ def test_media_relay_rejects_foreign_hosts(client) -> None:
 
 
 def test_media_relay_forwards_range(tmp_path: Path) -> None:
-
-    (tmp_path / "auth.json").write_text(
-        json.dumps({"users": {"test": {"password": "test"}}}), "utf-8"
-    )
     cfg = load_config(data_dir=tmp_path)
     runtime = build_runtime(cfg, plugins=[DemoUI()], llm=FakeLLM())
     app = create_app(runtime)
@@ -453,11 +448,6 @@ def test_media_relay_forwards_range(tmp_path: Path) -> None:
         )
 
     with TestClient(app) as test_client:
-        test_client.post(
-            "/login",
-            data={"username": "test", "password": "test"},
-            follow_redirects=False,
-        )
         test_client.app.state.media_client = httpx2.AsyncClient(
             transport=httpx2.MockTransport(handler)
         )
@@ -481,7 +471,7 @@ def test_health(client) -> None:
 
 
 def test_settings_save_accepts_http_flat_payload(tmp_path: Path) -> None:
-    with authenticated_client(tmp_path, [SettingsPlugin()]) as (test_client, cfg):
+    with web_client(tmp_path, [SettingsPlugin()]) as (test_client, cfg):
         settings = test_client.app.state.runtime.services.require("settings")
         settings.register(
             SettingsSpec(

@@ -1137,48 +1137,6 @@ body.resizing {
   width: 1%;
   white-space: nowrap;
 }
-/* Login Page */
-.login-body {
-  background-color: var(--layer);
-  background-image: var(--surface-glow);
-  background-repeat: no-repeat;
-}
-.login-card {
-  border-radius: 24px;
-  box-shadow: var(--shadow-lg);
-  border: 1px solid var(--border-subtle);
-}
-.login-card > .card-body {
-  gap: 16px;
-  padding: 28px;
-}
-.login-brand {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-bottom: 4px;
-}
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 14px;
-  background: light-dark(#eaf1fb, rgba(168, 199, 250, 0.14));
-  border: 1px solid light-dark(#d3e3fd, rgba(168, 199, 250, 0.24));
-  flex-shrink: 0;
-}
-.login-title {
-  background: var(--brand-text-gradient);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-.login-actions {
-  margin-top: 4px;
-}
-
 /* ---- Document table of contents (right sidebar) ---- */
 .doc-toc {
   display: flex;
