@@ -1,46 +1,143 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
-import type { ClassDocumentsResponse, NoteGenerateRequest } from "../../api/schemas";
+import { FilePenLine, FileText, Files, Logs, RefreshCw, Trash2 } from "@lucide/vue";
+import { computed, ref, shallowRef, watch } from "vue";
+import type {
+  ClassDocumentsResponse,
+  DocEntry,
+  DocumentVideoRange,
+  NoteGenerateRequest,
+  JsonPrimitive,
+  SettingDefinition,
+  SettingsResponse,
+} from "../../api/schemas";
+import AppPanel from "../../components/AppPanel.vue";
 import { requestJson } from "../../api/client";
 import { appStore } from "../../stores/app";
-import DropdownButton from "./DropdownButton.vue";
+import { useViewUpdates } from "../../core/viewUpdates";
+import AppButton from "../../components/AppButton.vue";
+import AppSelect from "../../components/AppSelect.vue";
+import AgentLogButton from "../../components/AgentLogButton.vue";
+import AppDropdown from "../../components/AppDropdown.vue";
+import AppSplitButton from "../../components/AppSplitButton.vue";
 
-interface Doc {
-  key: string;
-  label: string;
-  path: string;
-  source_kind: string;
-  phase: string;
-  step_id?: string;
-}
+type Doc = DocEntry;
 const classId = computed(() => appStore.state.selectedClassId);
+const logSteps = computed(() =>
+  appStore.state.schedulerState.phases
+    .filter((phase) => phase.class_id === classId.value)
+    .flatMap((phase) =>
+      phase.groups.flatMap((group) =>
+        group.steps
+          .filter(
+            (step) =>
+              step.state === "running" &&
+              ((phase.phase === "note" && step.id === "write") ||
+                (phase.phase === "prepare" &&
+                  (step.id.startsWith("chunk_note_") || step.id === "live_notes"))),
+          )
+          .map((step) => ({ phase: phase.phase, stepId: step.id })),
+      ),
+    ),
+);
 const docs = ref<Doc[]>([]);
+function clock(seconds: number): string {
+  const value = Math.max(0, Math.floor(seconds));
+  return [Math.floor(value / 3600), Math.floor(value / 60) % 60, value % 60]
+    .map((part) => String(part).padStart(2, "0"))
+    .join(":");
+}
+function videoRange(ranges: readonly DocumentVideoRange[]): string {
+  return ranges
+    .map((range) => `${range.video_number}，${clock(range.start)}-${clock(range.end)}`)
+    .join("；");
+}
+const documentGroups = computed(() => {
+  const groups = new Map<
+    string,
+    {
+      doc: Doc;
+      title: string;
+      chunk: boolean;
+      index: number;
+      stepId: string;
+      priority: number;
+      start: number;
+    }
+  >();
+  for (const doc of docs.value) {
+    const chunk = doc.source_kind === "chunk" || doc.phase === "prepare";
+    const directory = doc.path.slice(0, doc.path.lastIndexOf("/") + 1);
+    const key = `${doc.source_kind}:${doc.phase}:${directory}`;
+    const existing = groups.get(key);
+    if (existing) {
+      if (doc.path.endsWith("note_knowledge.md")) existing.doc = doc;
+      continue;
+    }
+    const index = Number(
+      directory.match(/(?:^|\/)chunks\/(\d+)\/$/)?.[1] ?? doc.step_id?.match(/_(\d+)$/)?.[1] ?? -1,
+    );
+    const phase = appStore.state.schedulerState.phases.find(
+      (item) => item.class_id === classId.value && item.phase === doc.phase,
+    );
+    const step = phase?.groups
+      .flatMap((group) => group.steps)
+      .find((item) =>
+        doc.step_id
+          ? item.id === doc.step_id
+          : item.writes.includes(doc.path) ||
+            item.writes.some((path) => doc.path.startsWith(`${path}/`)),
+      );
+    const stepId =
+      doc.step_id ??
+      step?.id ??
+      (chunk && index >= 0 ? `chunk_note_${String(index).padStart(4, "0")}` : "write");
+    const start = doc.start ?? index;
+    const draft = doc.source_kind === "draft";
+    const priority = chunk ? (draft ? 3 : 2) : draft ? 1 : 0;
+    const title = chunk
+      ? draft
+        ? `打开分段笔记草稿（${stepId}）`
+        : `打开分段笔记（${videoRange(doc.video_ranges)}）`
+      : draft
+        ? `打开笔记草稿（${stepId}）`
+        : "打开笔记";
+    groups.set(key, { doc, title, chunk, index, stepId, priority, start });
+  }
+  return [...groups.values()].sort(
+    (left, right) =>
+      left.priority - right.priority || right.start - left.start || right.index - left.index,
+  );
+});
+const defaultDocument = computed(() => documentGroups.value[0]);
 const loading = ref(false);
 const busy = ref(false);
 const error = ref("");
 const instruction = ref("");
-const resumeSession = ref(false);
-const selected = ref<Doc | null>(null);
-function entries(values: unknown[], sourceKind: string, phase: string): Doc[] {
-  return values.flatMap((value): Doc[] => {
-    if (typeof value !== "object" || value === null) return [];
-    const row = value as Record<string, unknown>;
-    const path = typeof row.path === "string" ? row.path : "";
-    if (!path) return [];
-    const step = typeof row.step_id === "string" ? row.step_id : undefined;
-    const key = typeof row.key === "string" ? row.key : `${phase}:${path}`;
-    const label = typeof row.label === "string" ? row.label : (path.split("/").at(-1) ?? path);
-    return [
-      {
-        key,
-        label,
-        path,
-        source_kind: typeof row.source_kind === "string" ? row.source_kind : sourceKind,
-        phase: typeof row.phase === "string" ? row.phase : phase,
-        step_id: step,
-      },
-    ];
-  });
+const scopeSettings = shallowRef<SettingDefinition[]>([]);
+const scopes = ref<Record<string, JsonPrimitive>>({});
+const savingScope = ref(false);
+async function loadScopes(): Promise<void> {
+  const result = await requestJson<SettingsResponse>("GET", "/api/settings");
+  scopeSettings.value = result.groups
+    .flatMap((group) => group.items)
+    .filter(
+      (item) => item.key === "notes.generation_mode" || item.key === "notes.supplement_level",
+    );
+  for (const item of scopeSettings.value)
+    scopes.value[item.key] = (result.values[item.key] ?? item.default) as JsonPrimitive;
+}
+async function setScope(key: string, value: string | number | boolean | null): Promise<void> {
+  const previous = scopes.value[key];
+  scopes.value[key] = value;
+  savingScope.value = true;
+  try {
+    await requestJson("PUT", "/api/settings", { values: { [key]: value } });
+  } catch (cause) {
+    scopes.value[key] = previous ?? null;
+    appStore.toast(cause instanceof Error ? cause.message : String(cause), "error");
+  } finally {
+    savingScope.value = false;
+  }
 }
 async function refresh(): Promise<void> {
   if (!classId.value) {
@@ -49,51 +146,37 @@ async function refresh(): Promise<void> {
   }
   loading.value = true;
   error.value = "";
+  const requestedClassId = classId.value;
   try {
     const result = await requestJson<ClassDocumentsResponse>(
       "GET",
       `/api/reader/documents/${encodeURIComponent(classId.value)}`,
     );
-    docs.value = [
-      ...entries(result.published, "published", "note"),
-      ...entries(result.chunks, "chunk", "note"),
-      ...entries(result.drafts, "draft", "note"),
-    ];
-    if (!selected.value || !docs.value.some((doc) => doc.key === selected.value?.key))
-      selected.value = docs.value[0] ?? null;
+    if (requestedClassId !== classId.value) return;
+    docs.value = [...result.published, ...result.chunks, ...result.drafts];
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
     loading.value = false;
   }
 }
-function openDoc(doc: Doc): void {
-  selected.value = doc;
+function openDoc(doc: Doc, title: string): void {
+  const directory = doc.path.slice(0, doc.path.lastIndexOf("/") + 1);
   appStore.openPage({
-    id: `reader:${classId.value}:${doc.key}`,
-    title: doc.label,
+    id: `reader:${classId.value}:${doc.source_kind}:${doc.phase}:${directory}`,
+    title,
     kind: "reader",
-    props: { classId: classId.value, documents: docs.value, activeKey: doc.key },
+    props: { classId: classId.value, activeKey: doc.key },
   });
 }
-function openDraft(stepId: string): void {
-  const doc = docs.value.find((item) => item.step_id === stepId && item.source_kind === "draft");
-  if (doc) openDoc(doc);
-}
-function openChunk(stepId: string): void {
-  const doc = docs.value.find((item) => item.step_id === stepId && item.source_kind === "chunk");
-  if (doc) openDoc(doc);
-}
-async function generate(restart: boolean): Promise<void> {
+async function generate(): Promise<void> {
   if (!classId.value) return;
   busy.value = true;
   error.value = "";
   try {
     await requestJson("POST", `/api/notes/${encodeURIComponent(classId.value)}/generate`, {
       instruction: instruction.value.trim() || null,
-      resume_session: restart ? false : resumeSession.value,
     } satisfies NoteGenerateRequest);
-    resumeSession.value = !restart;
     await refresh();
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
@@ -110,105 +193,139 @@ async function deleteNotes(): Promise<void> {
       "DELETE",
       `/api/scheduler/classes/${encodeURIComponent(classId.value)}/phases/note/output`,
     );
-    docs.value = [];
-    selected.value = null;
+    await refresh();
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
     busy.value = false;
   }
 }
-watch(
-  classId,
-  () => {
-    void refresh();
+const { schedule } = useViewUpdates(
+  async () => {
+    if (!scopeSettings.value.length) {
+      try {
+        await loadScopes();
+      } catch (cause) {
+        error.value = cause instanceof Error ? cause.message : String(cause);
+      }
+    }
+    await refresh();
   },
-  { immediate: true },
+  (event) =>
+    (event.type === "reader.updated" || event.type === "scheduler.updated") &&
+    (!event.payload.class_id || event.payload.class_id === classId.value),
 );
-onMounted(() => {
-  void refresh();
-});
+watch(classId, schedule, { immediate: true });
 </script>
 
 <template>
-  <section class="notes-tab">
-    <header>
-      <h2>笔记</h2>
-      <button type="button" :disabled="loading" @click="refresh">刷新</button>
-    </header>
+  <AppPanel class="notes-tab" title="笔记">
+    <template #actions>
+      <AppButton
+        :icon="RefreshCw"
+        variant="text"
+        type="button"
+        :disabled="loading"
+        @click="refresh"
+        icon-only
+        aria-label="刷新笔记"
+        title="刷新笔记"
+      />
+    </template>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <p v-if="!classId">请先选择课次</p>
+    <p v-if="!classId">请先选择课次．</p>
     <template v-else>
-      <div class="actions">
-        <button type="button" :disabled="busy" @click="generate(false)">生成完整笔记</button>
-        <button type="button" :disabled="busy" @click="generate(true)">重新生成完整笔记</button>
-        <button type="button" :disabled="busy || !docs.length" @click="deleteNotes">
-          删除笔记输出
-        </button>
+      <div v-if="scopeSettings.length" class="scope-settings">
+        <label v-for="item in scopeSettings" :key="item.key" :for="`notes-scope-${item.key}`">
+          {{ item.label }}
+          <AppSelect
+            :id="`notes-scope-${item.key}`"
+            :model-value="scopes[item.key] ?? null"
+            @update:model-value="setScope(item.key, $event)"
+            :disabled="savingScope"
+            :options="item.options"
+            :aria-label="item.label"
+          />
+        </label>
       </div>
-      <label class="resume"><input v-model="resumeSession" type="checkbox">恢复上次生成</label>
+      <div class="actions">
+        <AppButton
+          :icon="FilePenLine"
+          variant="primary"
+          type="button"
+          :disabled="busy || savingScope"
+          @click="generate"
+          >{{
+            docs.some((doc) => doc.source_kind === "published") ? "重新生成笔记" : "生成笔记"
+          }}</AppButton
+        >
+        <AppButton
+          :icon="Trash2"
+          variant="danger"
+          type="button"
+          :disabled="busy || !docs.length"
+          @click="deleteNotes"
+        >
+          删除笔记输出
+        </AppButton>
+      </div>
       <label class="instruction"
         >生成说明<textarea v-model="instruction" rows="3" placeholder="可选的生成要求" /></label
       >
-      <DropdownButton title="打开笔记" :disabled="!docs.length">
-        <button v-for="doc in docs" :key="doc.key" type="button" @click="openDoc(doc)">
-          打开笔记 · {{ doc.label }}
-        </button>
-        <button
-          v-for="doc in docs.filter((item) => item.source_kind === 'draft' && item.step_id)"
-          :key="`draft:${doc.key}`"
-          type="button"
-          @click="openDraft(doc.step_id ?? '')"
+      <AppDropdown title="查看 Agent 日志" :icon="Logs" :disabled="!logSteps.length">
+        <AgentLogButton
+          v-for="step in logSteps"
+          :key="`${step.phase}:${step.stepId}`"
+          :class-id="classId"
+          :phase="step.phase"
+          :step-id="step.stepId"
         >
-          打开草稿笔记（{{ doc.step_id }}）
-        </button>
-      </DropdownButton>
-      <DropdownButton
-        title="打开分段笔记"
-        :disabled="!docs.some((item) => item.source_kind === 'chunk')"
+          {{ step.phase === "note" ? "完整笔记（write）" : `分段笔记（${step.stepId}）` }}
+        </AgentLogButton>
+      </AppDropdown>
+      <AppSplitButton
+        menu-label="选择笔记"
+        :title="defaultDocument?.title ?? '打开笔记'"
+        :icon="
+          defaultDocument?.chunk
+            ? Files
+            : defaultDocument?.doc.source_kind === 'draft'
+              ? FilePenLine
+              : FileText
+        "
+        :disabled="!documentGroups.length"
+        @click="
+          defaultDocument &&
+            openDoc(defaultDocument.doc, defaultDocument.title.replace(/^打开/, ''))
+        "
       >
-        <button
-          v-for="doc in docs.filter((item) => item.source_kind === 'chunk' && item.step_id)"
-          :key="doc.key"
+        <AppButton
+          v-for="group in documentGroups"
+          :key="group.doc.key"
+          :icon="group.chunk ? Files : group.doc.source_kind === 'draft' ? FilePenLine : FileText"
           type="button"
-          @click="openChunk(doc.step_id ?? '')"
+          @click="openDoc(group.doc, group.title.replace(/^打开/, ''))"
         >
-          打开分段笔记 {{ doc.step_id }}
-        </button>
-      </DropdownButton>
-      <ul class="doc-list">
-        <li v-for="doc in docs" :key="doc.key">
-          <button type="button" @click="openDoc(doc)">{{ doc.label }}</button
-          ><small>{{ doc.phase }}<span v-if="doc.step_id"> · {{ doc.step_id }}</span></small>
-        </li>
-      </ul>
+          {{ group.title }}
+        </AppButton>
+      </AppSplitButton>
     </template>
-  </section>
+  </AppPanel>
 </template>
 
 <style scoped>
-.notes-tab {
-  padding: 0.75rem;
-  color: var(--color-text);
+.scope-settings,
+.scope-settings label {
+  display: grid;
+  gap: 0.4rem;
 }
-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-h2 {
-  font-size: 1rem;
+.scope-settings {
+  margin-block: 0.6rem;
 }
 .actions {
   display: grid;
   gap: 0.4rem;
   margin: 0.5rem 0;
-}
-.resume {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  margin: 0.6rem 0;
 }
 .instruction {
   display: grid;
@@ -219,24 +336,5 @@ textarea {
   width: 100%;
   resize: vertical;
   padding: 0.45rem;
-}
-.dropdown {
-  position: relative;
-}
-.menu {
-  position: absolute;
-  z-index: 2;
-  display: grid;
-  gap: 0.2rem;
-  min-width: 100%;
-  padding: 0.35rem;
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: 0.35rem;
-  box-shadow: 0 0.3rem 1rem #0002;
-}
-.menu button {
-  text-align: left;
-  white-space: nowrap;
 }
 </style>

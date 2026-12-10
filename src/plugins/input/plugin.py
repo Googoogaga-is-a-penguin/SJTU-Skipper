@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from enum import StrEnum
-from pathlib import Path
 
 from core.class_material import read_log
 from core.lecture import source_id
@@ -17,10 +19,10 @@ from core.scheduler import (
     StepSpec,
 )
 from core.settings_spec import SettingsSpec, SettingType
+from integrations.sjtu_canvas import InputError
 
 from .catalog import Catalog
 from .download import MediaDownloader
-from .ffmpeg import probe_duration
 from .sources import FFmpegSource, SourceSpec
 from .tree import build_tree
 
@@ -30,6 +32,17 @@ class StreamView(StrEnum):
     SCREEN = "screen"
 
 
+def intervals(duration, seconds):
+    return [
+        (index * seconds, min(duration, (index + 1) * seconds))
+        for index in range(math.ceil(duration / seconds))
+    ]
+
+
+def overlaps(left, right):
+    return left[0] < right[1] and right[0] < left[1]
+
+
 class InputService:
     def __init__(self, plugin: InputPlugin) -> None:
         self._plugin = plugin
@@ -37,14 +50,23 @@ class InputService:
     def get_tree(self):
         return self._plugin.get_tree()
 
+    def get_classes(self):
+        return self._plugin.get_classes()
+
     def refresh_tree(self):
         return self._plugin.refresh_tree()
 
-    def start_class(self, class_id, mode="full"):
-        return self._plugin.start_class(class_id, mode)
+    def get_course_classes(self, course_id):
+        return self._plugin.get_course_classes(course_id)
+
+    def start_class(self, class_id: str, auto_note: bool = True):
+        return self._plugin.start_class(class_id, auto_note)
 
     def create_manual(self, title, source, kind="recording", auto_note=True):
         return self._plugin.create_manual(title, source, kind, auto_note)
+
+    def get_class(self, class_id, resolve_media=True):
+        return self._plugin.get_class(class_id, resolve_media=resolve_media)
 
 
 class InputPlugin(Plugin):
@@ -57,14 +79,27 @@ class InputPlugin(Plugin):
         self._ctx = ctx
         self._settings = ctx.require("settings")
         self._lock = threading.RLock()
+        self._directory_lock = threading.Lock()
+        self._course_locks: dict[str, threading.Lock] = {}
+        self._courses: dict[str, dict] = {}
         self._tree: list[dict] = []
+        self._tree_loaded = False
+        self._tree_errors: list[str] = []
         self._classes: dict[str, dict] = {}
         self._sources: list[FFmpegSource] = []
         self._closed = False
         for spec in _INPUT_SETTINGS:
             self._settings.register(spec)
         self._catalog = Catalog(settings=self._settings)
-        ctx.scheduler.register_pool(self.id, "download", "下载录像", default_limit=4)
+        ctx.scheduler.register_pool(self.id, "download", "下载录像", default_limit=64)
+        ctx.scheduler.register_pool(self.id, "ffmpeg", "媒体处理", default_limit=2)
+        ctx.scheduler.register_phase_factory(
+            "prepare",
+            self._restore_phase,
+            prepare=self._prepare_phase,
+            on_initialized=self._initialized_phase,
+        )
+        ctx.events.on("settings.changed", self._settings_changed)
         ctx.register_service("input", InputService(self))
 
     def teardown(self) -> None:
@@ -75,89 +110,261 @@ class InputPlugin(Plugin):
             source.stop()
         self._catalog.close()
 
+    def _settings_changed(self, event):
+        if event.get("key") in {"input.canvas_token", "input.canvas_base_url"}:
+            with self._directory_lock:
+                self._catalog.reset()
+                with self._lock:
+                    self._tree_loaded = False
+                    self._tree = [{**node, "loaded": False} for node in self._tree]
+
+    def _prepare_phase(self, record, ctx):
+        ctx.set_stage("resolve")
+        meta = record.meta
+        if (
+            not meta.get("sources")
+            and not meta.get("videos")
+            and not meta.get("live_id")
+        ):
+            meta = {**self._class_metadata(record.class_id), **meta}
+            record.meta = meta
+        resolved = self._resolve_media(dict(meta), ctx)
+        meta.update(resolved)
+        if ctx.is_cancelled():
+            return
+        if not meta.get("sources") or not all(meta["sources"]):
+            raise ValueError("No media source is available")
+        if meta["mode"] != "live":
+            ctx.set_stage("probe")
+            self._recording_metadata(meta, ctx)
+        if ctx.is_cancelled():
+            return
+        ctx.set_stage("materialize")
+        root = self._ctx.class_dir(record.class_id)
+        (root / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def _initialized_phase(self, record):
+        if (
+            record.meta.get("auto_note", True)
+            and self._ctx.service("notes") is not None
+        ):
+            self._ctx.require("notes").generate(record.class_id)
+
+    def _restore_phase(self, record):
+        stt = self._ctx.require("stt") if "stt" in record.meta["services"] else None
+        vlm = self._ctx.require("vlm") if "vlm" in record.meta["services"] else None
+        return (
+            self._live_groups
+            if record.meta["mode"] == "live"
+            else self._recording_groups
+        )(record.meta, stt, vlm)
+
     def get_tree(self):
+        self._load_directory()
+        return self._tree_response()
+
+    def _tree_response(self, nodes=None, errors=None):
         with self._lock:
-            nodes = list(self._tree)
-            classes = list(self._classes.values())
-        saved = []
+            tree = list(self._tree) if nodes is None else nodes
+            errors = list(self._tree_errors) if errors is None else errors
+        return {"tree": tree, "classes": self.get_classes(), "errors": errors}
+
+    def get_classes(self):
+        with self._lock:
+            classes = dict(self._classes)
         for path in sorted((self._ctx.data_dir / "classes").glob("*/meta.json")):
-            saved.append(json.loads(path.read_text("utf-8")))
-        known = {item["class_id"] for item in classes}
-        classes.extend(item for item in saved if item["class_id"] not in known)
-        return {"tree": nodes, "classes": classes}
+            item = json.loads(path.read_text("utf-8"))
+            classes[item["class_id"]] = item
+        for class_id, item in classes.items():
+            if "course_name" in item:
+                classes[class_id] = {
+                    key: value for key, value in item.items() if key != "course_name"
+                }
+        return list(classes.values())
 
     def refresh_tree(self):
-        if not self._catalog.has_token():
-            return self.get_tree()
-        courses = self._catalog.list_courses()
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            recordings = dict(
-                zip(
-                    (str(c["id"]) for c in courses),
-                    pool.map(
-                        lambda c: self._catalog.list_recordings(str(c["id"])), courses
-                    ),
+        self._load_directory(refresh=True)
+        return self._tree_response()
+
+    def _load_directory(self, *, refresh=False):
+        with self._directory_lock:
+            with self._lock:
+                if self._tree_loaded and not refresh:
+                    return
+                previous = {node["course_id"]: node for node in self._tree}
+                self._tree = [{**node, "loaded": False} for node in self._tree]
+            self._catalog.reset()
+            try:
+                courses = (
+                    self._catalog.list_courses() if self._catalog.has_token() else []
                 )
+            except InputError as exc:
+                with self._lock:
+                    self._tree_loaded = True
+                    self._tree_errors = [str(exc)]
+                return
+            nodes = build_tree(courses, {})
+            for course, node in zip(courses, nodes):
+                course_id = str(course["id"])
+                node.update(course_id=course_id, loaded=False)
+                if course_id in previous:
+                    node["children"] = previous[course_id]["children"]
+                    node["live"] = previous[course_id].get("live", False)
+            with self._lock:
+                self._courses = {str(course["id"]): course for course in courses}
+                self._tree = nodes
+                self._tree_loaded = True
+                self._tree_errors = []
+
+    def get_course_classes(self, course_id):
+        course_id = str(course_id)
+        self._load_directory()
+        with self._lock:
+            if course_id not in self._courses:
+                raise KeyError("Course not found")
+            course_lock = self._course_locks.get(course_id)
+            if course_lock is None:
+                course_lock = threading.Lock()
+                self._course_locks[course_id] = course_lock
+        with course_lock:
+            with self._lock:
+                node = next(
+                    (n for n in self._tree if n["course_id"] == course_id), None
+                )
+                if node is None:
+                    raise KeyError("Course not found")
+                courses = list(self._courses.values())
+            if node["loaded"]:
+                return self._tree_response([node], [])
+            try:
+                recordings = self._catalog.list_recordings(course_id)
+                date = datetime.now()
+                lives = self._catalog.list_lives(
+                    (date - timedelta(days=1)).strftime("%Y-%m-%d"),
+                    (date + timedelta(days=1)).strftime("%Y-%m-%d"),
+                )
+            except InputError as exc:
+                return self._tree_response([node], [str(exc)])
+            loaded = next(
+                n
+                for n in build_tree(courses, {course_id: recordings}, lives)
+                if n["id"] == node["id"]
             )
-        date = datetime.now()
-        lives = self._catalog.list_lives(
-            (date - timedelta(days=1)).strftime("%Y-%m-%d"),
-            (date + timedelta(days=1)).strftime("%Y-%m-%d"),
-        )
-        nodes = build_tree(courses, recordings, lives)
-        classes = {}
-        for course in nodes:
-            for child in course.get("children", []):
+            loaded.update(course_id=course_id, loaded=True)
+            classes = {}
+            for child in loaded["children"]:
                 value = dict(child["action"]["value"])
                 value.update(
                     class_id=child["id"],
                     title=f"{value.get('name', '')} {value.get('label', '')}".strip(),
                     course_id=str(value.get("course") or ""),
-                    course_name=str(value.get("name") or ""),
+                    source_kind=value["kind"],
                 )
                 classes[child["id"]] = value
-        with self._lock:
-            self._tree = nodes
-            self._classes.update(classes)
-        return self.get_tree()
+            with self._lock:
+                for index, current in enumerate(self._tree):
+                    if current is node:
+                        self._tree[index] = loaded
+                        self._classes.update(classes)
+                        return self._tree_response([loaded], [])
+                    if current["course_id"] == course_id:
+                        return self._tree_response([current], [])
+            raise KeyError("Course not found")
 
-    def start_class(self, class_id, mode="full"):
-        if mode not in {"prepare", "note", "full"}:
-            raise ValueError("Select prepare, note, or full processing")
-        if mode == "note":
-            notes = self._ctx.require("notes")
-            return notes.generate(class_id)
+    def _class_metadata(self, class_id, *, load=True):
         with self._lock:
             meta = self._classes.get(class_id)
-        if meta is None:
-            path = self._ctx.class_dir(class_id) / "meta.json"
-            if path.is_file():
-                meta = json.loads(path.read_text("utf-8"))
-            else:
-                self.refresh_tree()
+        path = self._ctx.data_dir / "classes" / class_id / "meta.json"
+        if path.is_file():
+            meta = json.loads(path.read_text("utf-8"))
+        if meta is None and load:
+            self._load_directory()
+            course_id = class_id.rsplit("-", 2)[0]
+            with self._lock:
+                known_course = course_id in self._courses
+            if known_course:
+                result = self.get_course_classes(course_id)
+                if result["errors"]:
+                    raise InputError(result["errors"][0])
+            with self._lock:
                 meta = self._classes.get(class_id)
+        if meta is None and not load:
+            return {"class_id": class_id}
         if meta is None:
             raise KeyError("Class not found")
         meta = dict(meta)
+        meta.pop("course_name", None)
+        return meta
+
+    def get_class(self, class_id, *, resolve_media=True):
+        meta = self._class_metadata(class_id, load=resolve_media)
+        return self._resolve_media(meta) if resolve_media else meta
+
+    def _resolve_media(self, meta, ctx=None):
+        class_id = meta["class_id"]
         live = meta.get("kind", meta.get("source_kind")) == SourceKind.LIVE
-        if live:
+        meta.setdefault("sources", [])
+        if ctx is not None and ctx.is_cancelled():
+            return meta
+        stream_parts = []
+        streams = {}
+        if live and meta.get("live_id"):
             devices = self._catalog.get_live_devices(str(meta["live_id"]))
-            index = int(self._settings.get("input.live_device", "0"))
-            urls = [
-                str(device.get("url") or "") for device in devices if device.get("url")
-            ]
-            if not urls:
-                raise ValueError("No live media source is available")
-            meta["sources"] = [urls[min(index, len(urls) - 1)]]
-        elif not meta.get("sources"):
+            urls = [str(device["url"]) for device in devices if device.get("url")]
+            if urls:
+                index = int(self._settings.get("input.live_device", "0"))
+                streams["main"] = urls[min(index, len(urls) - 1)]
+                if len(urls) > 1:
+                    streams["screen"] = urls[1]
+                meta["sources"] = [streams["main"]]
+                stream_parts = [dict(streams)]
+        elif meta.get("videos"):
+            resolved = []
+            for index, video in enumerate(meta["videos"]):
+                if ctx is not None:
+                    if ctx.is_cancelled():
+                        return meta
+                    ctx.report_progress(index, len(meta["videos"]), "sources")
+                resolved.append(
+                    self._catalog.get_recording_streams(
+                        str(meta["course_id"]), str(video)
+                    )
+                )
+            if ctx is not None:
+                ctx.report_progress(len(resolved), len(resolved), "sources")
             meta["sources"] = [
-                self._catalog.get_recording_url(str(meta["course_id"]), str(video))
-                for video in meta.get("videos", [])
+                item.get("1") or next(iter(item.values()), "") for item in resolved
             ]
-        if not meta.get("sources"):
-            raise ValueError("No recording source is available")
+            if resolved:
+                streams = {"main": meta["sources"][0]}
+                if resolved[0].get("2"):
+                    streams["screen"] = resolved[0]["2"]
+            stream_parts = [
+                {
+                    "main": item.get("1") or next(iter(item.values()), ""),
+                    **({"screen": item["2"]} if item.get("2") else {}),
+                }
+                for item in resolved
+            ]
+        elif meta.get("sources"):
+            for index, source in enumerate(meta["sources"]):
+                main = (
+                    source
+                    if source.startswith(("http://", "https://"))
+                    else f"/api/input/classes/{class_id}/media?part={index}"
+                )
+                stream_parts.append({"main": main})
+            streams = stream_parts[0]
+        meta["streams"] = streams
         meta["mode"] = "live" if live else "recording"
-        meta["auto_note"] = mode == "full"
+        meta["stream_parts"] = stream_parts
+        return meta
+
+    def start_class(self, class_id: str, auto_note: bool = True):
+        meta = self._class_metadata(class_id, load=False)
+        meta["auto_note"] = auto_note
         return self._schedule(meta)
 
     def create_manual(self, title, source, kind="recording", auto_note=True):
@@ -177,35 +384,30 @@ class InputPlugin(Plugin):
 
     def _schedule(self, meta):
         class_id = meta["class_id"]
-        root = self._ctx.class_dir(class_id)
         with self._lock:
             if self._closed:
                 raise RuntimeError("Input service is closed")
-            existing = next(
-                (
-                    p
-                    for p in self._ctx.scheduler.snapshot().phases
-                    if p.class_id == class_id and p.phase == "prepare"
-                ),
-                None,
-            )
-            if existing is not None:
-                raise RuntimeError("The prepare phase already exists")
-            (root / "meta.json").write_text(
-                json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-            )
-            stt, vlm = self._ctx.service("stt"), self._ctx.service("vlm")
-            stt = stt if stt is not None and stt.enabled() else None
-            vlm = vlm if vlm is not None and vlm.enabled() else None
-            groups = (
-                self._live_groups(meta, stt, vlm)
-                if meta["mode"] == "live"
-                else self._recording_groups(meta, stt, vlm)
-            )
-            record = self._ctx.scheduler.create_phase(
-                class_id, "prepare", groups, meta=meta
-            )
-        return {"ok": True, "class_id": class_id, "phase": record.model_dump()}
+        meta["services"] = [
+            name
+            for name in ("stt", "vlm")
+            if self._ctx.service(name) is not None and self._ctx.service(name).enabled()
+        ]
+        meta["chunks_enabled"] = bool(self._settings.get("notes.chunks_enabled", True))
+        meta["vlm_window_seconds"] = max(
+            1.0, float(self._settings.get("vlm.window_seconds", 20))
+        )
+        meta["stt_chunk_seconds"] = float(self._settings.get("stt.chunk_seconds", 30))
+        meta["video_fps"] = float(self._settings.get("input.video_fps", 4))
+        record = self._ctx.scheduler.create_phase(
+            class_id, "prepare", meta=meta, replace_completed=True
+        )
+        phases = [record.model_dump()]
+        return {
+            "ok": True,
+            "class_id": class_id,
+            "phase": record.model_dump(),
+            "phases": phases,
+        }
 
     def _live_groups(self, meta, stt, vlm):
         def ingest(ctx):
@@ -214,9 +416,9 @@ class InputPlugin(Plugin):
                 ctx,
                 audio=stt is not None,
                 video=vlm is not None,
-                audio_seconds=float(self._settings.get("stt.chunk_seconds", 30)),
-                video_seconds=float(self._settings.get("vlm.chunk_seconds", 300)),
-                fps=float(self._settings.get("input.video_fps", 4)),
+                audio_seconds=meta["stt_chunk_seconds"],
+                video_seconds=meta["vlm_window_seconds"],
+                fps=meta["video_fps"],
             )
             with self._lock:
                 self._sources.append(source)
@@ -226,7 +428,14 @@ class InputPlugin(Plugin):
                 with self._lock:
                     self._sources.remove(source)
 
-        steps = [StepSpec("ingest", ingest)]
+        steps = [
+            StepSpec(
+                "ingest",
+                ingest,
+                writes=("media/live.mkv",),
+                quota_fn=lambda ctx: {"download": 1, "ffmpeg": 1},
+            )
+        ]
         if stt is not None:
             steps.append(
                 StepSpec(
@@ -239,122 +448,338 @@ class InputPlugin(Plugin):
         if vlm is not None:
             steps.append(
                 StepSpec(
-                    "vlm",
+                    "live_vlm",
                     vlm.run_vlm_live,
-                    writes=("visual.jsonl", "vlm/vlm.jpg"),
-                    quota_fn=lambda ctx: {"vlm": 1},
+                    writes=("visual.jsonl", "vlm/live_vlm"),
+                    quota_fn=lambda ctx: {"llm": 1},
                 )
             )
-        return (StepGroupSpec("live", tuple(steps)),)
+        notes = self._ctx.service("notes")
+        if notes is not None and meta.get("chunks_enabled", True):
+            steps.append(notes.live_step(meta, stt, vlm))
+        return [StepGroupSpec("live_stream", tuple(steps))]
+
+    def _recording_path(self, meta, index, url):
+        videos = meta.get("videos", [])
+        identity = str(videos[index]) if index < len(videos) else url
+        return (
+            self._ctx.data_dir
+            / "classes"
+            / meta["class_id"]
+            / "phases"
+            / "prepare"
+            / "media"
+            / f"{source_id(identity)}.bin"
+        )
+
+    def _recording_metadata(self, meta, ctx):
+        parts, position = [], 0.0
+        for index, url in enumerate(meta["sources"]):
+            if ctx.is_cancelled():
+                return
+            ctx.report_progress(index, len(meta["sources"]), "sources")
+            probe_url = url
+            if url.startswith(("http://", "https://")):
+                cached = self._recording_path(meta, index, url)
+                if cached.is_file():
+                    probe_url = str(cached)
+            result = ctx.run_process(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration,bit_rate",
+                    "-of",
+                    "json",
+                    probe_url,
+                ]
+            )
+            info = json.loads(result.stdout)["format"]
+            duration = float(info["duration"])
+            if not math.isfinite(duration) or duration <= 0:
+                raise ValueError("The recording duration must be positive")
+            parts.append(
+                {
+                    "url": url,
+                    "index": index,
+                    "start": position,
+                    "end": position + duration,
+                    "bit_rate": float(info.get("bit_rate") or 2_000_000),
+                }
+            )
+            position += duration
+        ctx.report_progress(len(parts), len(parts), "sources")
+        meta["parts"], meta["duration"] = parts, position
+        for kind, key, default in (
+            ("download", "prepare.download_chunk_seconds", 120),
+            ("stt", "stt.chunk_seconds", 30),
+            ("vlm", "vlm.chunk_seconds", 300),
+            ("note", "notes.chunk_seconds", 600),
+        ):
+            seconds = float(self._settings.get(key, default))
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError(f"{key} must be positive")
+            meta[f"{kind}_intervals"] = intervals(position, seconds)
+        overlap = float(self._settings.get("notes.overlap_seconds", 60))
+        if not math.isfinite(overlap) or overlap < 0:
+            raise ValueError("notes.overlap_seconds must not be negative")
+        meta["note_intervals"] = [
+            {"start": start, "end": end, "context_start": max(0, start - overlap)}
+            for start, end in meta["note_intervals"]
+        ]
+
+    def _download_lanes(self, estimate):
+        pools = {
+            pool["id"]: pool["limit"] for pool in self._ctx.scheduler.snapshot().pools
+        }
+        return max(
+            1,
+            min(pools["download"], math.ceil(estimate / 32_000_000)),
+        )
 
     def _recording_groups(self, meta, stt, vlm):
-        groups = []
-        part_names = []
-        for index, url in enumerate(meta["sources"]):
-            name = f"media/part-{index:04d}.json"
-            part_names.append(name)
+        groups, downloads, recognition = [], [], []
+        connections = next(
+            pool["limit"]
+            for pool in self._ctx.scheduler.snapshot().pools
+            if pool["id"] == "download"
+        )
+        downloader = MediaDownloader(connections=connections)
+        download_progress = {}
+        progress_lock = threading.Lock()
+        last_progress = 0.0
+        remote_count = sum(
+            part["url"].startswith(("http://", "https://")) for part in meta["parts"]
+        )
 
-            def download(ctx, index=index, url=url, name=name):
-                cache = (
-                    self._ctx.class_dir(ctx.class_id) / "media" / f"{index:04d}.media"
+        def report_download(index, completed, total):
+            nonlocal last_progress
+            with progress_lock:
+                download_progress[index] = (completed, total)
+                terminal = len(download_progress) == remote_count and all(
+                    total and completed >= total
+                    for completed, total in download_progress.values()
                 )
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                if url.startswith(("http://", "https://")):
-                    result = MediaDownloader().download(
-                        url, cache, stop_event=ctx.cancel_event
+                now = time.monotonic()
+                if now - last_progress < 0.5 and not terminal:
+                    return
+                last_progress = now
+                progress = {
+                    "completed": sum(value[0] for value in download_progress.values()),
+                    "unit": "bytes",
+                }
+                if len(download_progress) == remote_count and all(
+                    value[1] for value in download_progress.values()
+                ):
+                    progress["total"] = sum(
+                        value[1] for value in download_progress.values()
                     )
-                    if not result.ok:
-                        raise OSError(result.error)
-                    path = result.path
-                else:
-                    path = Path(url).expanduser().resolve()
-                    if not path.is_file():
-                        raise FileNotFoundError(path)
-                record = {"path": str(path), "duration": probe_duration(str(path))}
-                target = ctx.workspace.path(name)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(json.dumps(record), encoding="utf-8")
+                self._ctx.scheduler.report_phase_progress(
+                    meta["class_id"], "prepare", "download", progress
+                )
+
+        @contextmanager
+        def cache_resource(resources, part):
+            path = self._recording_path(meta, part["index"], part["url"])
+            handle = downloader.start(
+                part["url"],
+                path,
+                stop_event=resources.cancel_event,
+                on_progress=lambda completed, total: report_download(
+                    part["index"], completed, total
+                ),
+            )
+            remove_cancel = resources.cancel_event.on_cancel(handle.close)
+            try:
+                yield handle
+                handle.set_prefetch(True)
+                result = handle.wait()
+                if not result.ok:
+                    raise OSError(result.error)
+            finally:
+                remove_cancel()
+                handle.close()
+
+        def cached_source(ctx, part):
+            if not part["url"].startswith(("http://", "https://")):
+                return part["url"]
+            return ctx.resources.acquire(
+                ("input.recording", part["index"]),
+                lambda: cache_resource(ctx.resources, part),
+            ).input_url
+
+        for index, (start, end) in enumerate(meta["download_intervals"]):
+            step_id = f"download_{index:04d}"
+            sources = [
+                part
+                for part in meta["parts"]
+                if overlaps((start, end), (part["start"], part["end"]))
+            ]
+            estimate = sum(
+                (min(end, part["end"]) - max(start, part["start"]))
+                * part["bit_rate"]
+                / 8
+                for part in sources
+            )
+            manifest_name = f"chunks/media_{index:04d}.json"
+            media_names = tuple(
+                f"chunks/media_{index:04d}_{part_index}_{lane}.mp4"
+                for part_index in range(len(sources))
+                for lane in range(connections)
+            )
+
+            def quota(ctx, estimate=estimate):
+                lanes = self._download_lanes(estimate)
+                return {"download": lanes}
+
+            def download(
+                ctx,
+                sources=sources,
+                start=start,
+                end=end,
+                index=index,
+                manifest_name=manifest_name,
+            ):
+                phase = next(
+                    p
+                    for p in self._ctx.scheduler.snapshot().phases
+                    if p.class_id == ctx.class_id and p.phase == ctx.phase
+                )
+                lanes = next(
+                    step.quota["download"]
+                    for group in phase.groups
+                    for step in group.steps
+                    if step.id == ctx.step_id
+                )
+                jobs = []
+                for part_index, part in enumerate(sources):
+                    lo, hi = max(start, part["start"]), min(end, part["end"])
+                    for lane in range(lanes):
+                        a, b = (
+                            lo + (hi - lo) * lane / lanes,
+                            lo + (hi - lo) * (lane + 1) / lanes,
+                        )
+                        name = f"chunks/media_{index:04d}_{part_index}_{lane}.mp4"
+                        jobs.append((part, a, b, name))
+
+                def fetch(job):
+                    part, a, b, name = job
+                    target = ctx.workspace.path(name)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    ctx.run_process(
+                        [
+                            "ffmpeg",
+                            "-v",
+                            "error",
+                            "-y",
+                            "-copyts",
+                            "-start_at_zero",
+                            "-ss",
+                            str(a - part["start"]),
+                            "-i",
+                            cached_source(ctx, part),
+                            "-to",
+                            str(b - part["start"]),
+                            "-map",
+                            "0:v:0?",
+                            "-map",
+                            "0:a:0?",
+                            "-c",
+                            "copy",
+                            "-avoid_negative_ts",
+                            "disabled",
+                            str(target),
+                        ]
+                    )
+                    return {
+                        "path": name,
+                        "start": a,
+                        "end": b,
+                        "media_start": a - part["start"],
+                    }
+
+                with ThreadPoolExecutor(max_workers=lanes) as pool:
+                    parts = list(pool.map(fetch, jobs))
+                ctx.workspace.path(manifest_name).write_text(
+                    json.dumps({"parts": parts}), encoding="utf-8"
+                )
 
             groups.append(
                 StepGroupSpec(
-                    f"download-{index}",
+                    step_id,
                     (
                         StepSpec(
-                            f"download-{index}",
+                            step_id,
                             download,
-                            writes=(name,),
-                            quota_fn=lambda ctx: {"download": 1},
+                            writes=(manifest_name, *media_names),
+                            quota_fn=quota,
+                            meta={"start": start, "end": end},
                         ),
                     ),
                 )
             )
+            downloads.append((step_id, (start, end), manifest_name, media_names))
 
-        def manifest(ctx):
-            parts, position = [], 0.0
-            for name in part_names:
-                item = json.loads(ctx.workspace.path(name).read_text("utf-8"))
-                parts.append(
-                    {**item, "start": position, "end": position + item["duration"]}
+        for kind, service in (("stt", stt), ("vlm", vlm)):
+            if service is None or kind not in meta["services"]:
+                continue
+            for index, (start, end) in enumerate(meta[f"{kind}_intervals"]):
+                step_id = f"{kind}_{index:04d}"
+                inputs = [item for item in downloads if overlaps((start, end), item[1])]
+                reads = tuple(
+                    FileSpec(phase="prepare", path=name)
+                    for item in inputs
+                    for name in (item[2], *item[3])
                 )
-                position += item["duration"]
-            ctx.workspace.path("media.json").write_text(
-                json.dumps({"parts": parts, "duration": position}), encoding="utf-8"
-            )
-            path = self._ctx.class_dir(ctx.class_id) / "meta.json"
-            metadata = {**meta, "duration": position}
-            path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+                runner = (
+                    service.run_stt_chunk if kind == "stt" else service.run_vlm_chunk
+                )
 
-        groups.append(
-            StepGroupSpec(
-                "manifest",
-                (
-                    StepSpec(
-                        "manifest",
-                        manifest,
-                        reads=tuple(
-                            FileSpec(phase="prepare", path=name) for name in part_names
-                        ),
-                        writes=("media.json",),
-                    ),
-                ),
-                depends_on=tuple(group.id for group in groups),
-            )
-        )
-        recognition_ids = []
-        for index in range(len(part_names)):
-            for kind, service in (("stt", stt), ("vlm", vlm)):
-                if service is None:
-                    continue
-                step_id = f"{kind}-{index:04d}"
-                recognition_ids.append(step_id)
-
-                def recognize(ctx, index=index, kind=kind, service=service):
-                    data = json.loads(
-                        ctx.workspace.path("media.json").read_text("utf-8")
+                def recognition_quota(ctx, kind=kind, start=start, end=end):
+                    if kind == "stt":
+                        return {"stt": 1, "ffmpeg": 1}
+                    limit = next(
+                        pool["limit"]
+                        for pool in self._ctx.scheduler.snapshot().pools
+                        if pool["id"] == "llm"
                     )
-                    part = data["parts"][index]
-                    seconds = max(
-                        1,
-                        float(
-                            self._settings.get(
-                                f"{kind}.chunk_seconds", 30 if kind == "stt" else 300
+                    return {
+                        "llm": min(
+                            8,
+                            limit,
+                            math.ceil((end - start) / meta["vlm_window_seconds"]),
+                        ),
+                        "ffmpeg": 1,
+                    }
+
+                def recognize(ctx, inputs=inputs, start=start, end=end, runner=runner):
+                    parts = []
+                    for item in inputs:
+                        for part in json.loads(
+                            ctx.workspace.path(item[2]).read_text("utf-8")
+                        )["parts"]:
+                            parts.append(
+                                {**part, "path": str(ctx.workspace.path(part["path"]))}
                             )
+                    ctx.workspace.path("media.json").write_text(
+                        json.dumps(
+                            {
+                                "parts": parts,
+                                "window_seconds": meta["vlm_window_seconds"],
+                            }
                         ),
+                        encoding="utf-8",
                     )
-                    position = part["start"]
-                    runner = (
-                        service.run_stt_chunk
-                        if kind == "stt"
-                        else service.run_vlm_chunk
-                    )
-                    while position < part["end"] and not ctx.is_cancelled():
-                        end = min(part["end"], position + seconds)
-                        runner(ctx, position, end)
-                        position = end
+                    runner(ctx, start, end)
 
                 writes = (f"{kind}/{step_id}.jsonl",)
                 if kind == "vlm":
-                    writes += (f"vlm/{step_id}.jpg",)
+                    window = meta["vlm_window_seconds"]
+                    writes += tuple(
+                        f"vlm/{step_id}/{i:04d}.jpg"
+                        for i in range(math.ceil((end - start) / window))
+                    )
                 groups.append(
                     StepGroupSpec(
                         step_id,
@@ -362,12 +787,35 @@ class InputPlugin(Plugin):
                             StepSpec(
                                 step_id,
                                 recognize,
-                                reads=(FileSpec(phase="prepare", path="media.json"),),
+                                reads=reads,
                                 writes=writes,
-                                quota_fn=lambda ctx, kind=kind: {kind: 1},
+                                quota_fn=recognition_quota,
+                                meta={"start": start, "end": end},
                             ),
                         ),
-                        depends_on=("manifest",),
+                        depends_on=tuple(item[0] for item in inputs),
+                    )
+                )
+                recognition.append((step_id, (start, end), writes[0]))
+
+        notes = self._ctx.service("notes")
+        if notes is not None and meta.get("chunks_enabled", True):
+            for index, interval in enumerate(meta["note_intervals"]):
+                inputs = [
+                    item
+                    for item in recognition
+                    if overlaps((interval["context_start"], interval["end"]), item[1])
+                ]
+                groups.append(
+                    notes.chunk_group(
+                        index,
+                        interval["start"],
+                        interval["end"],
+                        interval["context_start"],
+                        tuple(
+                            FileSpec(phase="prepare", path=item[2]) for item in inputs
+                        ),
+                        tuple(item[0] for item in inputs),
                     )
                 )
 
@@ -376,13 +824,15 @@ class InputPlugin(Plugin):
                 ("stt", "transcript.jsonl"),
                 ("vlm", "visual.jsonl"),
             ):
-                records = []
-                for name in recognition_ids:
-                    if name.startswith(kind + "-"):
-                        records.extend(
-                            read_log(ctx.workspace.path(f"{kind}/{name}.jsonl"))
-                        )
+                records = [
+                    record
+                    for item in recognition
+                    if item[0].startswith(kind + "_")
+                    for record in read_log(ctx.workspace.path(item[2]))
+                ]
                 records.sort(key=lambda item: float(item.get("start") or 0))
+                if kind == "vlm" and vlm is not None:
+                    records = vlm.merge_records(records)
                 with ctx.workspace.path(filename).open("w", encoding="utf-8") as handle:
                     for item in records:
                         handle.write(json.dumps(item, ensure_ascii=False) + "\n")
@@ -396,30 +846,42 @@ class InputPlugin(Plugin):
                         "merge",
                         merge,
                         reads=tuple(
-                            FileSpec(
-                                phase="prepare",
-                                path=f"{name.split('-')[0]}/{name}.jsonl",
-                            )
-                            for name in recognition_ids
+                            FileSpec(phase="prepare", path=item[2])
+                            for item in recognition
                         ),
                         writes=("transcript.jsonl", "visual.jsonl"),
                     ),
                 ),
-                depends_on=tuple(recognition_ids) or ("manifest",),
+                depends_on=tuple(item[0] for item in recognition)
+                or tuple(item[0] for item in downloads),
             )
         )
-        return groups
+        # Release early recognition work before later downloads consume its slots.
+        return sorted(
+            groups,
+            key=lambda group: max(
+                (step.meta.get("end", math.inf) for step in group.steps),
+                default=math.inf,
+            ),
+        )
 
 
 _INPUT_SETTINGS = [
+    SettingsSpec(
+        key="prepare.download_chunk_seconds",
+        label="下载分片时长（秒）",
+        type=SettingType.INT,
+        default=120,
+        group="媒体处理",
+    ),
     SettingsSpec(
         key="input.canvas_token",
         label="访问令牌",
         type=SettingType.STRING,
         default="",
         group="Canvas",
-        secret=True,
         env=("CANVAS_TOKEN",),
+        order=10,
     ),
     SettingsSpec(
         key="input.canvas_base_url",
@@ -428,6 +890,7 @@ _INPUT_SETTINGS = [
         default="https://oc.sjtu.edu.cn",
         group="Canvas",
         env=("CANVAS_BASE_URL",),
+        order=0,
     ),
     SettingsSpec(
         key="input.video_fps",

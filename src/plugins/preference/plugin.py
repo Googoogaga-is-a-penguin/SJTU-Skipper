@@ -15,7 +15,6 @@ ROLE_SCOPES = {
     "note_writer": Scope.NOTES,
     "note_review": Scope.NOTES,
 }
-PROPOSAL_ROLES = ("ask_instant", "ask_research")
 
 
 class PreferenceValue(TypedDict):
@@ -99,7 +98,9 @@ class PreferencePlugin(Plugin):
                     id="context", roles=context_roles, context=self._context
                 ),
             )
-        proposal_roles = tuple(role for role in PROPOSAL_ROLES if role in registered)
+        proposal_roles = tuple(
+            role for role in ("ask_instant", "ask_research") if role in registered
+        )
         if proposal_roles:
             agent.register_extension(
                 self.id,
@@ -165,7 +166,7 @@ class PreferencePlugin(Plugin):
                 try:
                     selected = frozenset(map(Scope, scopes))
                 except ValueError:
-                    raise ValueError("请选择问答、笔记或教学．") from None
+                    raise ValueError("请选择问答或笔记．") from None
                 after = Preference(text, selected)
             target = values.get("id", "")
             if op is not Operation.ADD and (not isinstance(target, str) or not target):

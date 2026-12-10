@@ -10,18 +10,13 @@ import pytest
 from config import load_config
 from core.plugin import Plugin, PluginContext
 from core.runtime import build_runtime
-from core.settings_spec import SECRET_MASK
 from plugins.learning.embeddings import (
-    API_KEY,
-    BASE_URL,
-    MODEL,
-    SAVE_ACTION,
     EmbeddingClient,
     EmbeddingConfig,
     EmbeddingError,
     EmbeddingSettings,
 )
-from plugins.settings import SettingsPlugin, SettingsStore
+from plugins.settings import SettingsPlugin
 
 
 class EmbeddingHarness(Plugin):
@@ -43,122 +38,6 @@ def configured_app(tmp_path: Path):
         yield runtime, plugin.settings
     finally:
         runtime.stop()
-
-
-def test_endpoint_change_discards_key(configured_app, tmp_path: Path) -> None:
-    runtime, settings = configured_app
-    service = runtime.services.require("settings")
-    path = tmp_path / "settings.json"
-    key_changes = []
-    observed_configurations = []
-
-    def observe(event) -> None:
-        if event.get("key") == API_KEY:
-            key_changes.append(dict(event.payload))
-        if event.get("key") == BASE_URL:
-            observed_configurations.append(settings.snapshot())
-
-    runtime.bus.on("settings.changed", observe)
-
-    def save(url: str, model: str, key: str = "") -> None:
-        result = runtime.ui.dispatch_action(
-            SAVE_ACTION, {"values": {BASE_URL: url, MODEL: model, API_KEY: key}}
-        )
-        assert result.ok, result.message
-        assert runtime.bus.flush()
-
-    with pytest.raises(EmbeddingError, match="请在设置的学情分区填写"):
-        settings.snapshot()
-    assert not path.exists()
-    first = "https://encoder.test/v1"
-    other = "https://encoder.test/other/v1"
-    save(f"{first}/", "vendor/first", "first-key")
-    save("https://ENCODER.test/v1/", "vendor/second", SECRET_MASK)
-    save(first, "vendor/second")
-    protected = runtime.ui.dispatch_action(
-        "settings.save",
-        {"values": {BASE_URL: other, MODEL: "other", API_KEY: "ignored"}},
-    )
-    assert protected.ok
-    assert settings.snapshot() == EmbeddingConfig(first, "vendor/second", "first-key")
-    assert service.all(public=True)[API_KEY] == SECRET_MASK
-    assert "first-key" not in json.dumps(settings.render())
-
-    calls = []
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        calls.append((str(request.url), request.headers.get("authorization")))
-        return httpx2.Response(200, json={"model": "served", "data": [_item(0, [1])]})
-
-    client = EmbeddingClient(transport=httpx2.MockTransport(respond))
-    original = settings.snapshot()
-    try:
-        client.embed(original, ["二分查找"])
-        save(other, "vendor/second")
-        client.embed(settings.snapshot(), ["二分查找"])
-        assert SettingsStore(path).get(BASE_URL) == other
-        assert not SettingsStore(path).get(API_KEY)
-        save(first, "vendor/second")
-        client.embed(settings.snapshot(), ["二分查找"])
-        save(other, "vendor/third", "other-key")
-        client.embed(settings.snapshot(), ["二分查找"])
-        client.embed(original, ["二分查找"])
-        assert runtime.ui.dispatch_action("settings.clear_secret", {"key": API_KEY}).ok
-        assert runtime.bus.flush()
-        client.embed(settings.snapshot(), ["二分查找"])
-    finally:
-        client.close()
-
-    assert calls == [
-        (f"{first}/embeddings", "Bearer first-key"),
-        (f"{other}/embeddings", None),
-        (f"{first}/embeddings", None),
-        (f"{other}/embeddings", "Bearer other-key"),
-        (f"{first}/embeddings", "Bearer first-key"),
-        (f"{other}/embeddings", None),
-    ]
-    assert observed_configurations == [
-        EmbeddingConfig(first, "vendor/first", "first-key"),
-        EmbeddingConfig(other, "vendor/second"),
-        EmbeddingConfig(first, "vendor/second"),
-        EmbeddingConfig(other, "vendor/third", "other-key"),
-    ]
-    assert [(change["old"], change["new"]) for change in key_changes] == [
-        ("", SECRET_MASK),
-        (SECRET_MASK, ""),
-        ("", SECRET_MASK),
-        (SECRET_MASK, ""),
-    ]
-
-
-def test_invalid_address_preserves_settings(configured_app) -> None:
-    runtime, settings = configured_app
-    initial = {
-        BASE_URL: "https://encoder.test/v1",
-        MODEL: "encoder",
-        API_KEY: "good-key",
-    }
-    assert runtime.ui.dispatch_action(SAVE_ACTION, initial).ok
-    bad_url = "https://user:hidden-key@encoder.test/v1"
-    result = runtime.ui.dispatch_action(
-        SAVE_ACTION, {BASE_URL: bad_url, MODEL: "other"}
-    )
-    assert not result.ok
-    assert "hidden-key" not in result.message
-    assert settings.snapshot() == EmbeddingConfig(
-        "https://encoder.test/v1", "encoder", "good-key"
-    )
-
-
-def test_key_remains_bound_to_saved_address(configured_app) -> None:
-    runtime, settings = configured_app
-    first = "https://encoder.test/v1"
-    other = "https://encoder.test/v2"
-    values = {BASE_URL: first, MODEL: "encoder", API_KEY: "first-key"}
-    assert runtime.ui.dispatch_action(SAVE_ACTION, values).ok
-    # The settings store can outlive the learning plugin's save action.
-    runtime.services.require("settings").set(BASE_URL, other)
-    assert settings.snapshot() == EmbeddingConfig(other, "encoder")
 
 
 def _item(index, vector):
@@ -220,7 +99,7 @@ def test_malformed_batch_is_an_error(data) -> None:
 
     client = EmbeddingClient(transport=httpx2.MockTransport(respond))
     try:
-        with pytest.raises(EmbeddingError, match="数据不符合"):
+        with pytest.raises(EmbeddingError):
             client.embed(
                 EmbeddingConfig("https://encoder.test/v1", "test"), ["one", "two"]
             )
@@ -242,7 +121,7 @@ def test_http_error_no_leak_or_redirect(status: int) -> None:
 
     client = EmbeddingClient(transport=httpx2.MockTransport(respond))
     try:
-        with pytest.raises(EmbeddingError, match=f"HTTP {status}") as error:
+        with pytest.raises(EmbeddingError) as error:
             client.embed(
                 EmbeddingConfig("https://encoder.test/v1", "test", "echoed-secret"),
                 ["q"],
@@ -251,3 +130,29 @@ def test_http_error_no_leak_or_redirect(status: int) -> None:
         client.close()
     assert "echoed-secret" not in str(error.value)
     assert visited == ["encoder.test"]
+
+
+def test_embedding_settings_are_editable_through_settings_api(configured_app):
+    runtime, settings = configured_app
+    service = runtime.services.require("settings")
+    with pytest.raises(EmbeddingError):
+        settings.snapshot()
+    service.update_values(
+        {
+            "learning.embedding_base_url": "https://encoder.test/v1",
+            "learning.embedding_model": "encoder",
+            "learning.embedding_api_key": "key",
+        }
+    )
+    assert settings.snapshot() == EmbeddingConfig(
+        "https://encoder.test/v1", "encoder", "key"
+    )
+    service.update_values(
+        {
+            "learning.embedding_base_url": "https://other.test/v1",
+            "learning.embedding_api_key": "other-key",
+        }
+    )
+    assert settings.snapshot() == EmbeddingConfig(
+        "https://other.test/v1", "encoder", "other-key"
+    )

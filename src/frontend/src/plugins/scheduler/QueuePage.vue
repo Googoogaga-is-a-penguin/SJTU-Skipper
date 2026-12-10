@@ -1,12 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
-import type { PhaseDetail, PhaseKey, PoolInfo, SchedulerState } from "../../api/schemas";
+import { ArrowDown, ArrowUp, X } from "@lucide/vue";
+import AppButton from "../../components/AppButton.vue";
+import AppProgress from "../../components/AppProgress.vue";
+import AgentLogButton from "../../components/AgentLogButton.vue";
+import { computed, ref } from "vue";
+import type {
+  PhaseDetail,
+  PhaseKey,
+  ReorderPhasesRequest,
+  SchedulerState,
+} from "../../api/schemas";
 import { requestJson } from "../../api/client";
 import { appStore } from "../../stores/app";
+import { useViewUpdates } from "../../core/viewUpdates";
 
-const state = ref<SchedulerState>({ pools: [], phase_order: [], phases: [] });
+const state = computed(() => appStore.state.schedulerState);
 const error = ref("");
 const busy = ref(false);
+const stateLabels = { pending: "未开始", running: "进行中", completed: "已完成" };
 const phases = computed(() =>
   state.value.phase_order
     .map((key) =>
@@ -14,18 +25,9 @@ const phases = computed(() =>
         (phase) => phase.class_id === key.class_id && phase.phase === key.phase,
       ),
     )
-    .filter((phase): phase is PhaseDetail => phase !== undefined),
+    .filter((phase): phase is PhaseDetail => phase !== undefined)
+    .concat(state.value.phases.filter((phase) => phase.state === "completed")),
 );
-let socket: WebSocket | undefined;
-
-async function refresh() {
-  try {
-    state.value = await requestJson<SchedulerState>("GET", "/api/scheduler/state");
-    error.value = "";
-  } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause);
-  }
-}
 async function reorder(index: number, offset: number) {
   const next = [...state.value.phase_order];
   const target = index + offset;
@@ -39,10 +41,14 @@ async function cancel(phase: PhaseDetail) {
     `/api/scheduler/phases/${encodeURIComponent(phase.class_id)}/${encodeURIComponent(phase.phase)}/cancel`,
   );
 }
-async function mutate(method: string, path: string, body?: unknown) {
+async function mutate(method: string, path: string, body?: ReorderPhasesRequest) {
   busy.value = true;
   try {
-    state.value = await requestJson<SchedulerState>(method, path, body);
+    await requestJson(method, path, body);
+    appStore.state.schedulerState = await requestJson<SchedulerState>(
+      "GET",
+      "/api/scheduler/state",
+    );
     error.value = "";
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
@@ -50,21 +56,20 @@ async function mutate(method: string, path: string, body?: unknown) {
     busy.value = false;
   }
 }
-function onMessage(event: MessageEvent<string>) {
-  try {
-    const message = JSON.parse(event.data) as { type?: string; payload?: SchedulerState };
-    if (message.type === "scheduler.updated" && message.payload) state.value = message.payload;
-  } catch {
-    /* Ignore malformed WebSocket frames. */
-  }
-}
-onMounted(() => {
-  void refresh();
-  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(`${protocol}//${location.host}/ws`);
-  socket.addEventListener("message", onMessage);
-});
-onUnmounted(() => socket?.close());
+useViewUpdates(
+  async () => {
+    try {
+      appStore.state.schedulerState = await requestJson<SchedulerState>(
+        "GET",
+        "/api/scheduler/state",
+      );
+      error.value = "";
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : String(cause);
+    }
+  },
+  () => false,
+);
 </script>
 
 <template>
@@ -73,10 +78,11 @@ onUnmounted(() => socket?.close());
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <section aria-label="资源池状态" class="pools">
       <h2>资源池</h2>
-      <p v-if="!state.pools.length">没有资源池状态．请刷新页面重试．</p>
-      <div v-for="(pool, index) in state.pools as PoolInfo[]" :key="pool.id" class="pool">
+      <p v-if="!state.pools.length">没有资源池状态．</p>
+      <div v-for="pool in state.pools" :key="pool.id" class="pool">
         <strong>{{ pool.title || pool.id }}</strong><span>{{ pool.used }} / {{ pool.limit }}</span>
-        <progress
+        <AppProgress
+          class="pool-progress"
           :max="pool.limit || 1"
           :value="pool.used"
           :aria-label="`${pool.title || pool.id} 使用量`"
@@ -94,52 +100,63 @@ onUnmounted(() => socket?.close());
         <header>
           <div>
             <strong>{{ phase.meta.title || phase.phase }}</strong
-            ><small>{{ phase.class_id }} · {{ phase.state }}</small>
+            ><small>课次：{{ phase.class_id }}，状态：{{ stateLabels[phase.state] }}</small>
           </div>
           <div class="actions">
-            <button
+            <AppButton
               type="button"
-              :disabled="busy || index === 0"
+              :disabled="busy || phase.state === 'completed' || index === 0"
+              variant="secondary"
+              :icon="ArrowUp"
+              icon-only
               aria-label="上移阶段"
+              title="上移阶段"
               @click="reorder(index, -1)"
-            >
-              ↑
-            </button><button
+            > </AppButton><AppButton
               type="button"
-              :disabled="busy || index === phases.length - 1"
+              :disabled="
+                busy || phase.state === 'completed' || index >= state.phase_order.length - 1
+              "
+              variant="secondary"
+              :icon="ArrowDown"
+              icon-only
               aria-label="下移阶段"
+              title="下移阶段"
               @click="reorder(index, 1)"
-            >
-              ↓
-            </button><button
+            > </AppButton><AppButton
               type="button"
-              :disabled="busy || ['completed', 'cancelled', 'failed'].includes(phase.state)"
+              :disabled="busy || phase.state === 'completed'"
+              :icon="X"
+              variant="secondary"
               @click="cancel(phase)"
             >
               取消
-            </button>
+            </AppButton>
           </div>
         </header>
         <ul>
           <li v-for="group in phase.groups" :key="group.id">
-            <span>{{ group.id }} · {{ group.state }}</span>
+            <span>{{ group.id }}（{{ stateLabels[group.state] }}）</span>
             <ul>
               <li v-for="step in group.steps" :key="step.id">
-                <button
-                  type="button"
-                  v-if="step.meta.agent === true || step.meta.type === 'agent'"
-                  class="step-link"
-                  @click="
-                    appStore.openPage({
-                      id: `agent:${phase.class_id}:${phase.phase}:${step.id}`,
-                      title: 'Agent 日志',
-                      kind: 'agent-log',
-                      props: { classId: phase.class_id, phase: phase.phase, stepId: step.id },
-                    })
+                <AgentLogButton
+                  :class-id="phase.class_id"
+                  :phase="phase.phase"
+                  :step-id="step.id"
+                  v-if="
+                    step.state === 'running' &&
+                    (step.meta.agent === true ||
+                      step.meta.type === 'agent' ||
+                      (phase.phase === 'note' && step.id === 'write') ||
+                      step.id === 'live_notes' ||
+                      step.id.startsWith('note_') ||
+                      step.id.startsWith('chunk_note_') ||
+                      step.id.startsWith('ask_'))
                   "
                 >
-                  {{ step.meta.title || step.id }} · {{ step.state }}
-                </button><span v-else>{{ step.meta.title || step.id }} · {{ step.state }}</span
+                  {{ step.meta.title || step.id }}（{{ stateLabels[step.state] }}）
+                </AgentLogButton><span v-else
+                  >{{ step.meta.title || step.id }}（{{ stateLabels[step.state] }}）</span
                 ><span v-if="step.error" class="error">{{ step.error }}</span>
               </li>
             </ul>
@@ -151,13 +168,59 @@ onUnmounted(() => socket?.close());
 </template>
 
 <style scoped>
-.step-link {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  text-align: left;
-  text-decoration: underline;
-  cursor: pointer;
+.queue-page {
+  padding: 0.8rem;
+  min-width: 0;
+}
+h1 {
+  font-size: 1.15rem;
+}
+h2 {
+  font-size: 1rem;
+}
+.pools,
+.phases {
+  display: grid;
+  gap: 0.65rem;
+  margin-bottom: 1rem;
+}
+.pool {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.4rem;
+}
+.pool-progress {
+  grid-column: 1 / -1;
+}
+.phase {
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  overflow-wrap: anywhere;
+}
+.phase header,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.phase header {
+  justify-content: space-between;
+}
+.phase small {
+  display: block;
+  color: var(--muted);
+  margin-top: 0.25rem;
+}
+.phase ul {
+  padding-left: 1.15rem;
+}
+.phase li {
+  margin: 0.4rem 0;
+}
+.error {
+  color: var(--error);
+  white-space: pre-wrap;
 }
 </style>

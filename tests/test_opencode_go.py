@@ -15,7 +15,7 @@ from integrations.opencode_go import (
 
 def test_start_device_flow(monkeypatch) -> None:
     def fake_post(url, *, json, timeout):
-        assert url == opencode_go.DEVICE_CODE_URL
+        assert url == "https://opencode.ai/console/auth/device/code"
         assert json["client_id"] == "opencode-cli"
         return httpx2.Response(
             200,

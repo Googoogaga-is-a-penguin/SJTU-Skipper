@@ -1,312 +1,160 @@
-import queue
-import threading
-from contextlib import contextmanager
 from types import SimpleNamespace
 
-from core.agent_types import (
-    AgentEventType,
-    ExecutionBlockKind,
-    ExecutionBlockStatus,
-    IpcMethod,
-    RuntimeFrameType,
-)
-from core.streams import StreamHub
-from plugins.agent import AgentService
-from plugins.notes.pipeline import NotesPipeline
-from plugins.notes.types import (
-    ChunkState,
-    GenerationState,
-    NotePhase,
-)
-from plugins.notes.view import OnStopAction
-from tests.support import FakeSettings
-from tests.test_agent import ScriptedRuntime
+import pytest
+
+from core.scheduler import GroupChannel, StepContext, StepWorkspace
+from core.scheduler.models import CancellationEvent
+from plugins.notes.prompts import NOTE_HEADERS
 
 
-@contextmanager
-def pipeline_context(tmp_path, script):
-    sdk = ScriptedRuntime(script)
-    settings = FakeSettings({"notes.concurrency": 4, "notes.chunks_enabled": False})
-    ctx = SimpleNamespace(
-        plugin_id="notes",
-        data_dir=tmp_path,
-        streams=StreamHub(),
-        llm=sdk,
-        events=SimpleNamespace(on=lambda *a, **k: None, emit=lambda *a, **k: None),
-        ui=SimpleNamespace(
-            refresh=lambda reason: None,
-            register_task_provider=lambda *a, **k: None,
-            unregister_action=lambda *a, **k: None,
-            register_action=lambda *a, **k: None,
-        ),
-        register_service=lambda *a: None,
-        require=lambda name: sdk if name == "llm" else settings,
-    )
-    agent = AgentService(ctx)
-    ctx.require = lambda name: {"settings": settings, "agent": agent, "llm": sdk}[name]
-    ctx.service = lambda name: None
-    pipeline = NotesPipeline()
-    pipeline.setup(ctx)
-    try:
-        yield pipeline, agent, sdk
-    finally:
-        pipeline.teardown()
+class WritingAgent:
+    def __init__(self, *, error=None, review_passed=True, body="Body"):
+        self.sessions = []
+        self.closed = []
+        self.error = error
+        self.review_passed = review_passed
+        self.body = body
+        self.prompts = []
+        self.inputs = []
+
+    def create_session(self, **kwargs):
+        session = SimpleNamespace(id=f"writer-{len(self.sessions)}", **kwargs)
+        self.sessions.append(session)
+        return session
+
+    def run(self, session_id, prompt, on_event=None):
+        self.prompts.append(prompt)
+        session = next(s for s in self.sessions if s.id == session_id)
+        self.inputs.append(
+            {name: session.workspace.text(name) for name in session.workspace.readonly}
+        )
+        for name in NOTE_HEADERS:
+            session.workspace.write(name, f"# {name}\n{self.body}\n")
+        return SimpleNamespace(error=self.error, review_passed=self.review_passed)
+
+    def close(self, session_id):
+        self.closed.append(session_id)
+
+    def cancel(self, session_id):
+        pass
 
 
-def test_stop_cancels_active_sessions(tmp_path):
-    started = queue.Queue()
-
-    def script(sdk, params):
-        started.put(params["session_id"])
-        assert sdk.cancelled[params["session_id"]].wait(5)
-        yield {"type": RuntimeFrameType.RESULT, "result": {"error": "cancelled"}}
-
-    with pipeline_context(tmp_path, script) as (pipeline, agent, sdk):
-        errors = queue.Queue()
-        threads = []
-        for role in ("note_writer", "note_review"):
-            session = agent.create_session(role, role=role, tools=[])
-
-            def execute(session=session):
-                try:
-                    pipeline._agent_run("lecture", session.id, "Wait")
-                except Exception as exc:
-                    errors.put(exc)
-                finally:
-                    agent.close(session.id)
-
-            thread = threading.Thread(target=execute)
-            thread.start()
-            threads.append(thread)
-        ids = [started.get(timeout=3) for _ in threads]
-        assert pipeline.stop("lecture")
-        for thread in threads:
-            thread.join(3)
-            assert not thread.is_alive()
-        assert all(sdk.cancelled[sid].is_set() for sid in ids)
-        assert errors.qsize() == 2
-        assert not pipeline.agent_tasks
+def test_writer_publishes_only_declared_notes(note_env, tmp_path):
+    pipeline, _, agent, _ = note_env
+    with StepWorkspace(tmp_path, "lecture", "note", "write") as workspace:
+        instruction = "Explain the proof"
+        workspace.path("lecture_source.md").write_text(
+            "Lecture material", encoding="utf-8"
+        )
+        ctx = StepContext(
+            "lecture",
+            "note",
+            "write",
+            "write",
+            workspace,
+            GroupChannel(),
+            CancellationEvent(),
+        )
+        pipeline._final(ctx, instruction)
+        workspace.commit(tuple(NOTE_HEADERS))
+        (session,) = agent.sessions
+        assert "lecture_source.md" in session.workspace.readonly
         assert (
-            pipeline.status("lecture")["generation_state"] == GenerationState.FINISHED
+            session.workspace.text("lecture_source.md")
+            == workspace.path("lecture_source.md").read_text()
         )
+        assert agent.prompts == [instruction]
+        generated = {name: workspace.path(name).read_bytes() for name in NOTE_HEADERS}
+    for name in NOTE_HEADERS:
+        assert (
+            tmp_path / "classes/lecture/phases/note" / name
+        ).read_bytes() == generated[name]
+    assert not (tmp_path / "classes/lecture/phases/note/lecture_source.md").exists()
+    assert agent.closed == [session.id]
 
 
-def test_writer_publishes_preview(tmp_path):
-    release = threading.Event()
-    changed = threading.Event()
-
-    def script(sdk, params):
-        yield {
-            "type": RuntimeFrameType.EVENT,
-            "name": AgentEventType.FILE,
-            "data": {
-                "file": "note_knowledge.md",
-                "content": "# Notes\n\nFirst theorem and all conditions.\n",
-            },
-        }
-        changed.set()
-        assert release.wait(5)
-        yield {
-            "type": RuntimeFrameType.RESULT,
-            "result": {"final_message": "Saved", "steps": 2, "review_passed": True},
-        }
-
-    with pipeline_context(tmp_path, script) as (pipeline, _, sdk):
-        streams = pipeline.ctx.streams
-        target = streams.start_session(
-            "target", meta={"course_name": "Target course", "date": "2026-11-10"}
+@pytest.mark.parametrize(
+    "error,passed",
+    [("Provider failed", True), (None, False)],
+)
+def test_writer_failure_closes_session(note_env, tmp_path, error, passed):
+    pipeline, _, agent, settings = note_env
+    agent.error, agent.review_passed = error, passed
+    settings.set("notes.review_enabled", True)
+    with StepWorkspace(tmp_path, "lecture", "note", "write") as workspace:
+        workspace.path("lecture_source.md").write_text("Source", encoding="utf-8")
+        ctx = StepContext(
+            "lecture",
+            "note",
+            "write",
+            "write",
+            workspace,
+            GroupChannel(),
+            CancellationEvent(),
         )
-        target.transcript.append("First theorem and all conditions.", start=0, end=4)
-        streams.end_session()
-        other = streams.start_session("other", meta={"course_name": "Other course"})
-        other.transcript.append("Unrelated lemma.", start=0, end=4)
-        assert pipeline.start(target.session_id)
-        try:
-            assert changed.wait(3)
-            (run,) = sdk.runs
-            assert set(run) == {"session_id", "instruction"}
-            declaration = sdk.sessions[run["session_id"]]
-            assert declaration["class_id"] == target.session_id
-            assert "Target course" in run["instruction"]
-            assert "2026-11-10" in run["instruction"]
-            assert "Other course" not in run["instruction"]
-            lecture = tmp_path / "sessions" / target.session_id
-            note = lecture / "notes" / "note_knowledge.md"
-            assert "First theorem" in note.read_text()
-            assert "未审阅" in note.read_text()
-            source = pipeline.source_path(target.session_id).read_text()
-            assert "First theorem" in source
-            assert "Unrelated lemma" not in source
-            assert pipeline.source_path(other.session_id) is None
-            assert pipeline.status(target.session_id)["phase"] != NotePhase.PUBLISHED
-        finally:
-            release.set()
-        with pipeline.condition:
-            assert pipeline.condition.wait_for(
-                lambda: (
-                    pipeline.status(target.session_id)["generation_state"]
-                    == GenerationState.FINISHED
-                ),
-                timeout=3,
-            )
-            status = pipeline.status(target.session_id)
-        assert status["phase"] == NotePhase.PUBLISHED, status["error"]
-        assert "First theorem" in note.read_text()
-        assert "未审阅" not in note.read_text()
+        with pytest.raises(RuntimeError):
+            pipeline._final(ctx, None)
+    assert agent.closed == [agent.sessions[0].id]
+    assert not pipeline._active
 
 
-def test_empty_finalization_releases_generation(tmp_path):
-    with pipeline_context(tmp_path, None) as (pipeline, agent, sdk):
-        session = pipeline.ctx.streams.start_session("empty-finalization")
-        session.input_done = True
-        with pipeline.condition:
-            assert pipeline.finalize(session.session_id)
-            pipeline._schedule(session.session_id)
-            assert (
-                pipeline.status(session.session_id)["generation_state"]
-                == GenerationState.NOT_STARTED
-            )
-            assert not pipeline.queue
-            assert not pipeline.stop(session.session_id)
-
-
-def test_chunk_only_completion_releases_generation(tmp_path):
-    with pipeline_context(tmp_path, None) as (pipeline, agent, sdk):
-        pipeline.settings.set("notes.chunks_enabled", True)
-        pipeline.settings.set("notes.on_stop", OnStopAction.SKIP)
-        session = pipeline.ctx.streams.start_session("chunk-completion")
-        with pipeline.condition:
-            state = pipeline._state(session.session_id)
-            assert (
-                pipeline.status(session.session_id)["generation_state"]
-                == GenerationState.GENERATING
-            )
-            state["chunks"] = [{"state": ChunkState.EMPTY, "index": 0, "end": 600}]
-            session.input_done = True
-            assert (
-                pipeline.status(session.session_id)["generation_state"]
-                == GenerationState.FINISHED
-            )
-            assert not pipeline.stop(session.session_id)
-            assert pipeline.delete(session.session_id)
-            assert (
-                pipeline.status(session.session_id)["generation_state"]
-                == GenerationState.NOT_STARTED
-            )
-
-
-def test_repeated_runs_share_activity(tmp_path):
-    count = 0
-
-    def script(sdk, params):
-        nonlocal count
-        count += 1
-        yield {
-            "type": RuntimeFrameType.EVENT,
-            "name": AgentEventType.EXECUTION,
-            "data": {
-                "block": {
-                    "id": f"run-{count}:text",
-                    "kind": ExecutionBlockKind.TEXT,
-                    "status": ExecutionBlockStatus.COMPLETED,
-                    "text": f"turn {count}",
-                }
-            },
-        }
-        yield {"type": RuntimeFrameType.RESULT, "result": {"final_message": "done"}}
-
-    with pipeline_context(tmp_path, script) as (pipeline, agent, sdk):
-        session = agent.create_session("writer", role="note_writer", tools=[])
-        try:
-            pipeline._agent_run("lecture", session.id, "First")
-            pipeline._agent_run("lecture", session.id, "Second")
-            tasks = pipeline.status("lecture")["tasks"]
-            assert len(tasks) == 1
-            main = tasks[0]["agents"]["main"]
-            assert main["session_id"] == session.id
-            assert [block["text"] for block in main["blocks"]] == ["turn 1", "turn 2"]
-        finally:
-            agent.close(session.id)
-
-
-def test_completed_chunk_message_is_rejected(tmp_path):
-    with pipeline_context(tmp_path, None) as (pipeline, agent, sdk):
-        session = agent.create_session("chunk", role="note_chunk", tools=[])
-        pipeline._agent_run("lecture", session.id, "Summarize")
-        agent.close(session.id)
-        result = pipeline.message(
-            {
-                "session_id": "lecture",
-                "agent_session_id": session.id,
-                "message": "Change",
-            }
+def test_header_only_notes_are_rejected(note_env, tmp_path):
+    pipeline, _, agent, _ = note_env
+    agent.body = ""
+    with StepWorkspace(tmp_path, "lecture", "note", "write") as workspace:
+        workspace.path("lecture_source.md").write_text("Source", encoding="utf-8")
+        ctx = StepContext(
+            "lecture",
+            "note",
+            "write",
+            "write",
+            workspace,
+            GroupChannel(),
+            CancellationEvent(),
         )
-        assert not result["ok"]
-        assert len(sdk.runs) == 1
-        assert not any(method == IpcMethod.REOPEN_SESSION for method, _ in sdk.calls)
+        with pytest.raises(RuntimeError):
+            pipeline._final(ctx, None)
 
 
-def test_message_releases_lock_before_ipc(tmp_path):
-    entered = threading.Event()
-    released = threading.Event()
-    running = threading.Event()
+def test_revision_agent_receives_previous_published_notes(
+    note_env, tmp_path, monkeypatch
+):
+    from core.scheduler import FileSpec, PhaseWorkspace
 
-    def script(sdk, params):
-        running.set()
-        assert sdk.cancelled[params["session_id"]].wait(5)
-        yield {"type": RuntimeFrameType.RESULT, "result": {"error": "cancelled"}}
+    pipeline, _, agent, _ = note_env
+    root = PhaseWorkspace(tmp_path, "lecture", "note")
+    for name in NOTE_HEADERS:
+        path = root.resolve(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# Existing\nPrevious body for {name}\n")
+    previous = {name: root.resolve(name).read_text() for name in NOTE_HEADERS}
+    root.resolve("lecture_source.md").write_text("Lecture source")
+    reads = tuple(
+        FileSpec(phase="note", path=name)
+        for name in (*NOTE_HEADERS, "lecture_source.md")
+    )
+    observed = {}
+    original_run = agent.run
 
-    with pipeline_context(tmp_path, script) as (pipeline, agent, sdk):
-        session = agent.create_session("writer", role="note_writer", tools=[])
-        original = sdk.call
-
-        def call(method, **params):
-            if method == IpcMethod.MESSAGE:
-                entered.set()
-                assert released.wait(5)
-                return {"accepted": False, "reason": "Agent session is closing"}
-            return original(method, **params)
-
-        sdk.call = call
-
-        def run():
-            try:
-                pipeline._agent_run("lecture", session.id, "Wait")
-            except RuntimeError:
-                pass
-            finally:
-                agent.close(session.id)
-
-        owner = threading.Thread(target=run)
-        owner.start()
-        assert running.wait(3)
-        results = queue.Queue()
-        sender = threading.Thread(
-            target=lambda: results.put(
-                pipeline.message(
-                    {
-                        "session_id": "lecture",
-                        "agent_session_id": session.id,
-                        "message": "Continue",
-                    }
-                )
-            )
+    def run(session_id, prompt, on_event=None):
+        session = next(
+            session for session in agent.sessions if session.id == session_id
         )
-        sender.start()
-        try:
-            assert entered.wait(3)
-            with pipeline.condition:
-                assert session.id in pipeline.agent_tasks
-            assert pipeline.stop("lecture")
-            released.set()
-            sender.join(3)
-            owner.join(3)
-            assert not sender.is_alive() and not owner.is_alive()
-            assert not results.get(timeout=1)["ok"]
-            assert not pipeline.agent_tasks
-        finally:
-            released.set()
-            if agent.get_session(session.id) is not None:
-                agent.cancel(session.id)
-            sender.join(3)
-            owner.join(3)
+        observed.update({name: session.workspace.text(name) for name in NOTE_HEADERS})
+        return original_run(session_id, prompt, on_event)
+
+    monkeypatch.setattr(agent, "run", run)
+    with StepWorkspace(tmp_path, "lecture", "note", "write", reads=reads) as workspace:
+        pipeline._final(
+            StepContext(
+                "lecture",
+                "note",
+                "write",
+                "write",
+                workspace,
+                GroupChannel(),
+                CancellationEvent(),
+            ),
+            "Revise the proof",
+        )
+    assert observed == previous

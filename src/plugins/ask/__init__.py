@@ -1,5 +1,5 @@
 from __future__ import annotations
 
-from .plugin import ACTION, AskPlugin
+from .plugin import AskPlugin
 
-__all__ = ["ACTION", "AskPlugin"]
+__all__ = ["AskPlugin"]

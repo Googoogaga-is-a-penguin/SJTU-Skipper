@@ -16,8 +16,16 @@ class NotesService:
             for p in self.pipeline.ctx.scheduler.snapshot().phases
         )
 
-    def generate(self, class_id, instruction=None, resume_session=False):
-        return self.pipeline.generate(class_id, instruction, resume_session)
+    def generate(self, class_id, instruction=None):
+        return self.pipeline.generate(class_id, instruction)
+
+    def chunk_group(self, index, start, end, context_start, reads, dependencies):
+        return self.pipeline.chunk_group(
+            index, start, end, context_start, reads, dependencies
+        )
+
+    def live_step(self, meta, stt, vlm):
+        return self.pipeline.live_step(meta, stt, vlm)
 
     def status(self, class_id=None):
         return self.pipeline.status(class_id)

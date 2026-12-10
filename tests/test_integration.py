@@ -1,263 +1,84 @@
-from __future__ import annotations
-
-import time
-from pathlib import Path
+import json
+import threading
 
 from config import load_config
-from core.agent_types import IpcMethod
+from core.plugin import Plugin
 from core.runtime import build_runtime
-from plugins.agent import AgentPlugin
-from plugins.ask.plugin import AskPlugin
+from core.scheduler import PhaseWorkspace
 from plugins.notes import NotesPlugin
+from plugins.notes.prompts import NOTE_HEADERS
 from plugins.reader import ReaderPlugin
-from plugins.settings.plugin import SettingsPlugin
-from tests.test_agent import ScriptedRuntime, StubLLMPlugin
+from plugins.settings import SettingsPlugin
+from tests.support import FakeLLM
+from tests.test_note_worker import WritingAgent
 
 
-def _notes_llm(contents, role):
-    def script(sdk, params):
-        declaration = sdk.sessions[params["session_id"]]
-        assert declaration["role"] == role
-        assert set(declaration["tools"]) == {"read", "grep", "glob", "edit", "write"}
-        for name, content in contents.items():
-            assert name in declaration["files"]
-            yield {
-                "type": "event",
-                "name": "agent.file",
-                "data": {"file": name, "content": content},
-            }
-        yield {"type": "result", "result": {"final_message": "Saved", "steps": 2}}
+class AgentFixture(Plugin):
+    id = "agent"
+    requires = ("settings",)
+    provides = ("agent",)
 
-    return ScriptedRuntime(script)
+    def __init__(self):
+        self.agent = WritingAgent()
+
+    def setup(self, ctx):
+        ctx.scheduler.register_pool(self.id, "llm", "LLM", default_limit=2)
+        ctx.register_service("agent", self.agent)
 
 
-def _wait_until(predicate, timeout: float = 8.0, interval: float = 0.05) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return False
-
-
-def test_chunk_notes_writes_three_files(tmp_path: Path) -> None:
-    cfg = load_config(data_dir=tmp_path)
-    llm = _notes_llm(
-        {
-            "note_knowledge.md": "# 知识\n\n" + "- 留数定理\n" * 5,
-            "note_gossip.md": "# 闲话\n\n" + "- 老师聊到 AI\n" * 3,
-            "note_notice.md": "# 通知\n\n" + "- 作业 3.1\n" * 3,
-        },
-        "note_chunk",
-    )
+def test_notes_scheduler_publishes_readable_notes_and_preserves_revisions(tmp_path):
+    agent = AgentFixture()
     runtime = build_runtime(
-        cfg,
-        plugins=[
-            SettingsPlugin(),
-            StubLLMPlugin(),
-            AgentPlugin(),
-            ReaderPlugin(),
-            NotesPlugin(),
-        ],
-        llm=llm,
+        load_config(data_dir=tmp_path),
+        llm=FakeLLM(),
+        plugins=[SettingsPlugin(), agent, ReaderPlugin(), NotesPlugin()],
     )
+    source = PhaseWorkspace(tmp_path, "lecture", "prepare").resolve("transcript.jsonl")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(
+        json.dumps({"start": 0, "end": 1, "text": "A theorem"}) + "\n", encoding="utf-8"
+    )
+    runtime.scheduler.create_phase("lecture", "prepare", ())
+    completed = threading.Event()
+
+    def observe(event):
+        if any(
+            phase["class_id"] == "lecture"
+            and phase["phase"] == "note"
+            and phase["state"] == "completed"
+            for phase in event.get("state", {}).get("phases", [])
+        ):
+            completed.set()
+
+    runtime.bus.on("scheduler.updated", observe)
     runtime.start()
     try:
         settings = runtime.services.require("settings")
-        settings.set("notes.chunk_seconds", 60)
-        settings.set("notes.on_stop", "skip")
-        session = runtime.hub.start_session("chunk-notes", meta={"course": "集成测试"})
-        session.transcript.append(
-            "今天我们讲留数定理。" * 80,
-            start=0.0,
-            end=60.0,
-            source="stt",
+        settings.set_many(
+            {"notes.chunks_enabled": False, "notes.review_enabled": False}
         )
-        session.visual.append(
-            "板书：$\\int_C f(z)dz = 2\\pi i \\sum Res$。" * 20,
-            start=0.0,
-            end=60.0,
-            source="vlm",
-        )
-        runtime.hub.end_session()
-        assert runtime.bus.flush(2.0)
-
-        notes = tmp_path / "sessions" / session.session_id / "notes"
-        expected = {
-            notes / "chunk_note_knowledge.md": "留数定理",
-            notes / "chunk_note_gossip.md": "老师聊到 AI",
-            notes / "chunk_note_notice.md": "作业 3.1",
-        }
-        assert _wait_until(
-            lambda: all(
-                path.is_file() and text in path.read_text(encoding="utf-8")
-                for path, text in expected.items()
+        notes = runtime.services.require("notes")
+        notes.generate("lecture")
+        assert completed.wait(3), "Note generation did not complete"
+        reader = runtime.services.require("reader")
+        documents = reader.list_documents("lecture")
+        assert {item["path"] for item in documents["published"]} == set(NOTE_HEADERS)
+        for name in NOTE_HEADERS:
+            published = runtime.data_dir / "classes/lecture/phases/note" / name
+            assert (
+                reader.get_content("lecture", "published", "note", name)["markdown"]
+                == published.read_text()
             )
-        ), "chunk notes were not published"
-        assert llm.runs, "chunk notes never started an SDK run"
-        assert any(
-            method == IpcMethod.CREATE_SESSION
-            and params["id"] == llm.runs[0]["session_id"]
-            and params.get("class_id") == session.session_id
-            for method, params in llm.calls
-        )
-    finally:
-        runtime.stop()
-
-
-def test_whole_lecture_publishes_notes_and_source(tmp_path: Path) -> None:
-    cfg = load_config(data_dir=tmp_path)
-    outline = (
-        "# 笔记：知识\n\n"
-        "## 留数定理\n\n"
-        "### 定义\n\n"
-        "设 $f$ 在 $D$ 内除有限个孤立奇点外解析……\n"
-    )
-    llm = _notes_llm(
-        {
-            "note_knowledge.md": outline,
-            "note_gossip.md": "# 闲话与分享\n\n",
-            "note_notice.md": "# 通知\n\n## 作业\n\n- 习题 3.1\n",
-        },
-        "note_writer",
-    )
-    runtime = build_runtime(
-        cfg,
-        plugins=[
-            SettingsPlugin(),
-            StubLLMPlugin(),
-            AgentPlugin(),
-            ReaderPlugin(),
-            NotesPlugin(),
-        ],
-        llm=llm,
-    )
-    runtime.start()
-    runtime.services.require("settings").set("notes.chunks_enabled", False)
-    runtime.services.require("settings").set("notes.review_enabled", False)
-    runtime.services.require("settings").set("notes.on_stop", "skip")
-    try:
-        session = runtime.hub.start_session(
-            "whole-lecture", meta={"course": "集成测试"}
-        )
-        from core.navigation import current_navigation
-
-        current_navigation().class_id = session.session_id
-        current_navigation().class_meta = session.meta
-        session.transcript.append(
-            "留数定理：设 f 在 D 内除有限个孤立奇点外解析……" * 30,
-            start=0.0,
-            end=60.0,
-            source="stt",
-        )
-        runtime.hub.end_session()
-        assert runtime.bus.flush(1.0)
-
-        result = runtime.ui.dispatch_action("notes.generate", {})
-        assert result.ok
-
-        notes = tmp_path / "sessions" / session.session_id / "notes"
-        knowledge = notes / "note_knowledge.md"
-        assert _wait_until(
-            lambda: (
-                runtime.services.require("notes").status(session.session_id)["phase"]
-                == "published"
+        completed.clear()
+        agent.agent.body = "Revised proof"
+        notes.generate("lecture", instruction="Revise the proof")
+        assert completed.wait(3), "Note revision did not complete"
+        for name in NOTE_HEADERS:
+            published = runtime.data_dir / "classes/lecture/phases/note" / name
+            assert (
+                reader.get_content("lecture", "published", "note", name)["markdown"]
+                == published.read_text()
             )
-        ), "the whole lecture was not published"
-
-        content = knowledge.read_text(encoding="utf-8")
-        assert "## 留数定理" in content
-        assert "生成中" not in content
-        source = (notes.parent / "lecture_source.md").read_text(encoding="utf-8")
-        assert "除有限个孤立奇点外解析" in source
-        assert "习题 3.1" in (notes / "note_notice.md").read_text(encoding="utf-8")
-        assert llm.runs, "whole lecture never started an SDK run"
-        assert any(
-            method == IpcMethod.CREATE_SESSION
-            and params["id"] == llm.runs[0]["session_id"]
-            and params.get("class_id") == session.session_id
-            for method, params in llm.calls
-        )
-    finally:
-        runtime.stop()
-
-
-def test_instant_ask_inserts_answer(
-    tmp_path: Path,
-) -> None:
-
-    cfg = load_config(data_dir=tmp_path)
-
-    def script(sdk, params):
-        yield {
-            "type": "event",
-            "name": "agent.delta",
-            "data": {"text": "**答**：第一段是在说定义．"},
-        }
-        yield {
-            "type": "result",
-            "result": {"final_message": "**答**：第一段是在说定义．", "steps": 1},
-        }
-
-    llm = ScriptedRuntime(script)
-    runtime = build_runtime(
-        cfg,
-        plugins=[
-            SettingsPlugin(),
-            StubLLMPlugin(),
-            AgentPlugin(),
-            ReaderPlugin(),
-            AskPlugin(),
-            NotesPlugin(),
-        ],
-        llm=llm,
-    )
-    runtime.start()
-    try:
-        session = runtime.hub.start_session(
-            "instant-asking", meta={"course": "集成测试"}
-        )
-        from core.navigation import current_navigation
-
-        current_navigation().class_id = session.session_id
-        current_navigation().class_meta = session.meta
-        assert runtime.bus.flush(1.0)
-        sid = session.session_id
-        knowledge = tmp_path / "sessions" / sid / "notes" / "note_knowledge.md"
-        knowledge.parent.mkdir(parents=True, exist_ok=True)
-        knowledge.write_text(
-            "## 第一节\n\n这是第一段笔记内容。\n\n第二段笔记内容。\n", encoding="utf-8"
-        )
-        open_result = runtime.ui.dispatch_action("notes.read", {"doc": "knowledge"})
-        assert open_result.ok
-
-        result = runtime.ui.dispatch_action(
-            "ask.ask",
-            {
-                "path": str(knowledge),
-                "selection": "这是第一段笔记内容。",
-                "question": "这一段的定义是什么？",
-                "intensity": "instant",
-            },
-        )
-        assert result.ok, result.message
-        assert _wait_until(
-            lambda: "第一段是在说定义" in knowledge.read_text(encoding="utf-8")
-        ), "the answer was never written into the note"
-
-        content = knowledge.read_text(encoding="utf-8")
-        assert content.index("第一段是在说定义") < content.index("第二段笔记内容。")
-        assert "这一段的定义是什么？" in content
-
-        declaration = next(
-            params for method, params in llm.calls if method == IpcMethod.CREATE_SESSION
-        )
-        prompt = llm.runs[-1]["instruction"]
-        assert "这是第一段笔记内容。" in prompt
-        assert "第二段笔记内容。" in prompt
-        assert "这一段的定义是什么？" in prompt
-        assert declaration["role"] == "ask_instant"
-        assert declaration["class_id"] == sid
-        assert declaration["tools"] == [], "instant asking must not expose tools"
+        assert len(agent.agent.prompts) == 2
     finally:
         runtime.stop()

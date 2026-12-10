@@ -9,9 +9,6 @@ from .agent_types import (
 from .events import (
     CLOCK_TICK,
     EVENT_ERROR,
-    SESSION_STARTED,
-    SESSION_STOPPED,
-    STREAM_APPENDED,
     Clock,
     Event,
     EventBus,
@@ -47,9 +44,6 @@ from .settings_spec import SettingsSpec, SettingType
 __all__ = [
     "CLOCK_TICK",
     "EVENT_ERROR",
-    "SESSION_STARTED",
-    "SESSION_STOPPED",
-    "STREAM_APPENDED",
     "AgentEvent",
     "AgentProfile",
     "AgentRunResult",

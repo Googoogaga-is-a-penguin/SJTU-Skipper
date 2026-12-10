@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +35,11 @@ from .sjtu_canvas_assistant.path_utils import (
     planned_file_path,
     unique_path_for_conflict,
 )
-from .sjtu_canvas_assistant.video_client import NEW_VIDEO_SERVICE_ROOT, SJTUVideoClient
+from .sjtu_canvas_assistant.video_client import (
+    NEW_VIDEO_SERVICE_ROOT,
+    NEW_VIDEO_UI_REFERER,
+    SJTUVideoClient,
+)
 
 _log = logging.getLogger("lecture_agent.integrations.sjtu_canvas")
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -113,15 +117,15 @@ class SJTUCatalog:
         token = self._token
         if not token:
             raise InputError(
-                "Canvas token 未配置。请在设置中填写 input.canvas_token，"
-                "或将 CANVAS_TOKEN 写入 .env 文件。"
+                "Canvas token 未配置．请在设置中填写 input.canvas_token，"
+                "或将 CANVAS_TOKEN 写入 .env 文件．"
             )
         return token
 
     def _canvas_client(self) -> CanvasClient:
         with self._lock:
             if self._closed:
-                raise InputError("catalog 已关闭")
+                raise InputError("课程目录已关闭．")
             if self._canvas is None:
                 self._canvas = CanvasClient(
                     base_url=self._base_url,
@@ -137,7 +141,7 @@ class SJTUCatalog:
         try:
             yield
         except CanvasAuthError:
-            raise InputError("Canvas token 无效，请在设置中更新 input.canvas_token。")
+            raise InputError("Canvas token 无效．请在设置中更新 input.canvas_token．")
         except CanvasNetworkError as exc:
             raise InputError(f"Canvas 网络错误：{exc}")
         except CanvasAPIError as exc:
@@ -147,7 +151,7 @@ class SJTUCatalog:
         cid = str(course_id)
         with self._lock:
             if self._closed:
-                raise InputError("catalog 已关闭")
+                raise InputError("课程目录已关闭．")
             if cid not in self._video_clients:
                 self._video_clients[cid] = SJTUVideoClient(
                     canvas_base_url=self._base_url,
@@ -156,8 +160,8 @@ class SJTUCatalog:
                 )
             return self._video_clients[cid]
 
-    def _reset_video_client(self, course_id: str) -> SJTUVideoClient:
-        """Force a fresh video client (e.g. after auth error)."""
+    def _discard_video_client(self, course_id: str) -> None:
+        """Remove authorization for this course without changing other courses."""
         cid = str(course_id)
         with self._lock:
             old = self._video_clients.pop(cid, None)
@@ -166,7 +170,34 @@ class SJTUCatalog:
                 old.close()
             except (OSError, RuntimeError):
                 _log.exception("Cannot close the previous video client for %s", cid)
-        return self._video_client_for(cid)
+
+    def _reset_video_client(self, course_id: str) -> SJTUVideoClient:
+        """Create a client without cached authorization for this course."""
+        self._discard_video_client(course_id)
+        return self._video_client_for(course_id)
+
+    def _with_video_auth[T](
+        self,
+        course_id: str,
+        operation: Callable[[SJTUVideoClient], T],
+        label: str,
+    ) -> T:
+        """Renew authorization once, then stop if the operation still fails."""
+
+        def run(vc: SJTUVideoClient) -> T:
+            vc.resolve_course_video_auth(int(course_id))
+            return operation(vc)
+
+        try:
+            try:
+                return run(self._video_client_for(course_id))
+            except VideoAuthError:
+                return run(self._reset_video_client(course_id))
+        except VideoAuthError as exc:
+            self._discard_video_client(course_id)
+            raise InputError(f"课程 {course_id} 的视频授权更新后仍失败．") from exc
+        except (VideoIntegrationError, VideoNetworkError) as exc:
+            raise InputError(f"{label}：{exc}") from exc
 
     def list_courses(self, active_only: bool = True) -> list[dict[str, Any]]:
         """Return Canvas courses: id, name, term, teacher, course_code.
@@ -177,7 +208,7 @@ class SJTUCatalog:
         try:
             courses = client.list_courses(active_only=active_only)
         except CanvasAuthError:
-            raise InputError("Canvas token 无效，请在设置中更新 input.canvas_token。")
+            raise InputError("Canvas token 无效．请在设置中更新 input.canvas_token．")
         except CanvasNetworkError as exc:
             raise InputError(f"Canvas 网络错误：{exc}")
         except (CanvasAPIError, CanvasPermissionError, CanvasNotFoundError) as exc:
@@ -438,9 +469,7 @@ class SJTUCatalog:
 
         kinds = sum([bool(files), bool(text), bool(url)])
         if kinds != 1:
-            raise InputError(
-                "必须且只能提供一种提交内容：--file（可重复）、--text 或 --url。"
-            )
+            raise InputError("请选择一种提交内容：--file（可重复）、--text 或 --url．")
         cid = int(course_id)
         aid = int(assignment_id)
         client = self._canvas_client()
@@ -450,7 +479,7 @@ class SJTUCatalog:
 
         warnings: list[str] = []
         if assignment.published is False:
-            raise InputError("该作业未发布，无法提交。")
+            raise InputError("该作业未发布，无法提交．")
 
         now = datetime.now(UTC)
 
@@ -466,16 +495,16 @@ class SJTUCatalog:
         unlock_at = _parse(assignment.unlock_at)
         lock_at = _parse(assignment.lock_at)
         if unlock_at and now < unlock_at:
-            raise InputError(f"作业尚未开放提交（解锁于 {assignment.unlock_at}）。")
+            raise InputError(f"作业尚未开放提交，将于 {assignment.unlock_at} 开放．")
         if lock_at and now > lock_at:
             warnings.append(
-                f"已过最终锁定时间 {assignment.lock_at}，Canvas 可能拒绝提交。"
+                f"已过最终锁定时间 {assignment.lock_at}，Canvas 可能拒绝提交．"
             )
 
         due_at = self._assignment_due_at(assignment)
         due = _parse(due_at)
         if due and now > due:
-            warnings.append(f"已过截止时间 {due_at}，本次提交会被标记为 late。")
+            warnings.append(f"已过截止时间 {due_at}，本次提交会被标记为 late．")
 
         submission_type = ""
         file_paths: list[Path] = []
@@ -484,7 +513,9 @@ class SJTUCatalog:
             for raw in files:
                 p = Path(raw).expanduser()
                 if not p.is_file():
-                    raise InputError(f"提交文件不存在或不是文件：{raw}")
+                    raise InputError(
+                        f"提交文件不存在或不是文件：{raw}．请选择有效文件．"
+                    )
                 file_paths.append(p)
             allowed = [ext.lower().lstrip(".") for ext in assignment.allowed_extensions]
             if allowed:
@@ -495,8 +526,8 @@ class SJTUCatalog:
                 ]
                 if bad:
                     raise InputError(
-                        f"文件类型不被允许：{', '.join(bad)}；"
-                        f"允许的扩展名：{', '.join(allowed)}"
+                        f"文件类型不被允许：{', '.join(bad)}．"
+                        f"请选择扩展名为 {', '.join(allowed)} 的文件．"
                     )
         elif text:
             submission_type = "online_text_entry"
@@ -506,14 +537,14 @@ class SJTUCatalog:
         allowed_types = list(assignment.submission_types)
         if submission_type not in allowed_types:
             raise InputError(
-                f"该作业不支持 {submission_type} 提交；"
-                f"支持的类型：{', '.join(allowed_types) or '无'}"
+                f"该作业不支持 {submission_type} 提交．"
+                f"请选择支持的类型：{', '.join(allowed_types) or '无'}．"
             )
 
         if previous.submitted_at:
             warnings.append(
                 f"已有提交记录（{previous.submitted_at}，第 {previous.attempt or '?'} 次），"
-                "本次将作为新的提交版本覆盖当前版本。"
+                "本次将作为新的提交版本覆盖当前版本．"
             )
 
         plan = {
@@ -563,7 +594,7 @@ class SJTUCatalog:
                 # Uploaded files stay attached to the user's drafts; report them.
                 raise InputError(
                     "提交过程中断，已上传但未提交的附件："
-                    + ", ".join(f"{u['name']}#{u['file_id']}" for u in uploaded)
+                    f"{', '.join(f'{u["name"]}#{u["file_id"]}' for u in uploaded)}．"
                 )
             raise
 
@@ -639,26 +670,38 @@ class SJTUCatalog:
                 and target.exists()
                 and (not file.size or target.stat().st_size == file.size)
             ):
-                add_record(file, target, "skipped", "already exists")
+                add_record(file, target, "skipped", "文件已存在，已跳过下载．")
                 continue
             if file.locked:
-                add_record(file, target, "failed", "file is locked in Canvas")
+                add_record(file, target, "failed", "文件已锁定．")
                 continue
             if not file.url:
-                add_record(file, target, "failed", "missing download URL")
+                add_record(
+                    file,
+                    target,
+                    "failed",
+                    "文件缺少下载地址．",
+                )
                 continue
             if target.exists() and file.size and target.stat().st_size != file.size:
                 target = unique_path_for_conflict(target, used_targets, file.id)
                 used_targets.append(target)
 
             if dry_run:
-                add_record(file, target, "would_download", "dry run")
+                add_record(
+                    file, target, "would_download", "下载计划已生成，尚未下载文件．"
+                )
                 continue
 
             try:
                 client.download_file(file, target)
             except (AssistantError, OSError) as exc:
-                add_record(file, target, "failed", str(exc))
+                add_record(
+                    file,
+                    target,
+                    "failed",
+                    f"下载失败：{exc}",
+                )
             else:
                 add_record(file, target, "downloaded", size=target.stat().st_size)
 
@@ -683,22 +726,11 @@ class SJTUCatalog:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         """Return VOD recordings for a Canvas course."""
-        vc = self._video_client_for(course_id)
-        cid_int = int(course_id)
-        try:
-            vc.resolve_course_video_auth(cid_int)
-        except VideoAuthError as exc:
-            _log.warning("Video auth failed for course %s: %s", course_id, exc)
-            raise InputError(
-                f"无法获取课程 {course_id} 的视频授权，可能是该课程无视频或授权已过期。"
-            )
-        except (VideoIntegrationError, VideoNetworkError) as exc:
-            raise InputError(f"视频服务错误：{exc}")
-
-        try:
-            videos = vc.list_course_videos(cid_int, limit=max(1, int(limit)))
-        except (VideoAuthError, VideoIntegrationError, VideoNetworkError) as exc:
-            raise InputError(f"获取录播列表失败：{exc}")
+        videos = self._with_video_auth(
+            course_id,
+            lambda vc: vc.list_course_videos(int(course_id), limit=max(1, int(limit))),
+            "获取录播列表失败",
+        )
 
         result: list[dict[str, Any]] = []
         for v in videos:
@@ -716,31 +748,14 @@ class SJTUCatalog:
 
     def get_recording_url(self, course_id: str, video_id: str) -> str:
         """Resolve a VOD playback stream URL."""
-        vc = self._video_client_for(course_id)
-        cid_int = int(course_id)
-        try:
-            vc.resolve_course_video_auth(cid_int)
-            info = vc.get_video_info(cid_int, video_id)
-        except VideoAuthError as exc:
-            raise InputError(f"视频授权失败：{exc}")
-        except (VideoIntegrationError, VideoNetworkError) as exc:
-            raise InputError(f"获取视频信息失败：{exc}")
-
+        info = self._with_video_auth(
+            course_id,
+            lambda vc: vc.get_video_info(int(course_id), video_id),
+            "获取视频信息失败",
+        )
         url = info.get_stream_url() or ""
         if not url:
-            _log.info("No stream URL in first attempt, retrying auth for %s", video_id)
-            self._reset_video_client(course_id)
-            vc2 = self._video_client_for(course_id)
-            try:
-                vc2.resolve_course_video_auth(cid_int)
-                info2 = vc2.get_video_info(cid_int, video_id)
-                url = info2.get_stream_url() or ""
-            except (VideoIntegrationError, VideoNetworkError) as exc:
-                raise InputError(f"重试获取视频 URL 失败：{exc}")
-        if not url:
-            raise InputError(
-                f"未找到视频 {video_id} 的播放地址。可能该视频无可播放的流。"
-            )
+            raise InputError(f"未找到视频 {video_id} 的播放地址．")
         return url
 
     def get_recording_streams(self, course_id: str, video_id: str) -> dict[str, str]:
@@ -751,15 +766,11 @@ class SJTUCatalog:
         Keys are stringified view numbers.
         """
 
-        vc = self._video_client_for(course_id)
-        cid_int = int(course_id)
-        try:
-            vc.resolve_course_video_auth(cid_int)
-            info = vc.get_video_info(cid_int, video_id)
-        except VideoAuthError as exc:
-            raise InputError(f"视频授权失败：{exc}")
-        except (VideoIntegrationError, VideoNetworkError) as exc:
-            raise InputError(f"获取视频信息失败：{exc}")
+        info = self._with_video_auth(
+            course_id,
+            lambda vc: vc.get_video_info(int(course_id), video_id),
+            "获取视频信息失败",
+        )
 
         views: dict[int, str] = {}
         for item in getattr(info, "play_items", None) or []:
@@ -805,9 +816,9 @@ class SJTUCatalog:
         try:
             courses = client.list_courses(active_only=True)
         except AssistantError as exc:
-            raise InputError(f"无法获取课程列表以获取直播令牌：{exc}")
+            raise InputError(f"获取课程列表失败，未能获取直播令牌：{exc}")
         if not courses:
-            raise InputError("没有活跃的 Canvas 课程，无法获取视频访问令牌。")
+            raise InputError("没有活跃的 Canvas 课程，无法获取视频访问令牌．")
 
         errors: list[str] = []
         for course in courses:
@@ -828,15 +839,13 @@ class SJTUCatalog:
                 errors.append(f"  - {course.name or cid}: {exc}")
                 continue
 
-        raise InputError(
-            "无法获取视频访问令牌。已尝试所有活跃课程，均未成功：\n" + "\n".join(errors)
-        )
+        raise InputError("所有活跃课程均未能获取视频访问令牌：\n" + "\n".join(errors))
 
     def _live_headers(self, token: str) -> dict[str, str]:
         """Build HTTP headers for the live API given a token."""
         headers = {
             "Accept": "application/json, text/plain, */*",
-            "Referer": "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/",
+            "Referer": NEW_VIDEO_UI_REFERER,
         }
         if token.startswith("eyJ"):
             headers["jwt-token"] = token
@@ -876,16 +885,18 @@ class SJTUCatalog:
                 )
                 resp.raise_for_status()
             except httpx2.HTTPStatusError as exc:
-                raise InputError(f"直播列表查询失败 (HTTP {exc.response.status_code})")
+                raise InputError(
+                    f"直播列表查询失败（HTTP {exc.response.status_code}）．"
+                )
             except httpx2.TimeoutException:
-                raise InputError("直播列表查询超时")
+                raise InputError("直播列表查询超时．")
             except httpx2.TransportError as exc:
                 raise InputError(f"直播列表网络错误：{exc}")
 
         try:
             payload = resp.json()
         except ValueError:
-            raise InputError("直播列表返回了非 JSON 响应。")
+            raise InputError("直播列表响应不是 JSON．")
 
         data = payload.get("data") if isinstance(payload, dict) else payload
         records = (data.get("records") if isinstance(data, dict) else None) or []
@@ -927,16 +938,18 @@ class SJTUCatalog:
                 )
                 resp.raise_for_status()
             except httpx2.HTTPStatusError as exc:
-                raise InputError(f"直播设备查询失败 (HTTP {exc.response.status_code})")
+                raise InputError(
+                    f"直播设备查询失败（HTTP {exc.response.status_code}）．"
+                )
             except httpx2.TimeoutException:
-                raise InputError("直播设备查询超时")
+                raise InputError("直播设备查询超时．")
             except httpx2.TransportError as exc:
                 raise InputError(f"直播设备网络错误：{exc}")
 
         try:
             payload = resp.json()
         except ValueError:
-            raise InputError("直播设备列表返回了非 JSON 响应。")
+            raise InputError("直播设备列表响应不是 JSON．")
 
         data = payload.get("data") if isinstance(payload, dict) else payload
         devices = (

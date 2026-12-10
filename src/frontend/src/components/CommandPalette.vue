@@ -3,13 +3,12 @@ import { computed, nextTick, ref, watch } from "vue";
 import { commands } from "../core/pluginRegistry";
 import { appStore } from "../stores/app";
 const query = ref("");
+const selected = ref(0);
 const searchInput = ref<HTMLInputElement | null>(null);
 const dialog = ref<HTMLDialogElement | null>(null);
 const filtered = computed(() =>
   commands.filter((command) =>
-    `${command.title} ${command.description ?? ""}`
-      .toLowerCase()
-      .includes(query.value.toLowerCase()),
+    `${command.id} ${command.title} ${command.description}`.toLowerCase().includes(query.value.toLowerCase()),
   ),
 );
 watch(
@@ -17,15 +16,38 @@ watch(
   async (open) => {
     if (open) {
       query.value = "";
+      selected.value = 0;
       await nextTick();
       dialog.value?.showModal();
       searchInput.value?.focus();
     } else dialog.value?.close();
   },
 );
-function run(action: (typeof commands)[number]): void {
+watch(query, () => {
+  selected.value = 0;
+});
+async function run(action: (typeof commands)[number]): Promise<void> {
   appStore.state.paletteOpen = false;
-  void action.run();
+  try {
+    await action.run();
+  } catch (error) {
+    appStore.toast(error instanceof Error ? error.message : String(error), "error");
+  }
+}
+function keydown(event: KeyboardEvent): void {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const count = filtered.value.length;
+    selected.value = count
+      ? (selected.value + (event.key === "ArrowDown" ? 1 : count - 1)) % count
+      : 0;
+  } else if (event.key === "Enter") {
+    const action = filtered.value[selected.value];
+    if (action) {
+      event.preventDefault();
+      void run(action);
+    }
+  }
 }
 </script>
 
@@ -40,9 +62,24 @@ function run(action: (typeof commands)[number]): void {
     @cancel.prevent="appStore.state.paletteOpen = false"
   >
     <section class="palette">
-      <input ref="searchInput" v-model="query" placeholder="搜索命令">
-      <button v-for="item in filtered" :key="item.id" type="button" @click="run(item)">
-        <strong>{{ item.title }}</strong><small>{{ item.description }}</small>
+      <input
+        ref="searchInput"
+        v-model="query"
+        aria-label="搜索命令"
+        placeholder="搜索命令"
+        @keydown="keydown"
+      >
+      <button
+        v-for="(item, index) in filtered"
+        :key="item.id"
+        type="button"
+        :class="{ selected: index === selected }"
+        @click="run(item)"
+      >
+        <component :is="item.icon" :size="18" aria-hidden="true" />
+        <span class="command-text"
+          ><strong>{{ item.title }}</strong><small>{{ item.description }}</small></span
+        >
       </button>
       <p v-if="!filtered.length">没有匹配的命令．请更换搜索词．</p>
     </section>
@@ -96,11 +133,19 @@ input {
 }
 button {
   display: flex;
-  justify-content: space-between;
-  gap: 20px;
+  align-items: center;
+  gap: 12px;
   cursor: pointer;
 }
-button:hover {
+.command-text {
+  display: grid;
+  gap: 4px;
+}
+button > svg {
+  flex-shrink: 0;
+}
+button:hover,
+button.selected {
   background: var(--accent-soft);
 }
 small,

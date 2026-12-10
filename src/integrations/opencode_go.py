@@ -15,13 +15,6 @@ from urllib.parse import urljoin
 
 import httpx2
 
-DEVICE_CODE_URL = "https://opencode.ai/console/auth/device/code"
-TOKEN_URL = "https://opencode.ai/console/auth/device/token"
-OAUTH_CLIENT_ID = "opencode-cli"
-# The device endpoint advertises relative paths ("/console/device?..."), which a
-# browser or a markdown link would resolve against this application.
-CONSOLE_BASE_URL = "https://opencode.ai"
-
 
 class OpenCodeGoError(RuntimeError):
     """OpenCode Go authorization or token refresh failed."""
@@ -68,8 +61,8 @@ def start_device_flow() -> DeviceFlow:
 
     try:
         response = httpx2.post(
-            DEVICE_CODE_URL,
-            json={"client_id": OAUTH_CLIENT_ID, "supports_org_scope": True},
+            "https://opencode.ai/console/auth/device/code",
+            json={"client_id": "opencode-cli", "supports_org_scope": True},
             timeout=30,
         )
     except httpx2.HTTPError as exc:
@@ -89,7 +82,8 @@ def start_device_flow() -> DeviceFlow:
     )
     if not device_code or not verification:
         raise OpenCodeGoError("OpenCode 授权响应缺少 device_code/verification_uri。")
-    verification = urljoin(CONSOLE_BASE_URL + "/", verification)
+    # The endpoint can return a relative verification path.
+    verification = urljoin("https://opencode.ai/", verification)
     return DeviceFlow(
         device_code=device_code,
         user_code=user_code,
@@ -104,11 +98,11 @@ def poll_device_token(flow: DeviceFlow) -> TokenSet | None:
 
     try:
         response = httpx2.post(
-            TOKEN_URL,
+            "https://opencode.ai/console/auth/device/token",
             json={
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                 "device_code": flow.device_code,
-                "client_id": OAUTH_CLIENT_ID,
+                "client_id": "opencode-cli",
             },
             timeout=30,
         )
@@ -144,11 +138,11 @@ def refresh_access_token(refresh_token: str) -> TokenSet:
         raise OpenCodeGoError("OpenCode Go refresh token 不存在，请重新关联套餐。")
     try:
         response = httpx2.post(
-            TOKEN_URL,
+            "https://opencode.ai/console/auth/device/token",
             json={
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
-                "client_id": OAUTH_CLIENT_ID,
+                "client_id": "opencode-cli",
             },
             timeout=30,
         )
@@ -166,9 +160,6 @@ def refresh_access_token(refresh_token: str) -> TokenSet:
 
 
 __all__ = [
-    "DEVICE_CODE_URL",
-    "OAUTH_CLIENT_ID",
-    "TOKEN_URL",
     "DeviceFlow",
     "OpenCodeGoError",
     "TokenSet",

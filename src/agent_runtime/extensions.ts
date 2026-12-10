@@ -1,27 +1,43 @@
-import { type } from "@oh-my-pi/pi-ai";
 import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { parseReviewReport } from "./review";
 import type { SessionExtensions } from "./schemas";
 
-export interface CallbackRequest {
+interface CallbackBase {
   session_id: string;
   role: string;
-  kind: "tool" | "completion_hook" | "context";
   name: string;
-  arguments: Record<string, unknown>;
 }
-export type RuntimeCallback = (request: CallbackRequest, signal?: AbortSignal) => Promise<unknown>;
+export type CallbackRequest = CallbackBase &
+  (
+    | { kind: "context"; arguments: object }
+    | { kind: "tool"; arguments: { parameters: unknown; workspace: Record<string, string> } }
+    | {
+        kind: "completion_hook";
+        arguments: {
+          text: string;
+          tool_calls: ToolCallRecord[];
+          workspace: Record<string, string>;
+        };
+      }
+  );
+export interface CompletionHookResult {
+  continue: string;
+}
+export interface ExtensionToolResult {
+  content: { type: "text"; text: string }[];
+  details: Record<string, unknown>;
+  isError?: boolean;
+}
+export type CallbackResult = string | ExtensionToolResult | CompletionHookResult | null;
+export type RuntimeCallback = (
+  request: CallbackRequest,
+  signal?: AbortSignal,
+) => Promise<CallbackResult>;
 export interface ToolCallRecord {
   name: string;
   arguments: unknown;
   result: unknown;
 }
-const hookResultSchema = type({ continue: type("string").atLeastLength(1) });
-const toolResultSchema = type({
-  content: type({ type: "'text'", text: "string" }).array(),
-  details: { "[string]": "unknown" },
-  "isError?": "boolean",
-});
 interface CompletionHook {
   name: string;
   run: () => Promise<{ continue: string } | null>;
@@ -31,7 +47,7 @@ export async function completionHooks(
   text: string,
   targets: readonly string[] | undefined,
   hooks: NonNullable<SessionExtensions["completion_hooks"]>,
-  invoke: (name: string) => Promise<unknown>,
+  invoke: (name: string) => Promise<CompletionHookResult | null>,
 ): Promise<string[]> {
   const pipeline: CompletionHook[] = [];
   if (targets !== undefined)
@@ -64,9 +80,8 @@ export async function completionHooks(
       run: async () => {
         const result = await invoke(name);
         if (result === null) return null;
-        const parsed = hookResultSchema.assert(result);
-        if (!parsed.continue.trim()) throw new Error(`Invalid completion hook result: ${name}`);
-        return parsed;
+        if (!result.continue.trim()) throw new Error(`Invalid completion hook result: ${name}`);
+        return result;
       },
     });
   }
@@ -80,7 +95,7 @@ export async function completionHooks(
 
 export function extensionTools(
   tools: NonNullable<SessionExtensions["tools"]>,
-  invoke: (name: string, parameters: unknown, signal?: AbortSignal) => Promise<unknown>,
+  invoke: (name: string, parameters: unknown, signal?: AbortSignal) => Promise<ExtensionToolResult>,
 ): ToolDefinition[] {
   return tools.map((tool) => ({
     name: tool.name,
@@ -88,9 +103,6 @@ export function extensionTools(
     description: tool.description,
     parameters: tool.parameters as ToolDefinition["parameters"],
     loadMode: "essential",
-    execute: async (_id, parameters, signal) => {
-      const result = await invoke(tool.name, parameters, signal);
-      return toolResultSchema.assert(result);
-    },
+    execute: (_id, parameters, signal) => invoke(tool.name, parameters, signal),
   }));
 }

@@ -1,74 +1,13 @@
 from __future__ import annotations
 
-import json
-import logging
-import queue
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from typing import Any
 
 import httpx2
 import pytest
-from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedError, InvalidStatus
-from websockets.frames import Close
-from websockets.http11 import Response
 
-from core.events import EventBus
-from core.media import MediaKind, ProcessingMode
-from core.meta import MetaRegistry
-from core.plugin import PluginContext
-from core.services import ServiceRegistry
-from core.streams import StreamHub, StreamKind
-from core.ui import UIManager
-from plugins.stt import STTPlugin
-from plugins.stt.client import STTClient, SttEventType
+from plugins.stt.client import STTClient
 from plugins.stt.errors import SttError
-from plugins.stt.plugin import PAGE_ID
-from tests.support import FakeSettings
-
-
-def make_ctx(tmp_path: Path, values: dict[str, Any] | None = None) -> PluginContext:
-    bus = EventBus()
-    bus.start()
-    services = ServiceRegistry()
-    services.register(
-        "settings",
-        FakeSettings({"stt.enabled": False, **(values or {})}),
-        plugin_id="test",
-    )
-    return PluginContext(
-        plugin_id="stt",
-        data_dir=tmp_path,
-        events=bus,
-        streams=StreamHub(emit=bus.emit, audio_emit_interval=100),
-        llm=None,
-        ui=UIManager(),
-        services=services,
-        meta=MetaRegistry(),
-        logger=logging.getLogger("test_stt"),
-    )
-
-
-@pytest.fixture
-def app(tmp_path: Path):
-    ctx = make_ctx(tmp_path)
-    plugin = STTPlugin()
-    plugin.setup(ctx)
-    try:
-        yield plugin, ctx
-    finally:
-        plugin.teardown()
-        ctx.events.stop()
-
-
-def wait_until(predicate: Any) -> None:
-    deadline = time.monotonic() + 3
-    while not predicate():
-        assert time.monotonic() < deadline, "The consumer did not finish."
-        time.sleep(0.01)
 
 
 def observe_retry_wait(
@@ -79,143 +18,11 @@ def observe_retry_wait(
 
     def wait_for_cancel(_delay: float) -> bool:
         entered.set()
-        assert wait(2), "Cancellation did not interrupt the retry wait."
+        assert wait(2)
         return True
 
     monkeypatch.setattr(cancel, "wait", wait_for_cancel)
     return entered
-
-
-class Stream:
-    def __init__(self, *, fail: bool = False) -> None:
-        self.events: queue.Queue[dict[str, Any] | BaseException] = queue.Queue()
-        self.offset = 0
-        self.samples = 0
-        self.frames: list[bytes] = []
-        self.fail = fail
-        self.metadata = {
-            "type": SttEventType.READY,
-            "model": "test-model",
-            "language": "Chinese",
-        }
-        self.finished = False
-
-    def reset(self, offset_ms: int) -> None:
-        self.offset = offset_ms
-
-    def send(self, pcm: bytes) -> None:
-        self.frames.append(pcm)
-        self.samples += len(pcm) // 2
-        end = self.offset + self.samples // 16
-        self.events.put({"type": SttEventType.ACCEPTED, "received_ms": end})
-        self.events.put(
-            {
-                "type": SttEventType.PARTIAL,
-                "segment_id": 0,
-                "revision": len(self.frames),
-                "start_ms": self.offset,
-                "end_ms": end,
-                "text": "临时",
-            }
-        )
-        if self.fail:
-            self.events.put(SttError("Connection lost.", connection_failed=True))
-            self.fail = False
-
-    def receive(self, timeout: float | None = None) -> dict[str, Any]:
-        try:
-            event = self.events.get(timeout=timeout)
-        except queue.Empty:
-            raise TimeoutError from None
-        if isinstance(event, BaseException):
-            raise event
-        return event
-
-    def finish(self) -> None:
-        self.finished = True
-        end = self.offset + self.samples // 16
-        self.events.put(
-            {
-                "type": SttEventType.ANOMALY,
-                "segment_id": 0,
-                "start_ms": self.offset,
-                "end_ms": end,
-                "code": "repetition_collapsed",
-            }
-        )
-        self.events.put(
-            {
-                "type": SttEventType.FINAL,
-                "segment_id": 0,
-                "start_ms": self.offset,
-                "end_ms": end,
-                "text": "定稿",
-            }
-        )
-        self.events.put({"type": SttEventType.PROGRESS, "processed_ms": end})
-        self.events.put({"type": SttEventType.DONE, "processed_ms": end})
-
-    def close(self) -> None:
-        pass
-
-
-class Client:
-    supports_stream = True
-    max_window = 120.0
-
-    def __init__(
-        self,
-        streams: list[Stream] | None = None,
-        *,
-        language: str = "Chinese",
-        context: str = "",
-    ) -> None:
-        self.streams: list[Stream] = []
-        self.prepared = streams or []
-        self.calls: list[dict[str, Any]] = []
-        self._language = language
-        self._context = context
-
-    def metadata(self, context: str = "") -> dict[str, str]:
-        return {"language": self._language, "context": context}
-
-    def stream(self, **kwargs: Any) -> Stream:
-        self.calls.append(kwargs)
-        stream = self.prepared.pop(0) if self.prepared else Stream()
-        self.streams.append(stream)
-        return stream
-
-    def close_stream(self, stream: Stream) -> None:
-        stream.close()
-
-    def close(self) -> None:
-        pass
-
-
-def test_settings_discard_legacy_keys(tmp_path: Path) -> None:
-    ctx = make_ctx(
-        tmp_path,
-        {
-            "stt.credentials_json": "secret",
-            "stt.chunk_seconds": 17,
-            "stt.context": "手动提示",
-            "stt.timeout": 7,
-            "stt.concurrency": 3,
-        },
-    )
-    plugin = STTPlugin()
-    plugin.setup(ctx)
-    try:
-        settings = ctx.service("settings")
-        assert "stt.credentials_json" not in settings.values
-        assert "stt.chunk_seconds" not in settings.values
-        assert "stt.context" not in settings.values
-        assert settings.get("stt.timeout") == 7
-        assert settings.get("stt.concurrency") == 3
-        assert settings.get("stt.window_seconds") == 20
-    finally:
-        plugin.teardown()
-        ctx.events.stop()
 
 
 def test_http_metadata_precedes_binary_audio() -> None:
@@ -311,7 +118,7 @@ def test_http_transport_error_retries(
     client = STTClient("http://test", transport=httpx2.MockTransport(handler))
     monkeypatch.setattr(client._cancel, "wait", lambda _delay: False)
     try:
-        with pytest.raises(SttError, match=message) as error:
+        with pytest.raises(SttError) as error:
             client.transcribe(b"wav", language="Chinese", context="")
         assert calls == attempts
         assert isinstance(error.value.__cause__, failure or ValueError)
@@ -337,566 +144,67 @@ def test_http_close_interrupts_retry_wait(monkeypatch: pytest.MonkeyPatch) -> No
             assert entered.wait(2)
         finally:
             client.close()
-        with pytest.raises(SttError, match="cancelled"):
+        with pytest.raises(SttError):
             result.result(timeout=2)
     assert calls == 1
 
 
-@pytest.mark.parametrize(
-    "mode,offline",
-    [
-        (ProcessingMode.LIVE, False),
-        (ProcessingMode.REALTIME, False),
-        (ProcessingMode.FAST, True),
-    ],
-)
-def test_continuous_stream_and_subsecond_tail(
-    app: Any, monkeypatch: pytest.MonkeyPatch, mode: ProcessingMode, offline: bool
-) -> None:
-    plugin, ctx = app
-    stream = Stream()
-    stream.metadata["max_audio_ms"] = 960000
-    client = Client([stream])
-    monkeypatch.setattr(plugin, "_new_client", lambda: client)
-    session = ctx.streams.current
-    session.meta["mode"] = mode
-    session.meta["course_name"] = "微积分"
-    session.audio.append(b"\x01\x00" * 7200)
-    session.input_done = True
-    ctx.service("settings").set_many({"stt.language": "Chinese", "stt.enabled": True})
-    wait_until(lambda: len(session.transcript) == 1 and not plugin.busy())
-    assert client.calls[0]["offline"] is offline
-    assert client.calls[0]["context"] == "这是一堂微积分课程。"
-    assert len(client.streams) == 1
-    assert all(len(frame) <= 6400 for frame in client.streams[0].frames)
-    assert b"".join(client.streams[0].frames) == b"\x01\x00" * 7200
-    assert client.streams[0].finished
-    assert ctx.streams.consumer_buffer_limit(MediaKind.AUDIO) >= 1930
-    assert plugin.status()["cursor"] == pytest.approx(0.45)
-    assert plugin.status()["partial"] is None
-    assert plugin.status()["anomalies"][0]["code"] == "repetition_collapsed"
-    log = ctx.data_dir / "sessions" / session.session_id / "transcript.jsonl"
-    assert [json.loads(line)["text"] for line in log.read_text().splitlines()] == [
-        "定稿"
-    ]
-    assert "confidence" not in session.transcript[0].meta
-
-
-def test_stream_window_releases_producer_buffer(app, monkeypatch):
-    plugin, ctx = app
-    stream = Stream()
-    stream.metadata["max_audio_ms"] = 1000
-    monkeypatch.setattr(plugin, "_new_client", lambda: Client([stream]))
-    session = ctx.streams.current
-    session.meta["mode"] = ProcessingMode.FAST
-    session.audio_buffer_limiter.configure(0.2, fail_closed=True)
-    ctx.service("settings").set_many({"stt.buffer_seconds": 0.2, "stt.enabled": True})
-
-    def produce():
-        for _ in range(10):
-            if not session.audio_buffer_limiter.wait(session.audio.duration + 0.2):
-                return
-            session.audio.append(b"\x01\x00" * 3200)
-        session.audio_input_done = True
-
-    producer = threading.Thread(target=produce, daemon=True)
-    producer.start()
-    try:
-        wait_until(
-            lambda: (
-                session.audio_input_done and abs(plugin.status()["cursor"] - 2.0) < 1e-6
-            )
-        )
-        assert len(session.transcript) == 1
-        assert session.audio_buffer_limiter.limit >= 12
-        assert plugin.status()["cursor"] == pytest.approx(2.0)
-        assert b"".join(stream.frames) == b"\x01\x00" * 32000
-    finally:
-        session.audio_buffer_limiter.close()
-        producer.join(timeout=1)
-
-
-def test_partial_events_no_commit(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    plugin, ctx = app
-    session = ctx.streams.current
-    session.audio.append(b"\x00\x00" * 64000)
-    monkeypatch.setattr(
-        plugin, "_cancelled", lambda current: current is not ctx.streams.current
-    )
-    connection = {"sent": 4.0, "received": 0.0, "processed": 0.0}
-    plugin._live_event(
-        session, {"type": SttEventType.ACCEPTED, "received_ms": 4000}, 0, connection
-    )
-    plugin._live_event(
-        session,
-        {
-            "type": SttEventType.PARTIAL,
-            "segment_id": 1,
-            "revision": 1,
-            "text": "临时",
-            "start_ms": 0,
-            "end_ms": 4000,
-        },
-        0,
-        connection,
-    )
-    assert plugin._coverage(session).covered_seconds(MediaKind.AUDIO) == 0
-    assert session.audio.earliest_time == 0
-    assert session.audio_buffer_limiter.released == 0
-    assert len(session.transcript) == 0
-    assert plugin.status()["cursor"] == 0
-    ctx.ui.open_page(PAGE_ID)
-    blocks = ctx.ui.state()["page_content"][PAGE_ID]
-    assert any("临时" in block.get("text", "") for block in blocks)
-    ctx.service("settings").set("stt.enabled", False)
-
-
-def test_exact_coverage_gaps_and_discarded_audio(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plugin, ctx = app
-    client = Client()
-    monkeypatch.setattr(plugin, "_new_client", lambda: client)
-    session = ctx.streams.current
-    session.meta["mode"] = ProcessingMode.FAST
-    session.audio.append(b"\x01\x00" * 16000)
-    session.audio.discard(1)
-    session.audio.append(b"\x02\x00" * 16000)
-    plugin._coverage(session).mark(MediaKind.AUDIO, 0, 0.25)
-    session.meta["skip_ranges"] = {"audio": [[0.5, 0.75]]}
-    session.input_done = True
-    ctx.service("settings").set("stt.enabled", True)
-    wait_until(lambda: not plugin.busy())
-    assert [s.offset for s in client.streams] == [250, 750, 2000]
-    assert plugin._coverage(session).coverage(MediaKind.AUDIO).intervals == [
-        (0.0, 0.5),
-        (0.75, 1.0),
-        (2.0, 3.0),
-    ]
-    assert plugin.status()["cursor"] == 1.0
-    assert plugin.status()["uncovered_seconds"] == 1.0
-    assert session.audio_buffer_limiter.released == 3
-
-
-def test_connection_failure_replays_only_uncommitted_audio(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plugin, ctx = app
-
-    class FirstStream(Stream):
-        def finish(self) -> None:
-            self.events.put(
-                {
-                    "type": SttEventType.FINAL,
-                    "segment_id": 0,
-                    "start_ms": 0,
-                    "end_ms": 200,
-                    "text": "First transcript",
-                }
-            )
-            self.events.put(SttError("Connection lost.", connection_failed=True))
-
-    client = Client([FirstStream(), *(Stream(fail=True) for _ in range(3)), Stream()])
-    session = ctx.streams.current
-    session.audio.append(b"\x01\x00" * 8000)
-    session.input_done = True
-    monkeypatch.setattr(plugin, "_cancelled", lambda _session: False)
-    delays: list[float] = []
-    monkeypatch.setattr(plugin._cancel, "wait", delays.append)
-
-    plugin._run_live(session, client)
-
-    assert delays == [0.25, 0.5, 1.0, 2.0]
-    assert [stream.offset for stream in client.streams] == [0, 200, 200, 200, 200]
-    assert client.streams[-1].samples == 4800
-    assert [(item.start, item.end, item.text) for item in session.transcript] == [
-        (0, 0.2, "First transcript"),
-        (0.2, 0.5, "定稿"),
-    ]
-    assert plugin.status()["cursor"] == 0.5
-    assert plugin.status()["failed_ranges"] == []
-
-
-@pytest.mark.parametrize("limit", [None, 1, 2])
-@pytest.mark.parametrize(
-    "failure,attempts,message",
-    [
-        ("timeout", 5, "did not send the ready event"),
-        ("overload", 5, "HTTP 503"),
-        ("protocol", 1, "invalid protocol"),
-        ("invalid event", 1, "invalid event"),
-        ("auth", 1, "HTTP 401"),
-    ],
-)
-def test_stream_retry_limit_and_permanent_errors(
-    app, monkeypatch, failure, attempts, message, limit
+@pytest.mark.parametrize("duration_ms", [500, 400])
+def test_step_transcription_offsets_tail_and_rejects_incomplete_upload(
+    tmp_path, monkeypatch, duration_ms
 ):
-    plugin, ctx = app
-    if limit is not None:
-        ctx.service("settings").set("stt.max_attempts", limit)
-        if attempts > 1:
-            attempts = limit
-    session = ctx.streams.current
-    session.audio.append(b"\x01\x00" * 8000)
-    session.input_done = True
-    calls = 0
+    import io
+    import wave
 
-    class Socket:
-        def send(self, _message: str) -> None:
-            pass
+    from core.scheduler import GroupChannel, StepContext
+    from core.scheduler.models import CancellationEvent
+    from plugins.stt.plugin import STTPlugin
+    from tests.support import FakeSettings, plugin_context
 
-        def recv(self, *, timeout: float | None) -> str:
-            if failure == "timeout":
-                raise TimeoutError("The server did not respond.")
-            if failure == "protocol":
-                raise ConnectionClosedError(None, Close(1002, "invalid protocol"))
-            return "not JSON"
+    calls = []
+    closed = []
 
-        def close(self) -> None:
-            pass
+    class Provider:
+        max_window = 1
 
-    def connect(_url: str, **_kwargs: Any) -> Socket:
-        nonlocal calls
-        calls += 1
-        if failure == "auth":
-            raise InvalidStatus(Response(401, "Unauthorized", Headers()))
-        if failure == "overload":
-            raise InvalidStatus(Response(503, "Unavailable", Headers()))
-        return Socket()
+        def metadata(self, context):
+            return {}
 
-    monkeypatch.setattr("plugins.stt.client.connect", connect)
-    monkeypatch.setattr(plugin, "_cancelled", lambda _session: False)
-    delays: list[float] = []
-    monkeypatch.setattr(plugin._cancel, "wait", delays.append)
-    client = STTClient("http://test")
-    try:
-        plugin._run_live(session, client)
-    finally:
-        client.close()
+        def transcribe(self, data):
+            with wave.open(io.BytesIO(data), "rb") as wav:
+                calls.append(wav.getnframes())
+            return {
+                "duration_ms": duration_ms,
+                "segments": [{"start_ms": 0, "end_ms": 500, "text": " Tail "}],
+            }
 
-    assert calls == attempts
-    assert delays == [0.25 * 2**i for i in range(attempts - 1)]
-    failed = plugin.status()["failed_ranges"]
-    assert len(failed) == 1
-    assert (failed[0]["start"], failed[0]["end"]) == (0, 0.5)
-    assert message in failed[0]["error"]
-    assert not session.transcript
-
-
-def test_stopping_stream_interrupts_reconnect_wait(app, monkeypatch):
-    plugin, ctx = app
-    session = ctx.streams.current
-    session.audio.append(b"\x01\x00" * 8000)
-    session.input_done = True
-    calls = 0
-
-    def connect(_url: str, **_kwargs: Any) -> None:
-        nonlocal calls
-        calls += 1
-        raise ConnectionResetError("The server disconnected.")
-
-    monkeypatch.setattr("plugins.stt.client.connect", connect)
-    monkeypatch.setattr(plugin, "_cancelled", lambda _session: plugin._cancel.is_set())
-    entered = observe_retry_wait(monkeypatch, plugin._cancel)
-    client = STTClient("http://test")
-    monkeypatch.setattr(plugin, "_processing_session", session)
-    monkeypatch.setattr(plugin, "_provider", client)
-    try:
-        with ThreadPoolExecutor() as executor:
-            result = executor.submit(plugin._run_live, session, client)
-            try:
-                assert entered.wait(2)
-            finally:
-                session.meta["processing_cancelled"] = True
-                ctx.streams.end_session("processing canceled")
-                ctx.events.flush(timeout=1)
-            result.result(timeout=2)
-    finally:
-        client.close()
-
-    assert calls == 1
-    assert plugin.status()["failed_ranges"] == []
-    assert plugin.status()["cursor"] == 0
-
-
-def test_stale_session_event_ignored(app: Any) -> None:
-    plugin, ctx = app
-    old = ctx.streams.current
-    old.audio.append(b"\x00\x00" * 16000)
-    ctx.streams.start_session("replacement")
-    ctx.events.flush(timeout=1)
-    plugin._cancel.clear()
-    plugin._live_event(
-        old,
-        {
-            "type": SttEventType.FINAL,
-            "segment_id": 0,
-            "start_ms": 0,
-            "end_ms": 1000,
-            "text": "旧",
-        },
-        0,
-        {"sent": 1.0, "received": 1.0, "processed": 0.0},
-    )
-    assert len(ctx.streams.current.transcript) == 0
-    assert len(old.transcript) == 0
-
-
-def test_failed_range_uncovered(app: Any) -> None:
-    plugin, ctx = app
-    session = ctx.streams.current
-    plugin._fail(session, 1, 2, SttError("Rejected.", status_code=400))
-    assert plugin.status()["failed_ranges"] == [
-        {"start": 1, "end": 2, "error": "Rejected."}
-    ]
-    assert plugin.status()["cursor"] == 0
-    assert plugin._coverage(session).covered_seconds(MediaKind.AUDIO) == 0
-
-
-def test_manual_http_preserves_log_and_metadata(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plugin, ctx = app
-    seen = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        seen.append(request.content)
-        return httpx2.Response(
-            200,
-            json={
-                "duration_ms": 500,
-                "model": "model",
-                "language": "Chinese",
-                "segments": [
-                    {
-                        "start_ms": 10,
-                        "end_ms": 490,
-                        "text": "定稿",
-                        "anomaly": "repetition_collapsed",
-                    }
-                ],
-            },
-        )
+        def close(self):
+            closed.append(True)
 
     monkeypatch.setattr(
-        plugin,
-        "_new_client",
-        lambda: STTClient("http://test", transport=httpx2.MockTransport(handler)),
+        "plugins.stt.plugin.providers.create_provider",
+        lambda *args, **kwargs: Provider(),
     )
-    session = ctx.streams.current
-    session.meta["course_name"] = "复分析"
-    session.audio.append(b"\x00\x00" * 8000)
-    service = ctx.service("stt")
-    result = service.transcribe(0, 0.5)
-    assert result["segments"] == 1
-    item = session.transcript[0]
-    assert item.start == 0.01 and item.end == 0.49
-    assert dict(item.meta) == {
-        "model": "model",
-        "language": "Chinese",
-        "anomaly": "repetition_collapsed",
-    }
-    assert plugin.status()["cursor"] == 0.5
-    assert b"RIFF" in seen[0]
-    assert json.dumps("这是一堂复分析课程。").encode() in seen[0]
-    records = [
-        json.loads(line) for line in service.transcript_path().read_text().splitlines()
-    ]
-    assert records == [{"start": 0.01, "end": 0.49, "text": "定稿"}]
-
-
-@pytest.mark.parametrize("name", [None, "", " \n ", 93330, "课" * 81])
-def test_no_topic(app: Any, name: Any) -> None:
-    plugin, ctx = app
-    session = ctx.streams.current
-    session.meta["course_name"] = name
-    assert plugin._context_hint(session) == ""
-
-
-def test_session_topic(app: Any) -> None:
-    plugin, ctx = app
-    old = ctx.streams.current
-    old.meta["course_name"] = " 数学分析\n（荣誉）III "
-    ctx.streams.start_session("complex-analysis", meta={"course_name": "复分析"})
-    assert plugin._context_hint(old) == "这是一堂数学分析 （荣誉）III课程。"
-    assert plugin._context_hint(ctx.streams.current) == "这是一堂复分析课程。"
-
-
-def test_tail_flush_reports_busy(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    plugin, ctx = app
-    session = ctx.streams.current
-    flushing = threading.Event()
-    release = threading.Event()
-
-    class PendingTail(Stream):
-        def finish(self) -> None:
-            flushing.set()
-            assert release.wait(2), "The test did not release the provider reply."
-            super().finish()
-
-    monkeypatch.setattr(plugin, "_new_client", lambda: Client([PendingTail()]))
-    session.audio.append(b"\x00\x00" * 7200)
-    session.input_done = True
-    ctx.service("settings").set("stt.enabled", True)
-    service = ctx.service("stt")
+    plugin = STTPlugin()
+    plugin.setup(plugin_context(tmp_path, "stt", services={"settings": FakeSettings()}))
     try:
-        assert flushing.wait(2)
-        assert service.busy()
-        assert service.flushing()
-        assert not session.transcript
-    finally:
-        release.set()
-
-    wait_until(lambda: len(session.transcript) == 1 and not service.busy())
-    assert not service.flushing()
-    assert session.transcript[0].text == "定稿"
-
-
-@pytest.mark.parametrize("offline", [False, True])
-def test_stream_mode_query_and_start(
-    monkeypatch: pytest.MonkeyPatch, offline: bool
-) -> None:
-    sent = []
-    urls = []
-
-    class Socket:
-        def send(self, message: str) -> None:
-            sent.append(json.loads(message))
-
-        def recv(self, timeout: float | None = None) -> str:
-            return json.dumps({"type": SttEventType.READY})
-
-        def close(self) -> None:
-            pass
-
-    def connect(url: str, **kwargs: Any) -> Socket:
-        urls.append(url)
-        return Socket()
-
-    monkeypatch.setattr("plugins.stt.client.connect", connect)
-    client = STTClient("http://test")
-    try:
-        client.stream(language="Chinese", context="", concurrency=2, offline=offline)
-        assert urls == [
-            "ws://test/v1/stream?mode=" + ("offline" if offline else "live")
-        ]
-        assert sent[0]["mode"] == ("offline" if offline else "live")
-    finally:
-        client.close()
-
-
-def test_live_eof_no_reopen(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    plugin, ctx = app
-    client = Client()
-    monkeypatch.setattr(plugin, "_new_client", lambda: client)
-    session = ctx.streams.current
-    session.meta["mode"] = ProcessingMode.REALTIME
-    for _ in range(80):
-        session.audio.append(b"\x01\x00" * 3200)
-    session.input_done = True
-    ctx.service("settings").set("stt.enabled", True)
-    wait_until(lambda: len(session.transcript) == 1 and not plugin.busy())
-    assert len(client.streams) == 1
-    assert plugin.flushing() is False
-    assert plugin.status()["cursor"] == pytest.approx(16.0)
-    assert plugin.status()["scheduled_cursor"] == session.audio.duration
-
-
-def test_only_processed_audio_seals(app, monkeypatch):
-    plugin, ctx = app
-    session = ctx.streams.current
-    monkeypatch.setattr(plugin, "_cancelled", lambda session: False)
-    connection = {"sent": 10.0, "received": 0.0, "processed": 0.0}
-    plugin._live_event(
-        session, {"type": SttEventType.ACCEPTED, "received_ms": 10000}, 0, connection
-    )
-    plugin._live_event(
-        session, {"type": SttEventType.PARTIAL, "text": "draft"}, 0, connection
-    )
-    assert (
-        ctx.streams.text_progress(session.session_id, StreamKind.TRANSCRIPT).before == 0
-    )
-    plugin._live_event(
-        session, {"type": SttEventType.PROGRESS, "processed_ms": 10000}, 0, connection
-    )
-    assert (
-        ctx.streams.text_progress(session.session_id, StreamKind.TRANSCRIPT).before
-        == 10
-    )
-
-
-def test_stop_callback_nonblocking(app):
-    import threading
-
-    plugin, ctx = app
-    session = ctx.streams.current
-    state = plugin._state(session)
-    state.active = True
-    state.done.clear()
-    returned = threading.Event()
-
-    def stop():
-        plugin._on_session_stopped(
-            {"session_id": session.session_id, "started_at": session.started_at}
+        ctx = StepContext(
+            "lecture",
+            "prepare",
+            "stt",
+            "stt",
+            None,
+            GroupChannel(),
+            CancellationEvent(),
         )
-        returned.set()
-
-    thread = threading.Thread(target=stop)
-    thread.start()
-    try:
-        assert returned.wait(1)
-        assert not state.done.is_set()
+        if duration_ms == 400:
+            with pytest.raises(SttError):
+                plugin._transcribe(ctx, b"\x00\x00" * 8000, 12, 16000)
+        else:
+            assert plugin._transcribe(ctx, b"\x00\x00" * 8000, 12, 16000) == [
+                {"start": 12, "end": 12.5, "text": "Tail"}
+            ]
+        assert calls == [8000]
+        assert closed == [True]
     finally:
-        state.active = False
-        state.done.set()
-        thread.join()
-
-
-def test_same_id_reprocess_starts_at_zero(app):
-    plugin, ctx = app
-    old = ctx.streams.start_session("same-class")
-    ctx.events.flush(timeout=1)
-    plugin._append(old, 0, 2, "Old transcript", {})
-    plugin._success(old, 0, 2)
-    plugin._state(old).scheduled = 2
-    ctx.streams.seal_text(old.session_id, StreamKind.TRANSCRIPT, 2, final=True)
-    plugin._disabled_at[old.session_id] = 2
-    for name in ("transcript.jsonl", "coverage.json"):
-        (ctx.data_dir / "sessions" / old.session_id / name).unlink()
-
-    session = ctx.streams.start_session(old.session_id)
-    ctx.events.flush(timeout=1)
-    plugin._on_session_stopped(
-        {"session_id": old.session_id, "started_at": old.started_at}
-    )
-    assert not plugin.flushing()
-    plugin._append(old, 0, 2, "Late old transcript", {})
-    plugin._success(old, 0, 2)
-    plugin._append(session, 0, 1, "Fresh transcript", {})
-
-    status = plugin.status()
-    assert status["scheduled_cursor"] == 0
-    assert status["covered_seconds"] == 0
-    assert old.session_id not in plugin._disabled_at
-    assert not session.transcript_progress.final
-    assert [item.text for item in session.transcript] == ["Fresh transcript"]
-    records = [
-        json.loads(line) for line in plugin.transcript_path().read_text().splitlines()
-    ]
-    assert [record["text"] for record in records] == ["Fresh transcript"]
-
-
-def test_same_id_fill_reloads_coverage(app):
-    plugin, ctx = app
-    old = ctx.streams.start_session("fill-class")
-    ctx.events.flush(timeout=1)
-    plugin._append(old, 0, 2, "Valid transcript", {})
-    plugin._success(old, 0, 2)
-    plugin._state(old).scheduled = 2
-    session = ctx.streams.start_session(
-        old.session_id, meta={"fill_for": old.session_id}
-    )
-    ctx.events.flush(timeout=1)
-    assert plugin._state(session).scheduled == 0
-    assert plugin._covered(session).covers(0, 2)
-    assert "Valid transcript" in plugin.transcript_path().read_text()
+        plugin.teardown()

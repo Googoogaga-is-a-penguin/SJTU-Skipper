@@ -1,132 +1,329 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { ChevronDown, LoaderCircle, RefreshCw } from "@lucide/vue";
+import AppButton from "../../components/AppButton.vue";
 import { requestJson } from "../../api/client";
 import { appStore } from "../../stores/app";
+import type { CourseClassNode, CourseNode, CourseTreeResponse } from "../../api/schemas";
 
-interface TreeNode {
-  id: string;
-  label: string;
-  subtitle?: string;
-  live?: boolean;
-  children?: TreeNode[];
-  action?: { action?: string; value?: Record<string, unknown> };
-}
-const nodes = ref<TreeNode[]>([]);
+const nodes = ref<CourseNode[]>([]);
 const loading = ref(false);
-const error = ref("");
+const initialized = ref(false);
+const expanded = ref(new Set<string>());
+const pending = new Map<string, Promise<string[]>>();
+const loadingCourses = ref(new Set<string>());
 const selectedId = computed(() => appStore.state.selectedClassId);
-function toNodes(value: unknown): TreeNode[] {
-  if (typeof value === "object" && value !== null && "nodes" in value) value = value.nodes;
-  if (!Array.isArray(value)) return [];
-  return value.filter(
-    (item): item is TreeNode =>
-      typeof item === "object" &&
-      item !== null &&
-      "id" in item &&
-      typeof item.id === "string" &&
-      "label" in item &&
-      typeof item.label === "string",
-  );
+let generation = 0;
+
+function report(errors: string[]): void {
+  if (errors.length) appStore.toast([...new Set(errors)].join("\n"), "error");
 }
-async function refresh(): Promise<void> {
+function applyDirectory(result: CourseTreeResponse): void {
+  const known = new Set(result.tree.flatMap((course) => course.children.map((item) => item.id)));
+  const saved = result.classes
+    .filter((item) => !known.has(item.class_id))
+    .map(
+      (item): CourseClassNode => ({
+        id: item.class_id,
+        label: item.title || item.class_id,
+        subtitle: "",
+        live: false,
+        action: {
+          action: "input.open_class",
+          value: {
+            id: item.class_id,
+            name: item.title,
+            course: "",
+            kind: "recording",
+            label: item.title,
+            videos: [],
+            live_id: null,
+          },
+        },
+      }),
+    );
+  nodes.value = [
+    ...result.tree,
+    ...(saved.length
+      ? [{ id: "course:saved", course_id: "", label: "已保存课次", loaded: true, children: saved }]
+      : []),
+  ];
+  if (!initialized.value && saved.some((item) => item.id === selectedId.value))
+    expanded.value.add("course:saved");
+  initialized.value = true;
+}
+async function loadCourse(course: CourseNode): Promise<string[]> {
+  if (course.loaded || !course.course_id) return [];
+  const existing = pending.get(course.id);
+  if (existing) return existing;
+  const requestedGeneration = generation;
+  loadingCourses.value.add(course.id);
+  const request = (async (): Promise<string[]> => {
+    try {
+      const result = await requestJson<CourseTreeResponse>(
+        "GET",
+        `/api/input/courses/${encodeURIComponent(course.course_id)}/classes`,
+      );
+      if (requestedGeneration !== generation) return [];
+      const replacement = result.tree.find((item) => item.id === course.id);
+      if (replacement) {
+        const index = nodes.value.findIndex((item) => item.id === course.id);
+        if (index >= 0) nodes.value[index] = replacement;
+      }
+      return result.errors;
+    } catch (cause) {
+      return requestedGeneration === generation
+        ? [cause instanceof Error ? cause.message : String(cause)]
+        : [];
+    } finally {
+      if (requestedGeneration === generation) {
+        loadingCourses.value.delete(course.id);
+        pending.delete(course.id);
+      }
+    }
+  })();
+  pending.set(course.id, request);
+  return request;
+}
+async function toggle(course: CourseNode): Promise<void> {
+  if (expanded.value.has(course.id)) {
+    expanded.value.delete(course.id);
+    return;
+  }
+  expanded.value.add(course.id);
+  report(await loadCourse(course));
+}
+async function refresh(force = true): Promise<void> {
+  if (loading.value) return;
   loading.value = true;
-  error.value = "";
+  ++generation;
+  pending.clear();
+  loadingCourses.value.clear();
   try {
-    await requestJson("POST", "/api/input/refresh");
-    nodes.value = toNodes(await requestJson<unknown>("GET", "/api/input/tree"));
+    const result = await requestJson<CourseTreeResponse>(
+      force ? "POST" : "GET",
+      force ? "/api/input/refresh" : "/api/input/tree",
+    );
+    applyDirectory(result);
+    const errors = await Promise.all(
+      nodes.value.filter((course) => expanded.value.has(course.id)).map(loadCourse),
+    );
+    report([...result.errors, ...errors.flat()]);
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause);
+    report([cause instanceof Error ? cause.message : String(cause)]);
   } finally {
     loading.value = false;
   }
 }
-function select(node: TreeNode): void {
-  const value = node.action?.value;
-  if (!value || typeof value.id !== "string") return;
+function select(node: CourseClassNode): void {
+  const value = node.action.value;
   appStore.selectClass(value.id);
-  window.dispatchEvent(new CustomEvent("input:class-selected", { detail: value }));
+  appStore.openPage({
+    id: `class:${value.id}`,
+    title: value.name === node.label ? node.label : `${value.name} ${node.label}`.trim(),
+    kind: "class-player",
+    props: { classId: value.id },
+  });
+}
+function processingLabel(id: string): string {
+  const phases = appStore.state.schedulerState.phases.filter((phase) => phase.class_id === id);
+  if (phases.some((phase) => phase.groups.some((group) => group.steps.some((step) => step.error))))
+    return "处理失败";
+  if (phases.some((phase) => phase.state === "running")) return "进行中";
+  if (phases.some((phase) => phase.state === "pending")) return "未开始";
+  return phases.length ? "已完成" : "";
+}
+function refreshRequested(): void {
+  void refresh();
 }
 onMounted(() => {
-  void refresh();
+  window.addEventListener("input:refresh", refreshRequested);
+  void refresh(false);
 });
+onUnmounted(() => window.removeEventListener("input:refresh", refreshRequested));
 </script>
 
 <template>
-  <section class="courses">
-    <header>
-      <h2>课程列表</h2>
-      <button type="button" :disabled="loading" @click="refresh">
-        {{ loading ? "正在刷新…" : "刷新课程列表" }}
-      </button>
-    </header>
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <p v-else-if="loading && !nodes.length">正在加载课程列表…</p>
-    <p v-else-if="!nodes.length">暂无课程．请检查 Canvas 设置后刷新课程列表．</p>
-    <section v-for="course in nodes" :key="course.id" class="course">
-      <h3>{{ course.label }}</h3>
-      <p v-if="course.subtitle" class="muted">{{ course.subtitle }}</p>
+  <section class="courses" aria-label="课程列表" :aria-busy="loading">
+    <Teleport to="#left-panel-actions" defer>
+      <AppButton
+        :icon="RefreshCw"
+        icon-only
+        variant="text"
+        :busy="loading"
+        aria-label="刷新课程列表"
+        title="刷新课程列表"
+        @click="refresh()"
+      />
+    </Teleport>
+    <p v-if="loading && !nodes.length" class="empty">正在加载课程列表…</p>
+    <p v-else-if="initialized && !nodes.length" class="empty">暂无课程．</p>
+    <div v-for="course in nodes" :key="course.id" class="course">
       <button
-        v-for="item in course.children ?? []"
-        :key="item.id"
         type="button"
-        class="class-row"
-        :aria-pressed="selectedId === item.id"
-        @click="select(item)"
+        class="course-row"
+        :class="{
+          selected:
+            !expanded.has(course.id) && course.children.some((item) => item.id === selectedId),
+        }"
+        :aria-expanded="expanded.has(course.id)"
+        @click="toggle(course)"
       >
-        <strong>{{ item.label }}</strong
-        ><span v-if="item.subtitle" class="muted">{{ item.subtitle }}</span
-        ><span v-if="item.live" class="live">直播</span>
+        <span class="tree-copy"
+          ><strong>{{ course.label }}</strong
+          ><small v-if="course.subtitle">{{ course.subtitle }}</small></span
+        >
+        <LoaderCircle
+          v-if="loadingCourses.has(course.id)"
+          class="loading-icon"
+          :size="14"
+          :stroke-width="1.75"
+          aria-hidden="true"
+        />
+        <ChevronDown
+          v-else
+          class="tree-caret"
+          :class="{ expanded: expanded.has(course.id) }"
+          :size="14"
+          :stroke-width="1.75"
+          aria-hidden="true"
+        />
       </button>
-    </section>
+      <div v-show="expanded.has(course.id)" class="course-children">
+        <button
+          v-for="item in course.children"
+          :key="item.id"
+          type="button"
+          class="class-row"
+          :aria-current="selectedId === item.id ? 'page' : undefined"
+          @click="select(item)"
+        >
+          <span class="tree-copy"
+            ><span>{{ item.label }}</span
+            ><small v-if="item.subtitle">{{ item.subtitle }}</small></span
+          >
+          <span v-if="item.live" class="live">直播</span
+          ><span v-else-if="processingLabel(item.id)" class="processing">{{
+            processingLabel(item.id)
+          }}</span>
+        </button>
+        <p v-if="course.loaded && !course.children.length" class="course-empty">暂无课次．</p>
+      </div>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .courses {
-  padding: 0.75rem;
-  color: var(--color-text);
-}
-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-h2 {
-  font-size: 1rem;
+  min-width: 0;
+  color: var(--fg);
 }
 .course {
-  border-top: 1px solid var(--color-border);
-  padding: 0.4rem 0;
+  margin: 0;
 }
-h3 {
-  margin: 0.4rem 0;
-  font-size: 0.95rem;
+.course-row,
+.class-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  margin: 0;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
 }
 .class-row {
-  display: grid;
-  width: 100%;
-  gap: 0.2rem;
-  text-align: left;
-  padding: 0.5rem;
-  border: 0;
-  border-radius: 0.35rem;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
+  padding-inline-start: 26px;
+  font-weight: 400;
 }
-.class-row:hover,
-.class-row[aria-pressed="true"] {
-  background: var(--color-surface-muted);
+.course-row strong {
+  font-weight: 600;
 }
-.muted {
-  color: var(--color-muted);
-  font-size: 0.8rem;
+.course-row:hover,
+.class-row:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.course-row.selected,
+.class-row[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--selected-text);
+  font-weight: 600;
+}
+.course-row:focus-visible,
+.class-row:focus-visible {
+  outline-offset: -2px;
+}
+.tree-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.tree-copy > span,
+.tree-copy > strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 400;
+}
+.tree-caret {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 150ms ease;
+}
+.tree-caret.expanded {
+  transform: rotate(180deg);
+}
+.processing,
+.live {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--accent);
 }
 .live {
-  color: var(--color-danger);
-  font-size: 0.8rem;
+  color: var(--error);
 }
-.error {
-  color: var(--color-danger);
+.empty,
+.course-empty {
+  margin: 0;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.course-empty {
+  padding-inline-start: 26px;
+}
+.loading-icon {
+  flex-shrink: 0;
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading-icon {
+    animation: none;
+  }
+  .tree-caret {
+    transition: none;
+  }
 }
 </style>

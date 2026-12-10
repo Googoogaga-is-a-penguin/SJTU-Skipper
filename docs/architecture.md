@@ -1,72 +1,258 @@
-# SJTU-Skipper Architecture
+# 课次处理架构
 
-## System Overview
+## 分层与插件
 
-SJTU-Skipper separates a Python FastAPI backend from a Vue 3 TypeScript frontend.
-The backend owns media ingestion, speech-to-text (STT), vision-language recognition (VLM), note generation, question answering, and task scheduling.
-The frontend renders the workspace in the browser and communicates with the backend through JSON REST endpoints, binary media/file streams, and a WebSocket event stream.
+SJTU-Skipper 将浏览器界面与 Python 后端分开．后端管理媒体输入、转写、板书识别、笔记生成、问答和任务调度；前端只负责交互与展示．Bun 子进程执行 OMP SDK 模型调用，不承担课次任务排队．
 
+```text
+Vue 3 + TypeScript（src/frontend/）
+       | JSON REST / WebSocket / 媒体与文件流
+       v
+FastAPI（src/ui/server.py、src/ui/schemas.py）
+       |
+Runtime / PluginManager / ServiceRegistry / EventBus
+       |
+SchedulerEngine：阶段 → 步骤组 DAG → 步骤
+       |
+input / stt / vlm / notes / ask / agent 等插件
+       |
+阶段工作区 / 步骤工作区
+
+agent / llm → JSON Lines IPC → Bun / OMP SDK
 ```
-Vue 3 + TypeScript Frontend (src/frontend/ -> src/ui/static/dist/)
-    |  JSON REST + WebSocket (/ws) + Binary Streams (/api/media, /api/files)
-    v
-FastAPI Server (src/ui/server.py, src/ui/schemas.py)
-    |
-    v
-Runtime + PluginManager + ServiceRegistry + EventBus + SchedulerEngine (src/core/)
-    |
-    v
-Builtin and External Plugins (src/plugins/)
-```
 
-## Core Scheduler Engine
+后端不生成界面组件或拼接业务页面 HTML．常规接口使用 JSON；媒体播放、共享文件和草稿读取使用 HTTP 文件响应或二进制流．请求与响应模型位于 `src/ui/schemas.py`，前端协议类型位于 `src/frontend/src/api/schemas.ts`．
 
-`SchedulerEngine` (`src/core/scheduler/engine.py`) executes all asynchronous work as a persisted directed acyclic graph (DAG).
+### 插件注册
 
-### Hierarchy
+`PluginManager` 按依赖拓扑顺序调用 `setup`，按相反顺序调用 `teardown`．插件 ID 重复、必需依赖缺失或依赖成环时，插件不能加载．
 
-1. **Phase**: Identified by `(class_id, phase)` where `phase` is `prepare`, `note`, or `ask`.
-   A Phase can declare `depends_on` predecessor phases for the same `class_id`.
-2. **StepGroup**: A DAG node inside a Phase. All `StepGroup` and `Step` items are created together when the Phase is created. Dynamic append during execution is not permitted.
-   A `StepGroup` starts only when all predecessor `StepGroup` items are `COMPLETED` and the sum of its member `Step` quotas fits all registered `Pool` limits.
-3. **Step**: An atomic unit of work inside a `StepGroup` with declared `reads`, `writes`, `quota_fn`, and `runner`.
+- `requires` 声明必需插件．
+- `optional_requires` 在对应插件存在时约束加载顺序；对应插件缺席不阻止加载．
+- `provides` 声明公开服务，插件通过 `PluginContext.register_service` 注册服务接口．
+- `PluginContext` 提供调度器、事件、服务、LLM、元信息、数据目录和日志接口．访问其他插件的服务须声明依赖．
+- 卸载时清理插件拥有的事件订阅、服务、设置、角色、Agent 扩展、资源池和阶段工厂．存在必需依赖方时，普通卸载被拒绝；级联卸载先卸载依赖方．
 
-### Strict Phase Ordering
+`src/plugins/builtin.py` 组合内置插件．`input`、`stt`、`vlm`、`notes` 是否加载由应用配置控制，外部插件由配置中的插件说明加载．`reader` 不依赖 `ask`，问答能力不是阅读完整笔记的前提．
 
-`phase_order` stores the strict sequence of active Phases.
-If Phase A precedes Phase B in `phase_order`, the scheduler fills available pool quotas with runnable `StepGroup` items from Phase A before examining Phase B.
-Users can reorder active Phases via `POST /api/scheduler/phases/reorder`.
+## 统一任务调度
 
-### Coupled Real-Time Tasks
+`SchedulerEngine` 是课次后台任务的统一调度入口．调度记录保存到 `data_dir/scheduler_state.json`，执行函数由插件注册的阶段工厂重建．插件之间交换可恢复的来源、清单和产出时使用工作区文件；同组实时数据使用组内通道．
 
-Coupled streaming tasks (such as `[live_input, live_stt, live_vlm]`) belong to one `StepGroup` and start together.
-They exchange bounded messages through `GroupChannel` (`src/core/scheduler/channel.py`), which provides `BoundedChannel.put`, `BoundedChannel.get`, `close`, and `close_all`.
+### 阶段、步骤组与步骤
 
-### Two-Layer Workspaces
+| 对象                  | 标识与职责                                                                                                                              |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| 阶段（`Phase`）       | 由 `(class_id, phase)` 唯一定位．内置阶段为 `prepare`、`note`、`ask`；调度器也接受插件定义的阶段名．`depends_on` 引用同课次的前置阶段． |
+| 步骤组（`StepGroup`） | 阶段内 DAG 的节点．`depends_on` 引用同阶段的前置步骤组；组内各步骤一起取得配额并启动．                                                  |
+| 步骤（`Step`）        | 执行具体工作，声明 `runner`、`reads`、`writes`、`quota_fn` 和元信息．每个步骤拥有独立临时工作区．                                       |
+| 资源池（`Pool`）      | 限制某类资源的同时占用量，由插件注册，核心不使用固定池枚举．                                                                            |
 
-- **PhaseWorkspace** (`data_dir/classes/<class_id>/phases/<phase>/`): Permanent shared output directory for a `(class_id, phase)` pair.
-- **StepWorkspace** (`data_dir/tmp/<class_id>/<phase>/<step_id>-<uuid>/`): Temporary per-step directory created when a `Step` starts.
-  - Declared `reads` are cloned into the temporary directory via Linux `FICLONE` reflink (`0x40049409`) when supported, or copied otherwise.
-  - Read-only cross-phase inputs use `0o444` permissions.
-  - Declared `writes` are atomically moved back into `PhaseWorkspace` on completion.
-  - The temporary directory is deleted when the `Step` exits.
-  - While `RUNNING`, `read_draft` exposes in-progress files for live preview.
+阶段可以先登记初始化任务，再在调度器后台解析来源和探测媒体时长．初始化期间可查看状态和取消，不占住提交请求或输入服务锁．初始化完成后一次性校验并安装全部步骤组和步骤，再开始执行，不在执行期间追加 DAG 节点．阶段依赖与步骤组依赖共同决定任务何时可以运行．
 
-### Cancel, Recovery, and Output Cleanup
+### 有限状态与错误
 
-- Starting or restarting a Phase does not clear `PhaseWorkspace`.
-- Clearing outputs is an explicit operation (`DELETE /api/scheduler/classes/{class_id}/phases/{phase}/output`) that cascades to downstream dependent Phases and returns `409` if any target or downstream Phase is active.
-- `cancel_phase(class_id, phase)` triggers cancellation events, closes `GroupChannel`, terminates child processes, deletes temporary workspaces, and marks the Phase `COMPLETED` while preserving committed outputs.
-- On startup, `SchedulerEngine.start()` resets leftover `RUNNING` tasks in `scheduler_state.json` to `PENDING`, removes `data_dir/tmp/`, and resumes scheduling.
+阶段、步骤组和步骤只有三种任务状态：
 
-## Recording DAG Construction
+| 协议值      | 含义                                                           |
+| ----------- | -------------------------------------------------------------- |
+| `pending`   | 未开始：尚未执行、等待依赖或配额，或者执行出错后等待重新启动． |
+| `running`   | 进行中：正在执行．                                             |
+| `completed` | 已完成：调度已结束，包括正常完成和主动取消．                   |
 
-For recorded classes, the `prepare` Phase partitions `[0, T)` by independent stage widths (`prepare.download_chunk_seconds=120`, `stt.chunk_seconds=30`, `vlm.chunk_seconds=60`, `notes.chunk_seconds=600`, `notes.overlap_seconds=60`).
-Dependencies between `download_<i>`, `stt_<j>`, `vlm_<m>`, and `chunk_note_<k>` follow exact half-open interval intersection:
-`a.start < b.end and b.start < a.end`.
+错误保存在步骤的 `error` 字段，不存在 `failed` 任务状态．同组任一步骤抛出异常时，调度器触发组取消并关闭通道；组内步骤退出后，步骤组回到 `pending`，出错步骤保留错误．带错误的步骤组不会自动反复执行，其下游步骤组也不会越过该依赖启动．同阶段其他已满足条件的步骤组仍可执行．
 
-## Frontend Architecture
+所有步骤组完成后，阶段才完成并移出排序列表．`completed` 本身不证明产出齐全：主动取消的阶段也使用该状态，取消原因由 `meta.cancelled` 区分．问答条目的 `status` 是业务状态，与这里的任务状态分开．
 
-- Source lives in `src/frontend/` and builds via `bun run build:ui` (`@vue/compiler-sfc` + `Bun.build`) into `src/ui/static/dist/`.
-- Styling uses `modern-normalize` and semantic scoped component CSS with `light-dark(...)` tokens in `src/frontend/src/styles/tokens.css`.
-- `src/frontend/src/core/pluginRegistry.ts` mounts frontend plugin modules 1:1 with the `plugins` list returned by `GET /api/bootstrap`.
+### 严格排列与配额
+
+`phase_order` 保存所有未完成阶段的严格排列，不是优先级分数．`POST /api/scheduler/phases/reorder` 必须提交当前未完成阶段的完整排列，不能遗漏、重复或额外加入阶段．调整顺序不抢占已运行任务．
+
+调度器按以下规则分配任务：
+
+1. 按阶段排列顺序检查任务．
+2. 跳过前置阶段尚未完成的阶段．
+3. 按阶段内的步骤组顺序，检查前置步骤组是否全部完成．
+4. 为候选步骤准备输入，调用各步骤的 `quota_fn(ctx)`，合计组内对每个池的需求．
+5. 仅当全部需求都能放入对应池的剩余额度时，统一占用配额并启动整组步骤．
+6. 考察完当前阶段的可运行组后，再检查下一个阶段．
+
+因此，若 A 排在 B 之前，A 中满足依赖且配额足够的步骤组不会被 B 单独抢先调度．A 因依赖或某个池不足而不能启动时，B 仍可使用其他剩余资源．配额函数在每次候选调度时计算，不必在创建步骤时固定数值．
+
+内置池包括 `download`、`ffmpeg`、`stt` 和 `llm`．下载步骤根据预估数据量和当前池上限决定并行数；识别、笔记写作和问答按各自资源需求申请配额．池注册后，运行时自动在「任务配额」分组注册 `pool.<pool_id>` 设置项．调整池上限会重新调度，但不会终止已运行步骤．
+
+取得配额的步骤组立即启动，不再经过固定大小的线程池队列．下载、识别等不同资源池不会互相占用隐藏的工作线程额度．
+
+创建阶段、重建阶段执行定义、组执行结束、调整顺序、取消阶段和修改池上限都会触发调度，不需要单独点击「开始队列」．
+
+## 工作区与文件契约
+
+阶段工作区永久保存产出，步骤工作区隔离一次执行．
+
+| 工作区     | 路径（相对 `data_dir`）                    | 生命周期                                   |
+| ---------- | ------------------------------------------ | ------------------------------------------ |
+| 阶段工作区 | `classes/<class_id>/phases/<phase>/`       | 启动和重跑阶段时保留，显式删除产出时清空． |
+| 步骤工作区 | `tmp/<class_id>/<phase>/<step_id>-<uuid>/` | 取得配额后准备，步骤组退出后删除．         |
+
+`FileSpec(phase, path)` 声明同课次内的输入文件或目录．`path` 是规范化后的相对 POSIX 路径，不能越出工作区．`writes` 声明写回当前阶段的文件或目录，不能借此写入其他阶段．配额函数只读声明输入；调度器在配额允许整组启动后才复制输入．
+
+- 当前阶段的输入复制到临时工作区中的原相对路径；其他阶段的输入放到 `_deps/<phase>/<path>`，并设为只读权限．
+- 输入优先使用 Linux `FICLONE` 写时复制；文件系统不支持时复制文件与属性．不存在的声明输入不自动生成空文件，由执行器决定是否允许缺失．
+- 同阶段同名文件同时出现在 `reads` 和 `writes` 中，表示在既有文件上修订．
+- 步骤正常返回且未取消时，调度器提交声明的输出．输出通过路径锁和 `os.replace` 逐文件替换；未生成的声明文件跳过，不删除旧文件．
+- 未声明的临时产物不由调度器保存，临时目录删除后即失效．
+
+说明：提交是逐文件原子替换，不是整个步骤组的事务．同组某一步骤先提交、另一步骤随后出错时，已提交文件仍然保留．直播执行器还会在运行期间主动提交录制文件或识别结果，取消不回滚这些文件．
+
+阶段运行资源由调度器统一持有，不写入持久化状态．步骤通过 `StepContext.resources` 按键获取共享上下文管理器；阶段成功前完成资源退出，取消、失败和服务停止也走同一路径．共享下载缓存属于这类资源，不占用独立收尾 DAG 节点．
+
+OMP `FileWorkspace` 是 Agent 文件授权表，不是调度工作区的替代物．笔记和问答步骤将临时工作区中的文件映射为 Agent 可见逻辑文件，并单独声明只读来源．Agent 文件工具不能据此任意访问其他阶段目录．
+
+## 输入与识别
+
+输入插件提供 Canvas 课程与课次目录、SJTU 录播和直播来源，也接受手动文件和 URL．课程与课次使用不同标识；连续多节录播按来源顺序接到同一课次时间轴．选择课次只加载来源信息，启动处理才创建阶段．
+
+### 录播区间 DAG
+
+录播先登记 `prepare`，再在后台通过 `ffprobe` 获取各节时长与码率，一次性建立整个区间 DAG．各处理阶段独立划分时间区间，不要求下载、转写、板书识别和分段笔记使用相同分段时长．
+
+| 设置                             | 默认值 | 用途                                   |
+| -------------------------------- | ------ | -------------------------------------- |
+| `prepare.download_chunk_seconds` | 120 秒 | 下载区间．                             |
+| `stt.chunk_seconds`              | 30 秒  | 转写任务区间．                         |
+| `vlm.chunk_seconds`              | 300 秒 | 板书识别任务区间，不等于组内采样窗口． |
+| `notes.chunk_seconds`            | 600 秒 | 分段笔记核心范围．                     |
+| `notes.overlap_seconds`          | 60 秒  | 分段笔记额外读取的前文范围．           |
+
+区间采用半开范围 `[start, end)`，相交条件为 `a.start < b.end and b.start < a.end`．仅端点相邻不构成依赖．
+
+- `download_<i>` 通过阶段内共享字节缓存读取对应时间范围，复制压缩媒体包到 MP4，不重新编码．清单分别保存课次时间范围与媒体内读取位置，解码时准确裁取区间．跨节区间分别处理各节内的交集．完整原视频缓存按来源复用．下载池默认配额为 64，下载步骤不占用识别用的 `ffmpeg` 配额．
+- `stt_<j>` 依赖与自身范围相交的所有下载组，按清单裁取输入并输出转写记录．
+- `vlm_<m>` 依赖与自身范围相交的所有下载组，每个媒体部分只解码一次；识别窗口按实际取得的 `llm` 配额并行执行，上限为 8．输出板书记录与截图．
+- `chunk_note_<k>` 读取 `[max(0, start - overlap), end)`，依赖与该范围相交的全部已启用转写组和板书识别组．
+- `merge` 等待识别组结束，按时间排序生成 `transcript.jsonl` 和 `visual.jsonl`；无识别组时等待下载组．
+
+步骤组按区间结束时间排列．已完成相应下载区间后，识别即可启动，不必等待全部录像下载．分段笔记也不必等待全部识别结束．`prepare` 仍须等到自身全部步骤组完成，后续 `note` 才能运行．
+
+### 耦合直播处理
+
+直播把输入与已启用的识别步骤放入同一个 `live_stream` 步骤组．当前步骤 ID 为 `ingest`、`stt`、`live_vlm`；只有对应服务启用时才创建识别步骤．整组须一次取得全部配额，随后并行启动．
+
+`FFmpegSource` 录制 `media/live.mkv`，将音频批次与视频帧批次分别送入 `audio`、`video` 通道．实时媒体通道最多保存 2 个批次；通道满时生产方等待，限制尚未消费的媒体量．
+
+`GroupChannel` 仅在本次步骤组运行期间存在，不写入持久化状态．通道关闭后唤醒等待者，消费者读完已缓冲内容后收到 `EOF`．取消或组内异常会关闭全部通道，并通过取消回调终止媒体子进程或 Agent 调用．
+
+启用分段笔记时，`live_notes` 与识别步骤属于同一个步骤组，并单独声明 `llm` 配额．分段笔记按来源就绪进度逐份发布；正常结束时补齐尾段，取消不发布未完成段．直播不会动态追加步骤，也不另设覆盖区间记录．
+
+## 笔记、问答与 Agent 日志
+
+### 分段笔记与完整笔记
+
+`notes` 在 `prepare` 中提供分段笔记组，在 `note` 中提供完整笔记任务．两类笔记均分为知识、闲话与分享、通知三份文稿．分段笔记存入 `prepare/chunks/<index>/`，完整笔记存入 `note/`．
+
+`note` 包含两个步骤组：
+
+1. `source` 读取转写与板书记录，生成 `lecture_source.md`．没有可用来源时报告错误，不生成虚构笔记．
+2. `write` 读取来源、分段笔记和已有完整笔记，执行笔记写作；启用笔记审阅时，由写作 Agent 调用只读笔记审阅角色．
+
+笔记写作与审阅合计按一个 `llm` 配额调度．启用审阅后，未通过审阅不能作为成功步骤提交；执行结束还检查是否实际生成正文．失败或取消时，原有完整笔记继续保留．
+
+`POST /api/notes/{class_id}/generate` 可携带修改意见重新创建 `note`．已有文稿作为输入进入步骤工作区，每次运行创建独立的笔记写作 Agent 会话，不恢复前一次会话．
+
+`reader` 分别列出已保存完整笔记、已保存分段笔记和临时草稿．草稿按步骤 ID 标识，步骤工作区清理后失效，不能用草稿地址代替永久文稿地址．
+
+### 独立问答存储
+
+问答保存在 `classes/<class_id>/phases/ask/qa.json`，不嵌入完整笔记 Markdown，也不修改 `note` 的文稿．每条问答保存目标文稿、选区引文、前后文、问题、回答、业务状态、折叠状态和 `parent_qa_id`．父子关系用于追问；删除父问答会一并删除子问答．
+
+`ask` 阶段为本批待回答问题一次性创建 `ask_<qa_id>` 步骤组，各占 1 份 `llm` 配额．递归追问依赖本批中的父问题；无关问题可以并行运行．运行期间收到的新问题先写入 `qa.json`，在本批结束后创建下一批，不修改运行中的 DAG．阶段依赖按目标文稿所属阶段声明．
+
+快速问答不注册文件工具，研究问答只注册 `read`、`grep`、`glob`，读取临时工作区内冻结的目标文稿．回答与折叠修改在文件锁内写回 `qa.json`；单条回答失败写入问答的 `error` 业务状态与错误信息，再继续处理其他条目．这不等于调度器新增错误终态．
+
+问答文件由问答服务加锁写入阶段目录，不通过普通 `StepSpec.writes` 批量提交．阅读服务可读取已有问答文件，不以问答插件是否加载为条件．
+
+### Agent 日志与消息
+
+Agent 会话用 `(class_id, phase, step_id)` 关联步骤．运行期间仅在内存中保存写作、审阅、模型输出和工具执行记录，并发送 `agent.log.updated`．会话关闭时释放日志和会话记录，不写入阶段目录．
+
+日志接口的 `can_message` 表示当前 Agent 是否接纳消息．仅运行中的已就绪 Agent 可以接收实时修改意见；尚未就绪、已结束或拒绝消息的 Agent 返回冲突错误，不自动创建替代 Agent 会话．完整笔记结束后的再次修订应重新启动 `note`．
+
+## 取消、恢复与产出清理
+
+取消、重新启动和删除产出是三个独立操作．阶段与步骤均不提供暂停功能，也不提供单独取消某一步骤的入口．
+
+### 取消阶段
+
+`cancel_phase(class_id, phase)` 触发该阶段的取消事件，关闭组内通道，调用已登记的子进程与 Agent 取消回调，并等待运行中的步骤组退出和临时目录清理．阶段及其步骤标记为 `completed`，已提交的共享产出保留．
+
+取消还会将同课次中等待该阶段的 `pending` 下游阶段递归标记为已取消并完成，避免因为取消使用完成状态而继续自动生成下游产出．取消不是文件回滚，也不清空上一次执行的结果．
+
+### 重启与启动恢复
+
+重新启动阶段会替换执行记录与 DAG，不清空阶段工作区．正常运行中的阶段不能被重复创建；已完成或带执行错误且已退出的阶段可由业务入口重新建立．
+
+服务启动恢复按以下顺序执行：
+
+1. 加载插件并注册阶段工厂与资源池．
+2. 根据持久化阶段元信息重建未完成阶段的执行定义．
+3. 将遗留的 `running` 步骤组及其所有步骤重置为 `pending`，清除这组遗留的错误和配额记录．
+4. 清理 `data_dir/tmp/`，重置池占用量．
+5. 按保存的排列和 DAG 自动调度．
+
+已完成步骤组不重跑；中断的步骤组从头执行，不恢复临时目录中的局部进度．调度器不为已有错误自动重试．没有运行中的步骤组且所有未完成阶段均无法推进时，统一取消全部未完成阶段并发送一次错误通知，前端显示 toast．等待运行中任务释放配额不属于调度无解．
+
+### 显式删除产出
+
+`DELETE /api/scheduler/classes/{class_id}/phases/{phase}/output` 沿声明的阶段依赖递归清空目标和下游阶段目录，并移除对应调度记录．调度器不按 `prepare`、`note` 或 `ask` 等具体名称决定清理范围．
+
+警告：删除阶段产出会删除对应共享目录中的笔记、问答和日志，不能通过重新排序恢复．目标或下游阶段只要尚未完成，包括等待中或带错误的阶段，接口就返回 `409`；需要先取消相关阶段，再删除产出．
+
+## 前端与运行时事件
+
+前端使用 Vue 3、严格模式 TypeScript、`modern-normalize` 和语义化组件 CSS，不依赖大型组件库或原子化样式体系．源码位于 `src/frontend/`，通过 Bun 与 `@vue/compiler-sfc` 构建到 `src/ui/static/dist/`．
+
+`GET /api/bootstrap` 返回已加载插件 ID、设置、课次、资源池和调度快照．前端注册表按已启用 ID 加载同名模块，模块注册页面、侧栏标签、命令、选区操作和设置分组．仅有后端能力的插件无需前端模块；调度界面作为核心模块额外挂载 `scheduler`．模块 ID 不匹配时报错，不做版本协商．
+
+所选课次、打开页面和活动文档写入浏览器地址，支持刷新恢复与前进、后退．选区和输入草稿保存在浏览器内存中．主题、面板布局和侧栏标签等偏好写入本地存储．调度状态、已保存笔记、问答、设置和识别结果以后端为准．任务队列从顶部「视图」菜单打开为中央标签页，不占用右侧栏．
+
+中央标签页支持左右拖动排序，活动标签页与排列写入地址．设置页通过左侧分类切换内容，分类按名称的 Unicode 字典序排列．切换分类保留未保存的输入．笔记面板的生成模式与课外补充范围在选择后立即保存．
+
+课次面板可选择预处理结束后自动生成完整笔记，或只执行预处理．通过地址恢复尚未落盘的课次时，只按需加载所属课程的课次，不预先展开其他课程．
+
+提交预处理后立即登记阶段．来源解析、时长探测和步骤建立显示准备状态；下载显示实际字节数，STT、VLM 和分段笔记显示已处理时长．总进度取已启用 STT 与 VLM 的最小处理时长，下载不计入识别总进度．未知总量使用不定进度，不生成估算百分比．直播按已接收时长显示处理落后量．右栏与课次页使用同一个渐变进度组件．
+
+课次媒体页先解析来源，再显示分节与画面选择．一次只加载所选节次的一个画面；切换节次或画面后释放前一个播放器．加载中、解析失败或没有来源时不显示播放器．
+
+LLM 设置分为概览、提供方、模型、角色和原始配置．结构化编辑器依据 SDK 定义描述显示连接、思考、价格、模型覆盖与扩展字段，区分未设置、空值、`false` 和 `0`．完整配置经统一校验后保存，校验失败不替换原配置．
+
+### 事件传播
+
+后端 `EventBus` 在独立分发线程中按入队顺序处理事件．同一事件的处理器按优先级降序执行，同优先级按注册顺序执行．处理器异常会记录日志并产生 `event.error`，不会阻止其余处理器．
+
+运行时将调度器的状态回调转换为 `scheduler.updated`．Web 服务订阅业务事件，经 `/ws` 发送统一外层结构 `{"type": "...", "payload": {...}}`．
+
+| 事件                         | 主要用途                                                       |
+| ---------------------------- | -------------------------------------------------------------- |
+| `scheduler.updated`          | 发送完整调度快照，更新阶段排列、组与步骤状态、错误和配额占用． |
+| `agent.log.updated`          | 通知 Agent 日志变化．                                          |
+| `reader.updated`             | 通知笔记、草稿或问答变化．                                     |
+| `stt.updated`、`vlm.updated` | 通知识别结果变化．                                             |
+| `settings.updated`           | 通知设置变化．                                                 |
+| `toast`                      | 显示业务提示．                                                 |
+
+WebSocket 事件用于更新展示或触发接口重读，不代替持久化文件．前端调度状态直接接收完整快照；其他页面按各自逻辑重新读取内容．连接断开后客户端按延迟重连，不能将事件流视为可回放的任务日志．
+
+## 持久化与退出
+
+| 路径（相对 `data_dir`）                                            | 内容                                             |
+| ------------------------------------------------------------------ | ------------------------------------------------ |
+| `scheduler_state.json`                                             | 阶段排列、DAG、步骤状态、错误与恢复元信息．      |
+| `classes/<class_id>/meta.json`                                     | 课次与媒体来源元信息、区间划分和启用服务．       |
+| `classes/<class_id>/phases/prepare/`                               | 下载媒体与清单、转写、板书记录与截图、分段笔记． |
+| `classes/<class_id>/phases/note/lecture_source.md`                 | 完整笔记所用来源．                               |
+| `classes/<class_id>/phases/note/note_{knowledge,gossip,notice}.md` | 完整笔记的三类文稿．                             |
+| `classes/<class_id>/phases/ask/qa.json`                            | 问答、追问关系与折叠状态．                       |
+| `tmp/`                                                             | 步骤临时文件，不用于跨服务重启保存进度．         |
+| `settings.json`、`auth.json`                                       | 设置、模型配置和凭据．                           |
+
+运行时先启动事件总线与时钟，再加载插件，最后启动调度器．退出时先停止调度并取消活动组，等待执行退出，再逆序卸载插件、停止时钟、关闭 LLM 运行时，最后停止事件总线．停止服务不等于用户主动取消阶段：中断任务保留为下次启动可恢复的记录．

@@ -8,40 +8,51 @@ const visibleTabs = computed(() => tabs.filter((tab) => tab.side === props.side)
 </script>
 
 <template>
-  <nav class="sidebar" :aria-label="side === 'left' ? '左侧导航' : '右侧导航'">
+  <div
+    v-if="visibleTabs.length > 1"
+    class="sidebar"
+    role="tablist"
+    :aria-label="side === 'left' ? '课程页签' : '详情页签'"
+  >
     <button
       v-for="tab in visibleTabs"
       :key="tab.id"
       type="button"
+      role="tab"
+      :aria-selected="tab.id === activeId"
       :class="{ active: tab.id === activeId }"
       @click="emit('select', tab.id)"
     >
       {{ tab.title }}
     </button>
-  </nav>
+  </div>
 </template>
 
 <style scoped>
 .sidebar {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  width: 104px;
-  padding: 10px 7px;
-  border-right: 1px solid var(--border);
-  background: var(--surface-subtle);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 12px 10px;
 }
 button {
+  min-height: 32px;
   border: 0;
-  border-radius: 6px;
-  padding: 9px 6px;
+  border-radius: 999px;
+  padding: 6px 14px;
   background: transparent;
-  text-align: center;
-  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
 }
-button:hover,
+button:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
 button.active {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--selected-text);
+  font-weight: 600;
 }
 </style>

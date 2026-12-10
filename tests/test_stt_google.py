@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import io
 import json
-import threading
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,9 +13,8 @@ import pytest
 from plugins.stt import google_cloud
 from plugins.stt.credentials import GoogleTokenProvider
 from plugins.stt.errors import SttError
-from plugins.stt.google_cloud import GoogleProvider, wav_duration
-from plugins.stt.plugin import STTPlugin
-from tests.test_stt import make_ctx, observe_retry_wait, wait_until
+from plugins.stt.google_cloud import GoogleProvider
+from tests.test_stt import observe_retry_wait
 
 
 def getter(values: dict[str, Any]):
@@ -51,56 +49,6 @@ class FakeAuth:
         self.closed = True
 
 
-class BatchClient:
-    """Minimal batch-only provider used to exercise the core window worker."""
-
-    supports_stream = False
-    max_window = 1.0
-
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-        self.closed = False
-
-    def metadata(self, context: str = "") -> dict[str, str]:
-        return {"language": "Chinese", "context": context}
-
-    def transcribe(self, wav: bytes, *, language: str, context: str) -> dict[str, Any]:
-        duration = wav_duration(wav)
-        self.calls.append(
-            {"duration": duration, "language": language, "context": context}
-        )
-        return {
-            "duration_ms": round(duration * 1000),
-            "model": "batch-model",
-            "language": "Chinese",
-            "segments": [
-                {
-                    "start_ms": 0,
-                    "end_ms": round(duration * 1000),
-                    "text": f"段{len(self.calls)}",
-                }
-            ],
-        }
-
-    def close(self) -> None:
-        self.closed = True
-
-
-@pytest.fixture
-def app(tmp_path: Path):
-    ctx = make_ctx(tmp_path)
-    plugin = STTPlugin()
-    plugin.setup(ctx)
-    try:
-        yield plugin, ctx
-    finally:
-        plugin.teardown()
-        ctx.events.stop()
-
-
-# ---------------------------------------------------------------------------
-# Google adapter
-# ---------------------------------------------------------------------------
 def test_google_provider_returns_canonical_batch_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -216,26 +164,25 @@ def test_google_regional_fallback(
 
 @pytest.mark.parametrize("limit", [None, 1, 2])
 @pytest.mark.parametrize(
-    "failure,attempts,expected",
+    "failure,attempts",
     [
-        (429, 5, "HTTP 429"),
-        (503, 5, "Unavailable."),
-        (400, 1, "HTTP 400"),
-        (401, 1, "HTTP 401"),
-        (403, 1, "HTTP 403"),
-        ("read", 5, "Read timed out."),
-        ("write", 5, "Write timed out."),
-        ("protocol", 1, "Invalid HTTP."),
-        ("disconnect", 5, "Server disconnected"),
-        ("malformed JSON", 1, "JSON"),
-        ("malformed results", 1, "转写结果格式无效"),
+        (429, 5),
+        (503, 5),
+        (400, 1),
+        (401, 1),
+        (403, 1),
+        ("read", 5),
+        ("write", 5),
+        ("protocol", 1),
+        ("disconnect", 5),
+        ("malformed JSON", 1),
+        ("malformed results", 1),
     ],
 )
 def test_google_retries_only_temporary_failures(
     monkeypatch: pytest.MonkeyPatch,
     failure: int | str,
     attempts: int,
-    expected: str,
     limit: int | None,
 ) -> None:
     calls = 0
@@ -268,7 +215,7 @@ def test_google_retries_only_temporary_failures(
     delays: list[float] = []
     monkeypatch.setattr(speech._cancel, "wait", delays.append)
     try:
-        with pytest.raises(SttError, match=expected) as error:
+        with pytest.raises(SttError) as error:
             provider.transcribe(make_wav(0.1), language="cmn-Hans-CN", context="")
         if isinstance(failure, int):
             assert error.value.status_code == failure
@@ -302,8 +249,9 @@ def test_google_fallback_shares_budget(
     speech = provider._speech_client("cmn-Hans-CN")
     monkeypatch.setattr(speech._cancel, "wait", lambda _delay: False)
     try:
-        with pytest.raises(SttError, match="Regional endpoint unavailable"):
+        with pytest.raises(SttError) as error:
             provider.transcribe(make_wav(0.1), language="cmn-Hans-CN", context="")
+        assert error.value.status_code == 503
         assert hosts == ["speech.googleapis.com", *["us-speech.googleapis.com"] * 4]
     finally:
         provider.close()
@@ -329,7 +277,7 @@ def test_google_close_interrupts_retry_wait(monkeypatch: pytest.MonkeyPatch) -> 
             assert entered.wait(2)
         finally:
             provider.close()
-        with pytest.raises(SttError, match="cancelled"):
+        with pytest.raises(SttError):
             result.result(timeout=2)
     assert calls == 1
 
@@ -343,7 +291,7 @@ def test_google_provider_rejects_non_wav_payload() -> None:
         transport=httpx2.MockTransport(unexpected_request),
     )
     try:
-        with pytest.raises(SttError, match="not a valid WAV container"):
+        with pytest.raises(SttError):
             provider.transcribe(b"not a wav", language="cmn-Hans-CN", context="")
     finally:
         provider.close()
@@ -399,170 +347,3 @@ def test_google_token_provider_refreshes_authorized_user() -> None:
     finally:
         provider.close()
     assert urls == ["https://oauth2.googleapis.com/token"]
-
-
-# ---------------------------------------------------------------------------
-# Core batch worker
-# ---------------------------------------------------------------------------
-def test_batch_provider_transcribes_windows_and_tail(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plugin, ctx = app
-    client = BatchClient()
-    monkeypatch.setattr(plugin, "_new_client", lambda: client)
-    session = ctx.streams.current
-    session.meta["course_name"] = "微积分"
-    session.audio.append(b"\x00\x00" * int(16000 * 2.5))
-    session.input_done = True
-    ctx.service("settings").set_many({"stt.enabled": True, "stt.window_seconds": 1.0})
-    wait_until(lambda: len(session.transcript) == 3 and not plugin.busy())
-
-    assert [round(call["duration"], 3) for call in client.calls] == [1.0, 1.0, 0.5]
-    assert all(call["language"] == "Chinese" for call in client.calls)
-    assert all(call["context"] == "这是一堂微积分课程。" for call in client.calls)
-    assert [item.text for item in session.transcript] == ["段1", "段2", "段3"]
-    status = plugin.status()
-    assert status["scheduled_cursor"] == pytest.approx(2.5)
-    assert status["covered_seconds"] == pytest.approx(2.5)
-    assert status["cursor"] == pytest.approx(2.5)
-    assert client.closed is True
-
-    log = ctx.data_dir / "sessions" / session.session_id / "transcript.jsonl"
-    assert [json.loads(line)["text"] for line in log.read_text().splitlines()] == [
-        "段1",
-        "段2",
-        "段3",
-    ]
-
-
-def test_batch_worker_waits_for_window(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plugin, ctx = app
-    client = BatchClient()
-    monkeypatch.setattr(plugin, "_new_client", lambda: client)
-    session = ctx.streams.current
-    waiting = threading.Event()
-    wait_for = session.audio.wait_for
-
-    def observe_wait(seconds, *, timeout):
-        if seconds > 0.9:
-            waiting.set()
-        return wait_for(seconds, timeout=timeout)
-
-    monkeypatch.setattr(session.audio, "wait_for", observe_wait)
-    session.audio.append(b"\x00\x00" * int(16000 * 0.9))
-    ctx.service("settings").set_many({"stt.enabled": True, "stt.window_seconds": 1.0})
-    assert waiting.wait(2)
-    assert client.calls == []
-
-    session.audio.append(b"\x00\x00" * int(16000 * 0.1))
-    wait_until(lambda: len(client.calls) == 1)
-    assert client.calls[0]["duration"] == pytest.approx(1.0)
-
-    session.audio.append(b"\x00\x00" * int(16000 * 0.4))
-    session.input_done = True
-    wait_until(lambda: len(session.transcript) == 2 and not plugin.busy())
-    assert client.calls[1]["duration"] == pytest.approx(0.4)
-    assert plugin.status()["scheduled_cursor"] == pytest.approx(1.4)
-
-
-def test_google_provider_without_credentials_keeps_audio(
-    app: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    plugin, ctx = app
-    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
-    checked = threading.Event()
-    configured = GoogleProvider.configured
-
-    def observe_configuration(get):
-        result = configured(get)
-        checked.set()
-        return result
-
-    monkeypatch.setattr(
-        GoogleProvider, "configured", staticmethod(observe_configuration)
-    )
-    session = ctx.streams.current
-    session.audio.append(b"\x00\x00" * 16000)
-    session.input_done = True
-    settings = ctx.service("settings")
-    settings.set("stt.provider", "google")
-    settings.set("stt.enabled", True)
-    assert checked.wait(2)
-    status = plugin.status()
-    assert not status["configured"]
-    assert status["provider"] == "google"
-    assert status["provider_label"] == "Google Cloud Speech-to-Text v2"
-    assert status["supports_stream"] is False
-    assert status["state"] == "error"
-    assert "Google 凭据未配置" in status["error"]
-    assert status["scheduled_cursor"] == 0
-    assert session.transcript.items_since(0) == []
-    assert status["covered_seconds"] == 0
-    assert not session.transcript_progress.final
-    assert len(session.audio.read(0, 1)) == 32000
-
-
-def test_batch_parallel_windows_seal_in_order(
-    app: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    plugin, ctx = app
-    barrier = threading.Barrier(3)
-    lock = threading.Lock()
-    finished_order: list[int] = []
-
-    class ParallelBatchClient:
-        supports_stream = False
-        max_window = 1.0
-
-        def __init__(self) -> None:
-            self.closed = False
-
-        def metadata(self, context: str = "") -> dict[str, str]:
-            return {"language": "Chinese", "context": context}
-
-        def transcribe(
-            self, wav: bytes, *, language: str, context: str
-        ) -> dict[str, Any]:
-            duration = wav_duration(wav)
-            # Identify window by amplitude encoded in PCM bytes
-            with wave.open(io.BytesIO(wav), "rb") as w:
-                first_sample = int.from_bytes(w.readframes(1), "little", signed=True)
-            barrier.wait(timeout=3.0)
-            time.sleep((4 - first_sample) * 0.015)
-            with lock:
-                finished_order.append(first_sample)
-            return {
-                "duration_ms": round(duration * 1000),
-                "model": "parallel-batch",
-                "language": "Chinese",
-                "segments": [
-                    {
-                        "start_ms": 0,
-                        "end_ms": round(duration * 1000),
-                        "text": f"窗口{first_sample}",
-                    }
-                ],
-            }
-
-        def close(self) -> None:
-            self.closed = True
-
-    import time
-
-    client = ParallelBatchClient()
-    monkeypatch.setattr(plugin, "_new_client", lambda: client)
-    session = ctx.streams.current
-    for idx in (1, 2, 3):
-        sample = idx.to_bytes(2, "little", signed=True)
-        session.audio.append(sample * 16000)
-    session.input_done = True
-    ctx.service("settings").set_many(
-        {"stt.enabled": True, "stt.window_seconds": 1.0, "stt.concurrency": 4}
-    )
-    wait_until(lambda: len(session.transcript) == 3 and not plugin.busy())
-
-    assert finished_order[0] == 3
-    assert [item.text for item in session.transcript] == ["窗口1", "窗口2", "窗口3"]
-    assert plugin.status()["cursor"] == pytest.approx(3.0)

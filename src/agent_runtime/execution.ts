@@ -1,4 +1,5 @@
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ToolCallRecord } from "./extensions";
 import { RuntimeEvent, type Emit } from "./schemas";
 
 export enum ExecutionBlockKind {
@@ -22,9 +23,20 @@ export interface ExecutionBlock {
   status: ExecutionBlockStatus;
   text?: string;
   name?: string;
-  arguments?: unknown;
-  result?: unknown;
+  arguments?: ToolCallRecord["arguments"];
+  result?: ToolCallRecord["result"];
   seconds?: number;
+}
+
+export interface ExecutionMetrics {
+  model?: string;
+  thinking: string;
+  context_tokens?: number | null;
+  context_window?: number | null;
+  llm_seconds: number;
+  tool_seconds: number;
+  output_tokens: number;
+  tokens_per_second?: number;
 }
 
 // Blocks retain provider content indexes and tool IDs across streaming updates.

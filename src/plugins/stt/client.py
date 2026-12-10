@@ -31,7 +31,6 @@ class SttEventType(StrEnum):
 
 
 RETRY_STATUSES = frozenset((429, 502, 503, 504))
-MAX_ATTEMPTS_SETTING = "stt.max_attempts"
 DEFAULT_MAX_ATTEMPTS = 5
 CANCELLED = "The STT request was cancelled."
 _TEMPORARY_ERRNOS = frozenset(
@@ -51,7 +50,7 @@ _RETRY_CLOSE_CODES = frozenset((1000, 1001, 1005, 1011, 1012, 1013, 1014))
 
 
 def attempt_limit(get: Any) -> int:
-    return max(1, int(get(MAX_ATTEMPTS_SETTING, DEFAULT_MAX_ATTEMPTS)))
+    return max(1, int(get("stt.max_attempts", DEFAULT_MAX_ATTEMPTS)))
 
 
 def retry_delay(failed_attempt: int) -> float:

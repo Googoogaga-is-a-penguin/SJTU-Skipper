@@ -51,15 +51,15 @@ class AppConfig:
         return self.data_dir / "settings.json"
 
     @property
-    def sessions_dir(self) -> Path:
-        return self.data_dir / "sessions"
+    def classes_dir(self) -> Path:
+        return self.data_dir / "classes"
 
     @property
     def cache_dir(self) -> Path:
         return self.data_dir / "cache"
 
     def ensure_dirs(self) -> None:
-        for path in (self.data_dir, self.sessions_dir, self.cache_dir):
+        for path in (self.data_dir, self.classes_dir, self.cache_dir):
             path.mkdir(parents=True, exist_ok=True)
 
 

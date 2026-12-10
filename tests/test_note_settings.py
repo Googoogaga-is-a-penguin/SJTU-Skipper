@@ -1,94 +1,65 @@
-from config import load_config
-from core.navigation import Navigation, navigation_scope
-from core.runtime import build_runtime
-from plugins.agent import AgentPlugin
-from plugins.notes import NotesPlugin
-from plugins.reader import ReaderPlugin
-from plugins.settings import SettingsPlugin, SettingsStore
-from tests.support import FakeLLM
-from tests.test_agent import StubLLMPlugin
+import pytest
+
+from plugins.notes.pipeline import NotesPipeline
+from plugins.settings import SettingsService, SettingsStore
+from tests.support import plugin_context
+from tests.test_note_worker import WritingAgent
 
 
-def test_notes_settings_form_saves_changes(tmp_path):
-    runtime = build_runtime(
-        load_config(data_dir=tmp_path),
-        llm=FakeLLM(),
-        plugins=[
-            SettingsPlugin(),
-            StubLLMPlugin(),
-            AgentPlugin(),
-            ReaderPlugin(),
-            NotesPlugin(),
-        ],
+def test_notes_settings_save_and_validate_modes(tmp_path):
+    settings = SettingsService(SettingsStore(tmp_path / "settings.json"))
+    pipeline = NotesPipeline()
+    pipeline.setup(
+        plugin_context(
+            tmp_path, "notes", services={"settings": settings, "agent": WritingAgent()}
+        )
     )
-    runtime.start()
     try:
-        settings = runtime.services.require("settings")
-        settings.set("notes.chunks_enabled", False)
-        settings.set("notes.on_stop", "skip")
-        with navigation_scope(
-            Navigation(page="settings:main", pages=["settings:main"])
-        ):
-            blocks = runtime.ui.state()["page_content"]["settings:main"]
-        (group,) = (tab for tab in blocks[0]["tabs"] if tab["title"] == "笔记")
-        (form,) = group["blocks"]
-        fields = {field["name"]: field for field in form["fields"]}
-        assert fields["notes.chunks_enabled"]["value"] is False
-        assert fields["notes.on_stop"]["value"] == "skip"
-        assert fields["notes.generation_mode"]["options"] == ["default", "abstract"]
-        assert fields["notes.supplement_level"]["options"] == ["none", "extend", "full"]
-
         values = {
-            "notes.chunks_enabled": True,
-            "notes.on_stop": "direct",
-            "notes.review_max_rounds": 3,
+            "notes.chunks_enabled": False,
             "notes.generation_mode": "abstract",
             "notes.supplement_level": "extend",
-            "notes.chunk_system_prompt": "Chunk instructions",
+            "notes.review_max_rounds": 3,
             "notes.system_prompt": "Writer instructions",
-            "notes.reviewer_prompt": "Review instructions",
         }
-        assert values.keys() <= fields.keys()
-        result = runtime.ui.dispatch_action(
-            form["submit"]["action"], {"values": values}
-        )
-        assert result.ok, result.message
+        settings.update_values(values)
         saved = SettingsStore(tmp_path / "settings.json")
-        for key, value in values.items():
-            assert saved.get(key) == value
+        assert {key: saved.get(key) for key in values} == values
+        for key, value in [
+            ("notes.generation_mode", "detailed"),
+            ("notes.supplement_level", "mentioned"),
+        ]:
+            with pytest.raises(ValueError):
+                settings.update_values({key: value})
+            assert settings.get(key) == values[key]
+    finally:
+        pipeline.teardown()
 
-        for mode in ("summary", "detailed"):
-            assert not runtime.ui.dispatch_action(
-                "notes.set_generation_mode", {"generation_mode": mode}
-            ).ok
-            assert not runtime.ui.dispatch_action(
-                form["submit"]["action"], {"values": {"notes.generation_mode": mode}}
-            ).ok
-        assert (
-            SettingsStore(tmp_path / "settings.json").get("notes.generation_mode")
-            == "abstract"
-        )
-        result = runtime.ui.dispatch_action(
-            form["submit"]["action"],
-            {"values": {"notes.supplement_level": "mentioned"}},
-        )
-        assert not result.ok
-        assert (
-            SettingsStore(tmp_path / "settings.json").get("notes.supplement_level")
-            == "extend"
-        )
 
-        result = runtime.ui.dispatch_action(
-            "notes.set_supplement_level", {"supplement_level": "full"}
+def test_note_settings_hide_disabled_subsettings(tmp_path):
+    from tests.support import FakeSettings
+
+    settings = FakeSettings()
+    pipeline = NotesPipeline()
+    pipeline.setup(
+        plugin_context(
+            tmp_path, "notes", services={"settings": settings, "agent": WritingAgent()}
         )
-        assert result.ok, result.message
-        result = runtime.ui.dispatch_action(
-            "notes.set_supplement_level", {"supplement_level": "mentioned"}
+    )
+    try:
+        assert settings.specs_map["notes.chunk_seconds"].visible_when == (
+            "notes.chunks_enabled",
+            (True,),
         )
-        assert not result.ok
-        assert (
-            SettingsStore(tmp_path / "settings.json").get("notes.supplement_level")
-            == "full"
+        assert settings.specs_map["notes.review_max_rounds"].visible_when == (
+            "notes.review_enabled",
+            (True,),
         )
     finally:
-        runtime.stop()
+        pipeline.teardown()
+
+
+def test_note_plan_declares_prepare_output_ownership(note_env):
+    pipeline, _, _, _ = note_env
+    _, dependencies = pipeline._plan("lecture")
+    assert dependencies == ("prepare",)

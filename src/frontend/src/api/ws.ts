@@ -3,23 +3,29 @@ import type { WsEvent } from "./schemas";
 export type WsHandler = (event: WsEvent) => void;
 
 export class WsClient {
-  private socket: WebSocket | null = null;
-  private retryMs = 500;
-  private reconnectTimer: number | null = null;
-  private closed = false;
+  private static socket: WebSocket | null = null;
+  private static retryMs = 500;
+  private static reconnectTimer: number | null = null;
+  private static readonly clients = new Set<WsClient>();
   private readonly handlers = new Set<WsHandler>();
+  constructor(private readonly onConnectionChange?: (connected: boolean) => void) {}
 
   connect(): void {
-    this.closed = false;
-    this.open();
+    if (WsClient.clients.has(this)) return;
+    WsClient.clients.add(this);
+    if (WsClient.socket?.readyState === WebSocket.OPEN) this.onConnectionChange?.(true);
+    else if (!WsClient.socket && WsClient.reconnectTimer === null) WsClient.open();
   }
 
   close(): void {
-    this.closed = true;
-    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    this.socket?.close();
-    this.socket = null;
+    if (!WsClient.clients.delete(this)) return;
+    this.onConnectionChange?.(false);
+    if (WsClient.clients.size) return;
+    if (WsClient.reconnectTimer !== null) window.clearTimeout(WsClient.reconnectTimer);
+    WsClient.reconnectTimer = null;
+    const socket = WsClient.socket;
+    WsClient.socket = null;
+    socket?.close();
   }
 
   subscribe(handler: WsHandler): () => void {
@@ -27,42 +33,36 @@ export class WsClient {
     return () => this.handlers.delete(handler);
   }
 
-  private open(): void {
+  private static open(): void {
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${protocol}//${location.host}/ws`);
-    this.socket = socket;
+    WsClient.socket = socket;
     socket.addEventListener("open", () => {
-      this.retryMs = 500;
+      if (WsClient.socket !== socket) return;
+      WsClient.retryMs = 500;
+      for (const client of WsClient.clients) client.onConnectionChange?.(true);
     });
     socket.addEventListener("message", (message) => {
-      let value: unknown;
-      try {
-        value = JSON.parse(String(message.data)) as unknown;
-      } catch {
-        return;
-      }
-      if (!isWsEvent(value)) return;
-      for (const handler of this.handlers) handler(value);
+      if (WsClient.socket !== socket) return;
+      const value: WsEvent = JSON.parse(message.data);
+      for (const client of WsClient.clients) for (const handler of client.handlers) handler(value);
     });
     socket.addEventListener("close", () => {
-      if (this.socket === socket) this.socket = null;
-      if (!this.closed) this.scheduleReconnect();
+      if (WsClient.socket !== socket) return;
+      WsClient.socket = null;
+      for (const client of WsClient.clients) client.onConnectionChange?.(false);
+      if (WsClient.clients.size) WsClient.scheduleReconnect();
     });
+    socket.addEventListener("error", () => socket.close());
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) return;
-    const delay = this.retryMs;
-    this.retryMs = Math.min(this.retryMs * 2, 30_000);
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      this.open();
+  private static scheduleReconnect(): void {
+    if (WsClient.reconnectTimer !== null) return;
+    const delay = WsClient.retryMs;
+    WsClient.retryMs = Math.min(WsClient.retryMs * 2, 30_000);
+    WsClient.reconnectTimer = window.setTimeout(() => {
+      WsClient.reconnectTimer = null;
+      WsClient.open();
     }, delay);
   }
-}
-
-function isWsEvent(value: unknown): value is WsEvent {
-  if (!value || typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
-  return typeof record.type === "string" && !!record.payload && typeof record.payload === "object";
 }

@@ -1,70 +1,504 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { pages, tabs } from "../core/pluginRegistry";
+import { ChevronLeft, ChevronRight, X } from "@lucide/vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { pages, tabs, type SidebarSide } from "../core/pluginRegistry";
 import AppNavbar from "./AppNavbar.vue";
 import PageTabs from "./PageTabs.vue";
 import TabSidebar from "./TabSidebar.vue";
 import { appStore } from "../stores/app";
+import ViewContainer from "./ViewContainer.vue";
 
-const leftTabId = ref("");
-const rightTabId = ref("");
-const mainTabs = computed(() => tabs.filter((tab) => tab.side === "right"));
-const selectedTab = computed(
-  () => tabs.find((tab) => tab.id === rightTabId.value) ?? mainTabs.value[0],
+const workspace = ref<HTMLElement | null>(null);
+const leftTabId = ref(localStorage.getItem("lecture-agent.tab.left") ?? "");
+const rightTabId = ref(localStorage.getItem("lecture-agent.tab.right") ?? "");
+const leftTabs = computed(() => tabs.filter((tab) => tab.side === "left"));
+const rightTabs = computed(() => tabs.filter((tab) => tab.side === "right"));
+const selectedLeft = computed(
+  () => leftTabs.value.find((tab) => tab.id === leftTabId.value)?.id ?? leftTabs.value[0]?.id,
 );
+const selectedRight = computed(
+  () => rightTabs.value.find((tab) => tab.id === rightTabId.value)?.id ?? rightTabs.value[0]?.id,
+);
+const collapsed = ref({
+  left: localStorage.getItem("lecture-agent.sidebar.left") === "true",
+  right: localStorage.getItem("lecture-agent.sidebar.right") === "true",
+});
+const mobilePanel = ref<SidebarSide | null>(null);
+const widths = ref({
+  left: Number(localStorage.getItem("lecture-agent.sidebar.left.w")) || 280,
+  right: Number(localStorage.getItem("lecture-agent.sidebar.right.w")) || 330,
+});
 const activePage = computed(() => appStore.activePage.value);
-const activePageComponent = computed(() => {
-  const kind = activePage.value?.kind;
+function pageComponent(kind: string) {
   return (pages.find((page) => page.id === kind) ?? tabs.find((tab) => tab.id === kind))?.component;
+}
+const selectedLeftComponent = computed(
+  () => leftTabs.value.find((tab) => tab.id === selectedLeft.value)?.component,
+);
+const selectedRightComponent = computed(
+  () => rightTabs.value.find((tab) => tab.id === selectedRight.value)?.component,
+);
+const running = computed(
+  () => appStore.state.schedulerState.phases.filter((phase) => phase.state === "running").length,
+);
+const pending = computed(
+  () => appStore.state.schedulerState.phases.filter((phase) => phase.state === "pending").length,
+);
+const desktop = window.matchMedia("(min-width: 1024px)");
+const isDesktop = ref(desktop.matches);
+function selectTab(side: SidebarSide, id: string): void {
+  if (side === "left") leftTabId.value = id;
+  else rightTabId.value = id;
+  localStorage.setItem(`lecture-agent.tab.${side}`, id);
+}
+function togglePanel(side: SidebarSide): void {
+  if (!desktop.matches) {
+    mobilePanel.value = mobilePanel.value === side ? null : side;
+    return;
+  }
+  collapsed.value[side] = !collapsed.value[side];
+  localStorage.setItem(`lecture-agent.sidebar.${side}`, String(collapsed.value[side]));
+}
+function clampWidth(value: number): number {
+  const available = workspace.value?.clientWidth ?? window.innerWidth;
+  return Math.round(Math.min(available / 3, Math.max(available / 6, value)));
+}
+function resize(event: PointerEvent, side: SidebarSide): void {
+  if (event.button !== 0 || !desktop.matches) return;
+  event.preventDefault();
+  const handle = event.currentTarget as HTMLElement;
+  const bounds = (workspace.value as HTMLElement).getBoundingClientRect();
+  handle.setPointerCapture(event.pointerId);
+  const move = (pointer: PointerEvent): void => {
+    widths.value[side] = clampWidth(
+      side === "left" ? pointer.clientX - bounds.left : bounds.right - pointer.clientX,
+    );
+  };
+  const stop = (): void => {
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", stop);
+    handle.removeEventListener("pointercancel", stop);
+    localStorage.setItem(`lecture-agent.sidebar.${side}.w`, String(widths.value[side]));
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", stop);
+  handle.addEventListener("pointercancel", stop);
+}
+function resizeKey(event: KeyboardEvent, side: SidebarSide): void {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  const direction = event.key === "ArrowRight" ? 1 : -1;
+  widths.value[side] = clampWidth(widths.value[side] + direction * (side === "left" ? 20 : -20));
+  localStorage.setItem(`lecture-agent.sidebar.${side}.w`, String(widths.value[side]));
+}
+function resetWidth(side: SidebarSide): void {
+  widths.value[side] = clampWidth(side === "left" ? 280 : 330);
+  localStorage.removeItem(`lecture-agent.sidebar.${side}.w`);
+}
+function layoutChanged(): void {
+  isDesktop.value = desktop.matches;
+  mobilePanel.value = null;
+  widths.value.left = clampWidth(widths.value.left);
+  widths.value.right = clampWidth(widths.value.right);
+}
+function closeDrawer(event: KeyboardEvent): void {
+  if (event.key === "Escape") mobilePanel.value = null;
+}
+onMounted(() => {
+  layoutChanged();
+  window.addEventListener("resize", layoutChanged);
+  window.addEventListener("keydown", closeDrawer);
+});
+onUnmounted(() => {
+  window.removeEventListener("resize", layoutChanged);
+  window.removeEventListener("keydown", closeDrawer);
 });
 </script>
 
 <template>
-  <div class="workspace">
-    <AppNavbar />
-    <div class="body">
-      <TabSidebar side="left" :active-id="leftTabId" @select="leftTabId = $event" />
-      <aside class="left-panel">
-        <component :is="tabs.find((tab) => tab.id === leftTabId)?.component" v-if="leftTabId" />
+  <div class="workspace-shell">
+    <AppNavbar @toggle-panel="togglePanel" />
+    <div
+      ref="workspace"
+      class="workspace"
+      :class="{ 'left-collapsed': collapsed.left, 'right-collapsed': collapsed.right }"
+      :style="{ '--left-width': `${widths.left}px`, '--right-width': `${widths.right}px` }"
+    >
+      <button
+        v-if="mobilePanel"
+        class="drawer-backdrop"
+        type="button"
+        aria-label="关闭侧栏"
+        @click="mobilePanel = null"
+      />
+      <aside
+        class="side-panel left-panel"
+        :class="{ 'drawer-open': mobilePanel === 'left' }"
+        aria-label="课程"
+      >
+        <header class="panel-header">
+          <h2>课程</h2>
+          <div class="panel-actions">
+            <div id="left-panel-actions" />
+            <button
+              type="button"
+              aria-label="收起课程面板"
+              title="收起课程面板"
+              @click="togglePanel('left')"
+            >
+              <X :size="16" :stroke-width="1.75" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+        <TabSidebar
+          side="left"
+          :active-id="selectedLeft ?? ''"
+          @select="selectTab('left', $event)"
+        />
+        <div class="panel-content">
+          <ViewContainer :active="isDesktop ? !collapsed.left : mobilePanel === 'left'">
+            <KeepAlive
+              ><component
+                :is="selectedLeftComponent"
+                v-if="selectedLeftComponent"
+                :key="selectedLeft"
+              /></KeepAlive
+            >
+          </ViewContainer>
+        </div>
       </aside>
+      <hr
+        class="split-resizer left-resizer"
+        aria-label="调整课程面板宽度"
+        aria-orientation="vertical"
+        :aria-valuenow="widths.left"
+        tabindex="0"
+        @pointerdown="resize($event, 'left')"
+        @keydown="resizeKey($event, 'left')"
+        @dblclick="resetWidth('left')"
+      >
       <main class="main-panel">
         <PageTabs />
-        <component v-if="activePageComponent" :is="activePageComponent" />
-        <component v-else-if="!activePage && selectedTab?.component" :is="selectedTab.component" />
-        <div v-else class="empty">选择一个功能页面</div>
+        <div class="page-content">
+          <template v-for="page in appStore.state.openPages" :key="page.id">
+            <ViewContainer :active="page.id === appStore.state.activePageId">
+              <component
+                :is="pageComponent(page.kind)"
+                v-if="pageComponent(page.kind)"
+                v-show="page.id === appStore.state.activePageId"
+                v-bind="page.props"
+              />
+            </ViewContainer>
+          </template>
+          <div v-if="!activePage" class="welcome-empty">
+            <img src="/static/favicon.svg" width="56" height="56" alt="">
+            <h1>未打开页面</h1>
+            <p>从左侧课程列表选择课次，或按 Ctrl+P 打开命令面板．</p>
+          </div>
+        </div>
       </main>
-      <TabSidebar side="right" :active-id="rightTabId" @select="rightTabId = $event" />
+      <hr
+        class="split-resizer right-resizer"
+        aria-label="调整详情面板宽度"
+        aria-orientation="vertical"
+        :aria-valuenow="widths.right"
+        tabindex="0"
+        @pointerdown="resize($event, 'right')"
+        @keydown="resizeKey($event, 'right')"
+        @dblclick="resetWidth('right')"
+      >
+      <aside
+        class="side-panel right-panel"
+        :class="{ 'drawer-open': mobilePanel === 'right' }"
+        aria-label="详情"
+      >
+        <header class="panel-header">
+          <h2>详情</h2>
+          <button
+            type="button"
+            aria-label="收起详情面板"
+            title="收起详情面板"
+            @click="togglePanel('right')"
+          >
+            <X :size="16" :stroke-width="1.75" aria-hidden="true" />
+          </button>
+        </header>
+        <TabSidebar
+          side="right"
+          :active-id="selectedRight ?? ''"
+          @select="selectTab('right', $event)"
+        />
+        <div class="panel-content">
+          <ViewContainer :active="isDesktop ? !collapsed.right : mobilePanel === 'right'">
+            <KeepAlive
+              ><component
+                :is="selectedRightComponent"
+                v-if="selectedRightComponent"
+                :key="selectedRight"
+              /></KeepAlive
+            >
+          </ViewContainer>
+        </div>
+      </aside>
+      <button
+        v-if="collapsed.left"
+        class="sidebar-restore restore-left"
+        type="button"
+        aria-label="展开课程面板"
+        @click="togglePanel('left')"
+      >
+        <ChevronRight :size="16" :stroke-width="1.75" aria-hidden="true" />
+      </button>
+      <button
+        v-if="collapsed.right"
+        class="sidebar-restore restore-right"
+        type="button"
+        aria-label="展开详情面板"
+        @click="togglePanel('right')"
+      >
+        <ChevronLeft :size="16" :stroke-width="1.75" aria-hidden="true" />
+      </button>
     </div>
+    <footer class="statusbar" role="status">
+      <span class="connection-dot" :class="{ connected: appStore.state.connected }" />
+      <span>{{ appStore.state.connected ? "已连接" : "连接中" }}</span>
+      <span>运行中 {{ running }}</span><span>等待中 {{ pending }}</span>
+      <span v-for="pool in appStore.state.schedulerState.pools" :key="pool.id"
+        >{{ pool.title }} {{ pool.used }}/{{ pool.limit }}</span
+      >
+    </footer>
   </div>
 </template>
 
 <style scoped>
-.workspace {
+.workspace-shell {
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  min-height: 0;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--layer);
 }
-.body {
-  display: flex;
+.workspace {
+  position: relative;
+  display: grid;
   flex: 1;
   min-height: 0;
+  grid-template-columns: var(--left-width) 6px minmax(0, 1fr) 6px var(--right-width);
 }
-.left-panel {
-  width: 250px;
-  min-width: 180px;
+.side-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--layer);
+}
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px 8px;
+}
+.panel-actions {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  gap: 4px;
+  margin-left: auto;
+}
+.panel-header h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.panel-header button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 20px;
+}
+.panel-header button:hover {
+  background: var(--hover);
+}
+.panel-content {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
-  border-right: 1px solid var(--border);
+  padding: 0 12px 12px;
+}
+.left-panel .panel-content {
+  padding: 0 8px 12px;
 }
 .main-panel {
   display: flex;
-  flex: 1;
   min-width: 0;
+  min-height: 0;
   flex-direction: column;
-  overflow: auto;
+  overflow: hidden;
+  border-radius: 16px 16px 0 0;
+  background: var(--surface);
 }
-.empty {
-  margin: auto;
+.page-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background-image: var(--surface-glow);
+  background-repeat: no-repeat;
+}
+.welcome-empty {
+  display: flex;
+  min-height: 100%;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 12px;
+  padding: 32px;
+  text-align: center;
+}
+.welcome-empty h1 {
+  margin: 0;
+  font-size: 20px;
+  color: var(--accent);
+}
+.welcome-empty p {
+  max-width: 420px;
+  margin: 0;
+  font-size: 13px;
   color: var(--muted);
+}
+.split-resizer {
+  position: relative;
+  width: 6px;
+  height: auto;
+  margin: 0;
+  border: 0;
+  overflow: visible;
+  touch-action: none;
+  cursor: col-resize;
+}
+.split-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 16px 2px;
+  border-radius: 2px;
+}
+.split-resizer:hover::after,
+.split-resizer:focus-visible::after {
+  background: var(--accent);
+}
+.left-collapsed {
+  grid-template-columns: 0 0 minmax(0, 1fr) 6px var(--right-width);
+}
+.right-collapsed {
+  grid-template-columns: var(--left-width) 6px minmax(0, 1fr) 0 0;
+}
+.left-collapsed.right-collapsed {
+  grid-template-columns: 0 0 minmax(0, 1fr) 0 0;
+}
+.left-collapsed .left-panel,
+.left-collapsed .left-resizer,
+.right-collapsed .right-panel,
+.right-collapsed .right-resizer {
+  visibility: hidden;
+}
+.sidebar-restore {
+  position: absolute;
+  top: 45%;
+  width: 24px;
+  height: 48px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-sm);
+  color: var(--muted);
+  z-index: 2;
+}
+.restore-left {
+  left: 0;
+  border-radius: 0 12px 12px 0;
+}
+.restore-right {
+  right: 0;
+  border-radius: 12px 0 0 12px;
+}
+.statusbar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 16px;
+  min-height: 36px;
+  padding: 6px 18px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.connection-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.connection-dot.connected {
+  background: var(--success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 20%, transparent);
+}
+.drawer-backdrop {
+  display: none;
+}
+@media (max-width: 1023px) {
+  .workspace,
+  .workspace.left-collapsed,
+  .workspace.right-collapsed {
+    display: flex;
+  }
+  .main-panel {
+    flex: 1;
+    border-radius: 0;
+  }
+  .split-resizer,
+  .sidebar-restore {
+    display: none;
+  }
+  .left-panel {
+    left: 0;
+  }
+  .right-panel {
+    right: 0;
+  }
+  .side-panel,
+  .left-collapsed .left-panel,
+  .right-collapsed .right-panel {
+    display: none;
+    visibility: visible;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 12;
+    width: min(370px, 90vw);
+    box-shadow: var(--shadow-lg);
+  }
+  .side-panel.drawer-open {
+    display: flex;
+  }
+  .drawer-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 11;
+    border: 0;
+    background: rgb(0 0 0 / 40%);
+  }
 }
 </style>

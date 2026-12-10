@@ -23,6 +23,7 @@ _SETTINGS = (
         SettingType.STRING,
         default="http://127.0.0.1:4318",
         group="OpenTelemetry",
+        section="提供方",
         visible_when=_ENABLED,
         order=2,
     ),
@@ -32,8 +33,9 @@ _SETTINGS = (
         SettingType.STRING,
         default="sjtu-skipper",
         group="OpenTelemetry",
+        section="提供方",
         visible_when=_ENABLED,
-        order=3,
+        order=5,
     ),
     SettingsSpec(
         "telemetry.headers",
@@ -42,8 +44,9 @@ _SETTINGS = (
         default="",
         description="JSON 对象或逗号分隔的 Key=Value",
         group="OpenTelemetry",
+        section="提供方",
         visible_when=_ENABLED,
-        order=4,
+        order=3,
     ),
     SettingsSpec(
         "telemetry.traces_enabled",
@@ -51,8 +54,9 @@ _SETTINGS = (
         SettingType.BOOL,
         default=True,
         group="OpenTelemetry",
+        section="数据导出",
         visible_when=_ENABLED,
-        order=5,
+        order=10,
     ),
     SettingsSpec(
         "telemetry.metrics_enabled",
@@ -60,8 +64,9 @@ _SETTINGS = (
         SettingType.BOOL,
         default=True,
         group="OpenTelemetry",
+        section="数据导出",
         visible_when=_ENABLED,
-        order=6,
+        order=20,
     ),
     SettingsSpec(
         "telemetry.logs_enabled",
@@ -69,8 +74,9 @@ _SETTINGS = (
         SettingType.BOOL,
         default=False,
         group="OpenTelemetry",
+        section="数据导出",
         visible_when=_ENABLED,
-        order=7,
+        order=30,
     ),
     SettingsSpec(
         "telemetry.export_interval_seconds",
@@ -78,8 +84,9 @@ _SETTINGS = (
         SettingType.INT,
         default=30,
         group="OpenTelemetry",
+        section="数据导出",
         visible_when=_ENABLED,
-        order=8,
+        order=40,
     ),
 )
 

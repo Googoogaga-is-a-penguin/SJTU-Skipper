@@ -1,8 +1,15 @@
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import type { IpcRequest } from "./schemas";
-import type { CallbackRequest } from "./extensions";
+import type {
+  IpcRequest,
+  RuntimeBootstrap,
+  RuntimeEventData,
+  RuntimeEvent,
+  PersistenceSnapshot,
+} from "./schemas";
+import type { IpcResults } from "./runtime";
+import type { CallbackRequest, CallbackResult } from "./extensions";
 
 const dataDirectory = process.argv[2];
 if (!dataDirectory) throw new Error("The runtime data directory is required");
@@ -16,29 +23,34 @@ process.env.PI_CODING_AGENT_DIR = root;
 // SDK imports read environment settings. Load them only after environment isolation.
 const [
   { Runtime },
-  { IpcResponseType, ipcRequestHeaderSchema, ipcRequestSchema, runtimeBootstrapSchema, validate },
+  { IpcResponseType, credentialsSchema },
   { configureTelemetry, shutdownTelemetry },
 ] = await Promise.all([import("./runtime"), import("./schemas"), import("./telemetry")]);
-const bootstrap = validate(
-  runtimeBootstrapSchema,
-  JSON.parse(await readFile(path.join(root, "bootstrap.json"), "utf8")),
-  "runtime bootstrap",
-);
+const bootstrap = JSON.parse(
+  await readFile(path.join(root, "bootstrap.json"), "utf8"),
+) as RuntimeBootstrap;
+bootstrap.credentials = credentialsSchema.assert(bootstrap.credentials);
 if (bootstrap.telemetry) await configureTelemetry(bootstrap.telemetry);
-const send = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
+type RuntimeFrame =
+  | ({ type: "callback"; id: string } & CallbackRequest)
+  | ({ type: "persistence" } & PersistenceSnapshot)
+  | { type: "event"; id: string; name: RuntimeEvent; data: RuntimeEventData }
+  | { type: "result"; id: string; result: IpcResults[keyof IpcResults] }
+  | { type: "error"; id?: string; error: string };
+const send = (message: RuntimeFrame) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const callbacks = new Map<
   string,
   {
-    resolve: (result: unknown) => void;
+    resolve: (result: CallbackResult) => void;
     reject: (error: Error) => void;
   }
 >();
 let closed = false;
-const callback = (request: CallbackRequest, signal?: AbortSignal): Promise<unknown> => {
+const callback = (request: CallbackRequest, signal?: AbortSignal): Promise<CallbackResult> => {
   if (closed) return Promise.reject(new Error("Agent callback transport is closed"));
   if (signal?.aborted)
     return Promise.reject(signal.reason ?? new Error("Agent callback cancelled"));
-  const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+  const { promise, resolve, reject } = Promise.withResolvers<CallbackResult>();
   const id = crypto.randomUUID();
   const cleanup = () => {
     callbacks.delete(id);
@@ -87,22 +99,19 @@ try {
     let request: IpcRequest;
     let requestId: string | undefined;
     try {
-      const input: unknown = JSON.parse(line);
-      if (input !== null && typeof input === "object" && "callback_id" in input) {
-        if (typeof input.callback_id === "string") {
-          const pending = callbacks.get(input.callback_id);
-          if (pending) {
-            if ("error" in input) pending.reject(new Error(String(input.error)));
-            else if ("result" in input) pending.resolve(input.result);
-            else pending.reject(new Error("Invalid agent callback response"));
-          }
+      const input = JSON.parse(line) as
+        | IpcRequest
+        | { callback_id: string; result: CallbackResult; error?: string };
+      if ("callback_id" in input) {
+        const pending = callbacks.get(input.callback_id);
+        if (pending) {
+          if (input.error !== undefined) pending.reject(new Error(input.error));
+          else pending.resolve(input.result);
         }
         continue;
       }
-      if (ipcRequestHeaderSchema.allows(input)) requestId = input.id;
-      const parsed = ipcRequestSchema(input);
-      if ("summary" in parsed) throw new Error("Invalid IPC request");
-      request = parsed;
+      requestId = input.id;
+      request = input;
     } catch {
       send({ id: requestId, type: IpcResponseType.ERROR, error: "Invalid IPC request" });
       continue;

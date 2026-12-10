@@ -1,4 +1,4 @@
-import { computed, reactive } from "vue";
+import { computed, reactive, watch } from "vue";
 import { requestJson } from "../api/client";
 import type { BootstrapResponse, SchedulerState, WsEvent } from "../api/schemas";
 import { WsClient } from "../api/ws";
@@ -9,7 +9,7 @@ export interface OpenPage {
   id: string;
   title: string;
   kind: string;
-  props: Record<string, unknown>;
+  props: { classId?: string; activeKey?: string; phase?: string; stepId?: string };
 }
 
 export interface ToastItem {
@@ -29,25 +29,41 @@ const state = reactive({
   themeMode: "system" as ThemeMode,
   paletteOpen: false,
   toasts: [] as ToastItem[],
+  connected: false,
 });
 
 let nextToastId = 1;
 let ws: WsClient | null = null;
+let stopNavigation: (() => void) | undefined;
+let restoreNavigation: (() => void) | undefined;
+let restoringNavigation = false;
 
-function isSchedulerState(value: unknown): value is SchedulerState {
-  if (!value || typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
-  return (
-    Array.isArray(record.pools) && Array.isArray(record.phase_order) && Array.isArray(record.phases)
-  );
+function navigationUrl(): URL {
+  const url = new URL(location.href);
+  const pages = state.openPages.map((page) => ({
+    ...page,
+    props: Object.fromEntries(
+      Object.entries(page.props).filter(([key]) =>
+        ["classId", "activeKey", "phase", "stepId"].includes(key),
+      ),
+    ),
+  }));
+  url.searchParams.set("pages", JSON.stringify(pages));
+  if (state.activePageId) url.searchParams.set("page", state.activePageId);
+  else url.searchParams.delete("page");
+  if (state.selectedClassId) url.searchParams.set("class", state.selectedClassId);
+  else url.searchParams.delete("class");
+  return url;
 }
 
 function applyTheme(mode: ThemeMode): void {
   document.documentElement.dataset.theme = mode;
-  localStorage.setItem("theme", mode);
+  document.documentElement.style.colorScheme = mode === "system" ? "light dark" : mode;
+  localStorage.setItem("sjtu-skipper.theme", mode);
 }
 
 function toast(message: string, level: ToastItem["level"] = "info"): void {
+  if (state.toasts.some((item) => item.message === message && item.level === level)) return;
   const item = { id: nextToastId++, message, level };
   state.toasts.push(item);
   window.setTimeout(() => {
@@ -57,12 +73,11 @@ function toast(message: string, level: ToastItem["level"] = "info"): void {
 }
 
 function handleWs(event: WsEvent): void {
-  if (event.type === "scheduler.updated" && isSchedulerState(event.payload)) {
+  if (event.type === "scheduler.updated") {
     state.schedulerState = event.payload;
   }
   if (event.type === "toast") {
-    const message = event.payload.message;
-    if (typeof message === "string") toast(message);
+    toast(event.payload.message, event.payload.level ?? "info");
   }
 }
 
@@ -74,19 +89,57 @@ export const appStore = {
   async loadBootstrap(): Promise<BootstrapResponse> {
     const data = await requestJson<BootstrapResponse>("GET", "/api/bootstrap");
     state.bootstrap = data;
-    if (isSchedulerState(data.scheduler)) state.schedulerState = data.scheduler;
+    state.schedulerState = data.scheduler;
     if (!state.selectedClassId) state.selectedClassId = data.classes[0]?.class_id ?? "";
     return data;
   },
   connectWebSocket(): void {
     if (ws) return;
-    ws = new WsClient();
+    ws = new WsClient((connected) => {
+      state.connected = connected;
+    });
     ws.subscribe(handleWs);
     ws.connect();
   },
   disconnectWebSocket(): void {
     ws?.close();
     ws = null;
+  },
+  initializeNavigation(kinds: readonly string[]): void {
+    restoreNavigation = () => {
+      restoringNavigation = true;
+      const params = new URL(location.href).searchParams;
+      let value: OpenPage[] = [];
+      try {
+        value = JSON.parse(params.get("pages") ?? "[]");
+      } catch {
+        /* Ignore malformed navigation data. */
+      }
+      const restored = value.filter((page) => kinds.includes(page.kind));
+      state.openPages = restored;
+      const active = params.get("page");
+      state.activePageId =
+        restored.find((page) => page.id === active)?.id ?? restored.at(-1)?.id ?? "";
+      state.selectedClassId = params.get("class") ?? state.bootstrap?.classes[0]?.class_id ?? "";
+      queueMicrotask(() => {
+        restoringNavigation = false;
+      });
+    };
+    restoreNavigation();
+    window.addEventListener("popstate", restoreNavigation);
+    stopNavigation = watch(
+      () => [state.openPages, state.activePageId, state.selectedClassId],
+      () => {
+        if (restoringNavigation) return;
+        const url = navigationUrl();
+        if (url.href !== location.href) history.pushState(null, "", url);
+      },
+      { deep: true },
+    );
+  },
+  disposeNavigation(): void {
+    stopNavigation?.();
+    if (restoreNavigation) window.removeEventListener("popstate", restoreNavigation);
   },
   selectClass(classId: string): void {
     state.selectedClassId = classId;
@@ -108,7 +161,7 @@ export const appStore = {
     applyTheme(mode);
   },
   initializeTheme(): void {
-    const saved = localStorage.getItem("theme");
+    const saved = localStorage.getItem("sjtu-skipper.theme");
     const mode: ThemeMode = saved === "light" || saved === "dark" ? saved : "system";
     state.themeMode = mode;
     applyTheme(mode);

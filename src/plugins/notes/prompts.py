@@ -2,18 +2,14 @@ from enum import StrEnum
 
 from .types import NoteKind, NoteMode
 
-KINDS = tuple(NoteKind)
 LABELS = {
     NoteKind.KNOWLEDGE: "知识",
     NoteKind.GOSSIP: "闲话与分享",
     NoteKind.NOTICE: "通知",
 }
-NOTE_HEADERS = {f"note_{kind}.md": f"# 完整笔记：{LABELS[kind]}\n\n" for kind in KINDS}
-CHUNK_NOTE_HEADERS = {
-    f"chunk_note_{kind}.md": f"# 分段笔记：{LABELS[kind]}\n\n> 未审阅\n\n"
-    for kind in KINDS
+NOTE_HEADERS = {
+    f"note_{kind}.md": f"# 完整笔记：{LABELS[kind]}\n\n" for kind in NoteKind
 }
-SOURCE_FILENAME = "lecture_source.md"
 
 
 STRUCTURE = r"""## 分类、结构与细节

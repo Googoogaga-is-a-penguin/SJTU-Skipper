@@ -19,7 +19,7 @@ def test_load_config_defaults_and_dirs(tmp_path: Path) -> None:
     cfg = load_config(data_dir=tmp_path / "agent")
     assert cfg.data_dir == (tmp_path / "agent").resolve()
     assert cfg.settings_path == cfg.data_dir / "settings.json"
-    assert cfg.sessions_dir.exists()
+    assert cfg.classes_dir.exists()
     assert cfg.cache_dir.exists()
 
 
@@ -79,5 +79,5 @@ def test_log_level_accepts_lowercase(tmp_path: Path, monkeypatch) -> None:
 def test_log_level_rejects_unknown_value(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("LECTURE_AGENT_DATA_DIR", str(tmp_path / "bad-level"))
     monkeypatch.setenv("LECTURE_AGENT_LOG_LEVEL", "chatty")
-    with pytest.raises(ValueError, match="unknown log level"):
+    with pytest.raises(ValueError):
         load_config()

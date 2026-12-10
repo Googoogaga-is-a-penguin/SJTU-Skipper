@@ -6,7 +6,7 @@ const plugin: FrontendPlugin = {
   setup(context) {
     context.registerSettingsSection({
       id: "llm",
-      title: "大语言模型",
+      title: "LLM",
       component: LlmSettingsSection,
       order: 20,
     });

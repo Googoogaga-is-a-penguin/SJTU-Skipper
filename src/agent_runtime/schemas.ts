@@ -1,5 +1,34 @@
-import { Effort, type, type Type } from "@oh-my-pi/pi-ai";
+export interface CompactionOverrides {
+  "compaction.enabled"?: boolean;
+  "compaction.experimentalContextManagement"?: boolean;
+  "compaction.midTurnEnabled"?: boolean;
+  "compaction.methodOrder"?: string[];
+  "compaction.thresholdPercent"?: number;
+  "compaction.thresholdTokens"?: number;
+  "compaction.modelThresholds"?: Record<string, number | string | null>;
+  "compaction.modelThresholdsEnabled"?: boolean;
+  "compaction.handoffSaveToDisk"?: boolean;
+  "compaction.handoffTimeoutSeconds"?: number;
+  "compaction.remoteStreamingV2Enabled"?: boolean;
+  "compaction.asyncEnabled"?: boolean;
+  "compaction.reserveTokens"?: number;
+  "compaction.summaryMaxTokens"?: number;
+  "compaction.keepRecentTokens"?: number;
+  "compaction.autoContinue"?: boolean;
+  "compaction.remoteEndpoint"?: string;
+  "compaction.v2RetainedMessageBudget"?: number;
+  "compaction.idleEnabled"?: boolean;
+  "compaction.idleMethodOrder"?: string[];
+  "compaction.idleThresholdTokens"?: number;
+  "compaction.idleTimeoutSeconds"?: number;
+}
+
+import { Effort, type } from "@oh-my-pi/pi-ai";
 import type { AuthStorageData } from "@oh-my-pi/pi-ai";
+import type { ModelsConfig } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
+import type { ReviewOptions } from "./review";
+import type { ExecutionBlock, ExecutionMetrics } from "./execution";
+import type { ToolCallRecord } from "./extensions";
 
 export enum AgentRole {
   DEFAULT = "default",
@@ -20,8 +49,6 @@ export enum IpcMethod {
   ROLES_SYNC = "roles_sync",
   GENERATE = "generate",
   CREATE_SESSION = "create_session",
-  REOPEN_SESSION = "reopen_session",
-  SESSION_TRANSCRIPT = "session_transcript",
   RUN = "run",
   MESSAGE = "message",
   CANCEL = "cancel",
@@ -79,14 +106,40 @@ export enum ProviderSource {
   PROJECT = "project",
 }
 
-export type Emit = (name: RuntimeEvent, data: Record<string, unknown>) => void;
+export interface RuntimeEventData {
+  session_id?: string;
+  step?: number;
+  block?: ExecutionBlock;
+  metrics?: ExecutionMetrics;
+  text?: string;
+  delta?: string;
+  name?: string;
+  arguments?: ToolCallRecord["arguments"];
+  result?: ToolCallRecord["result"];
+  tool_call_id?: string;
+  role?: string;
+  content?: string;
+  file?: string;
+  path?: string;
+  previous?: string;
+  reviewer_id?: string;
+  round?: number;
+  stale?: boolean;
+  event?: RuntimeEvent;
+  finished?: boolean;
+  block_ids?: string[];
+  attempt?: number;
+  outcome?: "thinking_loop" | "error" | "success";
+  error?: string;
+}
+export type Emit = (name: RuntimeEvent, data: RuntimeEventData) => void;
 
 export const agentRoleSchema = type("string").atLeastLength(1);
 export const workspaceToolSchema = type.enumerated(...Object.values(WorkspaceTool));
 
 const nonemptyString = type("string").atLeastLength(1);
 const finiteNumber = type("number").narrow(Number.isFinite);
-const sessionId = nonemptyString.matching(/^[A-Za-z0-9_-]+$/);
+
 const stringMap = type({ "[string]": "string" });
 const imageDataUrl = nonemptyString
   .matching(
@@ -131,11 +184,10 @@ export const generateInputSchema = type({
   messages: systemMessageSchema.or(conversationMessageSchema).array().atLeastLength(1),
   "role?": agentRoleSchema,
   "class_id?": nonemptyString,
-  "session_id?": sessionId.or("null"),
+  "session_id?": "string | null",
   "system_prompt?": "string",
   "max_tokens?": type("number.integer > 0").or("null"),
   "temperature?": finiteNumber.atLeast(0).or("null"),
-  "loop_max_attempts?": "number.integer > 0",
   "reasoning?": type
     .enumerated(Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max)
     .or(type.enumerated(...Object.values(ReasoningMode))),
@@ -204,9 +256,14 @@ const providerSchema = type({
 export const modelsConfigurationSchema = type({
   providers: type({ "[string]": providerSchema }),
   "[string]": "unknown",
-});
-export type ModelsConfiguration = typeof modelsConfigurationSchema.infer;
-export const rolesConfigurationSchema = type({ "[string]": "unknown" });
+}).pipe((config) => config as ModelsConfiguration);
+type NativeProvider = NonNullable<ModelsConfig["providers"]>[string];
+export type ModelDefinition = NonNullable<NativeProvider["models"]>[number];
+export type ProviderDefinition = Omit<NativeProvider, "models"> & { models: ModelDefinition[] };
+export type ModelsConfiguration = Omit<ModelsConfig, "providers"> & {
+  providers: Record<string, ProviderDefinition>;
+};
+export const rolesConfigurationSchema = type({ "[string]": "string" });
 export const roleDefinitionSchema = type({
   id: agentRoleSchema,
   title: nonemptyString,
@@ -235,13 +292,20 @@ export const runtimeBootstrapSchema = type({
   "telemetry?": telemetryConfigSchema,
   credentials: credentialsSchema,
 });
+export interface RuntimeBootstrap {
+  models?: ModelsConfiguration;
+  roles?: Record<string, string>;
+  registered_roles?: RoleDefinition[];
+  telemetry?: TelemetryConfig;
+  credentials: AuthStorageData;
+}
 export interface PersistenceSnapshot {
   settings?: { models: ModelsConfiguration; roles: Record<string, string> };
   credentials?: AuthStorageData;
 }
 export interface RuntimePersistence {
   models?: ModelsConfiguration;
-  roles?: Record<string, unknown>;
+  roles?: Record<string, string>;
   credentials?: AuthStorageData;
   save: (snapshot: PersistenceSnapshot) => void;
 }
@@ -252,36 +316,6 @@ export const openCodeTokenResponseSchema = type({
   expires_in: finiteNumber.moreThan(0),
   "org_id?": "string",
   "token_type?": "string",
-});
-const emptyParams = type({ "+": "reject" }).default(() => ({}));
-const configurationParams = type({
-  "+": "reject",
-  models: nonemptyString.or(modelsConfigurationSchema),
-  roles: nonemptyString.or(rolesConfigurationSchema),
-});
-
-const modelsSetParams = type({
-  "+": "reject",
-  provider: nonemptyString,
-  models: modelSchema.array(),
-});
-const providerSetParams = type({
-  "+": "reject",
-  id: nonemptyString,
-  "base_url?": "string",
-  "api?": nonemptyString,
-  "auth?": type.enumerated("apiKey", "oauth", "none"),
-}).or(
-  type({
-    "+": "reject",
-    id: nonemptyString,
-    definition: providerSchema,
-  }),
-);
-const roleSetParams = type({
-  "+": "reject",
-  role: agentRoleSchema,
-  selector: nonemptyString,
 });
 const extensionFields = {
   "context?": "true",
@@ -304,141 +338,65 @@ export const extensionsSchema = type({
 });
 export type SessionExtensions = typeof extensionsSchema.infer;
 
-export const createSessionInputSchema = type({
-  "+": "reject",
-  id: sessionId,
-  "role?": agentRoleSchema,
-  "class_id?": nonemptyString,
-  "extensions?": extensionsSchema,
-  "prompt?": "string",
-  "files?": stringMap,
-  "readonly?": "string[]",
-  "tools?": "string[]",
-  "compaction?": { "[string]": "unknown" },
-  "meta?": { "[string]": "unknown" },
-});
-const sessionParams = type({ "+": "reject", session_id: sessionId });
-const providerParams = type({ "+": "reject", provider: nonemptyString });
+export interface CreateSessionInput {
+  id: string;
+  role?: string;
+  class_id?: string;
+  extensions?: SessionExtensions;
+  prompt?: string;
+  files?: Record<string, string>;
+  readonly?: string[];
+  tools?: string[];
+  compaction?: CompactionOverrides;
+  meta?: { review?: ReviewOptions; review_targets?: string[] };
+}
+export interface IpcParams {
+  [IpcMethod.PING]: object;
+  [IpcMethod.INFO]: object;
+  [IpcMethod.CATALOG]: object;
+  [IpcMethod.CONFIGURE]: {
+    models: string | ModelsConfiguration;
+    roles: string | Record<string, string>;
+  };
+  [IpcMethod.TELEMETRY_CONFIGURE]: TelemetryConfig;
+  [IpcMethod.ROLES_SYNC]: { roles: RoleDefinition[]; selectors?: Record<string, string> };
+  [IpcMethod.DISCOVER]: { provider: string };
+  [IpcMethod.MODELS_SET]: { provider: string; models: ModelDefinition[] };
+  [IpcMethod.PROVIDER_SET]:
+    | { id: string; definition: ProviderDefinition }
+    | {
+        id: string;
+        base_url?: string;
+        api?: ProviderDefinition["api"];
+        auth?: ProviderDefinition["auth"];
+      };
+  [IpcMethod.PROVIDER_REMOVE]: { provider: string };
+  [IpcMethod.ROLE_SET]: { role: string; selector: string };
+  [IpcMethod.GENERATE]: GenerateInput;
+  [IpcMethod.CREATE_SESSION]: CreateSessionInput;
+  [IpcMethod.RUN]: { session_id: string; instruction: string; follow_ups?: string[] };
+  [IpcMethod.MESSAGE]: { session_id: string; message: string };
+  [IpcMethod.CANCEL]: { session_id: string };
+  [IpcMethod.CLOSE_SESSION]: { session_id: string };
+  [IpcMethod.COMPACT]: { session_id: string };
+  [IpcMethod.LOGOUT]: { provider: string };
+  [IpcMethod.CREDENTIALS]: { provider: string; key: string };
+  [IpcMethod.IMPORT_CREDENTIALS]: { provider: string; credential: Credential };
+}
+export type IpcOperation = { [M in IpcMethod]: [method: M, params: IpcParams[M]] }[IpcMethod];
+export type IpcRequest = {
+  [M in IpcMethod]: { id: string; method: M; params: IpcParams[M] };
+}[IpcMethod];
 
-export const ipcRequestHeaderSchema = type({ id: nonemptyString });
-export const ipcRequestSchema = type({
-  "+": "reject",
-  id: nonemptyString,
-  method: type.enumerated(IpcMethod.PING, IpcMethod.INFO),
-  params: emptyParams,
-})
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.TELEMETRY_CONFIGURE),
-    params: telemetryConfigSchema,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.ROLES_SYNC),
-    params: type({ roles: roleDefinitionsSchema, "selectors?": rolesConfigurationSchema }),
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.CONFIGURE),
-    params: configurationParams,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.GENERATE),
-    params: generateInputSchema,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.CREATE_SESSION, IpcMethod.REOPEN_SESSION),
-    params: createSessionInputSchema,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.RUN),
-    params: type({
-      "+": "reject",
-      session_id: sessionId,
-      instruction: "string",
-      "follow_ups?": "string[]",
-    }),
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.MESSAGE),
-    params: type({ "+": "reject", session_id: sessionId, message: "string" }),
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.CANCEL, IpcMethod.CLOSE_SESSION),
-    params: sessionParams,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.SESSION_TRANSCRIPT),
-    params: type({ "+": "reject", session_id: "string" }),
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.LOGOUT),
-    params: providerParams,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.CREDENTIALS),
-    params: providerParams.merge({ key: nonemptyString }),
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.IMPORT_CREDENTIALS),
-    params: providerParams.merge({ credential: credentialSchema }),
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.CATALOG),
-    params: emptyParams,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.PROVIDER_REMOVE, IpcMethod.DISCOVER),
-    params: providerParams,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.MODELS_SET),
-    params: modelsSetParams,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.PROVIDER_SET),
-    params: providerSetParams,
-  })
-  .or({
-    "+": "reject",
-    id: nonemptyString,
-    method: type.enumerated(IpcMethod.ROLE_SET),
-    params: roleSetParams,
-  });
-export type IpcRequest = typeof ipcRequestSchema.infer;
-
-export function validate<T>(schema: Type<T>, value: unknown, label: string): T {
-  const result = schema(value);
-  // Schema diagnostics can include credentials or message contents.
-  if (result instanceof type.errors) throw new Error(`Invalid ${label}`);
-  return result;
+export function validate<T>(
+  schema: { assert(value: unknown): T },
+  value: unknown,
+  label: string,
+): T {
+  try {
+    return schema.assert(value);
+  } catch {
+    // Schema diagnostics can include credentials or message contents.
+    throw new Error(`Invalid ${label}`);
+  }
 }

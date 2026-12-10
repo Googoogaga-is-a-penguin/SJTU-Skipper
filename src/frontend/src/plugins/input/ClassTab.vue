@@ -1,46 +1,67 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { FolderOpen, Play, Trash2, X } from "@lucide/vue";
+import { computed, ref, watch } from "vue";
 import { requestJson } from "../../api/client";
 import type { StartClassRequest } from "../../api/schemas";
 import { appStore } from "../../stores/app";
-interface CourseNode {
-  id: string;
-  label: string;
-  children?: CourseNode[];
-  action?: { value?: Record<string, unknown> };
-}
-const selection = ref<Record<string, unknown> | null>(null);
+import AppButton from "../../components/AppButton.vue";
+import AppPanel from "../../components/AppPanel.vue";
+import AppFormField from "../../components/AppFormField.vue";
+import { useViewUpdates } from "../../core/viewUpdates";
+import PrepareProgress from "./PrepareProgress.vue";
+const selection = ref<{ title?: string } | null>(null);
 const busy = ref(false);
 const error = ref("");
+const autoNote = ref(true);
 const classId = computed(() => appStore.state.selectedClassId);
-const title = computed(() =>
-  typeof selection.value?.label === "string" ? selection.value.label : classId.value,
+const title = computed(
+  () => selection.value?.title ?? String(prepare.value?.meta.title ?? classId.value),
 );
-function isNode(item: unknown): item is CourseNode {
-  return (
-    typeof item === "object" &&
-    item !== null &&
-    "id" in item &&
-    typeof item.id === "string" &&
-    "label" in item &&
-    typeof item.label === "string"
-  );
-}
-function onSelected(event: Event): void {
-  const detail = (event as CustomEvent<unknown>).detail;
-  if (typeof detail === "object" && detail !== null)
-    selection.value = detail as Record<string, unknown>;
-}
+const prepare = computed(() =>
+  appStore.state.schedulerState.phases.find(
+    (phase) => phase.class_id === classId.value && phase.phase === "prepare",
+  ),
+);
+const running = computed(
+  () =>
+    !!prepare.value &&
+    prepare.value.state !== "completed" &&
+    !prepare.value.groups.some((group) => group.steps.some((step) => step.error)),
+);
 async function load(): Promise<void> {
-  const data = await requestJson<unknown>("GET", "/api/input/tree");
-  const candidate = typeof data === "object" && data !== null && "tree" in data ? data.tree : data;
-  const nodes = Array.isArray(candidate) ? candidate.filter(isNode) : [];
-  const stack = [...nodes];
-  while (stack.length) {
-    const node = stack.pop();
-    if (!node) continue;
-    if (node.action?.value?.id === classId.value) selection.value = node.action.value;
-    stack.push(...(node.children ?? []));
+  const id = classId.value;
+  selection.value = null;
+  error.value = "";
+  if (!id) return;
+  try {
+    const result = await requestJson<{ title?: string }>(
+      "GET",
+      `/api/input/classes/${encodeURIComponent(id)}?resolve_media=false`,
+    );
+    if (id === classId.value) selection.value = result;
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause);
+  }
+}
+function openClass(): void {
+  appStore.openPage({
+    id: `class:${classId.value}`,
+    title: title.value,
+    kind: "class-player",
+    props: { classId: classId.value },
+  });
+}
+async function cancel(): Promise<void> {
+  busy.value = true;
+  try {
+    await requestJson(
+      "POST",
+      `/api/scheduler/phases/${encodeURIComponent(classId.value)}/prepare/cancel`,
+    );
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    busy.value = false;
   }
 }
 async function start(): Promise<void> {
@@ -49,8 +70,9 @@ async function start(): Promise<void> {
   error.value = "";
   try {
     await requestJson("POST", `/api/input/classes/${encodeURIComponent(classId.value)}/start`, {
-      mode: "full",
+      auto_note: autoNote.value,
     } satisfies StartClassRequest);
+    appStore.state.schedulerState = await requestJson("GET", "/api/scheduler/state");
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
@@ -72,49 +94,78 @@ async function clearPrepare(): Promise<void> {
     busy.value = false;
   }
 }
-onMounted(() => {
-  window.addEventListener("input:class-selected", onSelected);
-  void load().catch((cause: unknown) => {
-    error.value = cause instanceof Error ? cause.message : String(cause);
-  });
-});
-onUnmounted(() => window.removeEventListener("input:class-selected", onSelected));
+const { schedule } = useViewUpdates(load, () => false);
+watch(classId, schedule, { immediate: true });
 </script>
 
 <template>
-  <section class="class-tab">
-    <h2>课次</h2>
-    <p v-if="!classId">请先在课程列表中选择课次</p>
+  <AppPanel class="class-tab" title="课次">
+    <p v-if="!classId">请先在课程列表中选择课次．</p>
     <template v-else>
       <h3>{{ title }}</h3>
-      <p v-if="typeof selection?.name === 'string'">{{ selection.name }}</p>
-      <button type="button" :disabled="busy" @click="start">
-        {{ busy ? "处理中…" : "开始处理" }}
-      </button>
-      <button type="button" :disabled="busy" @click="clearPrepare">删除预处理输出</button>
+      <p v-if="prepare" class="status">
+        {{
+          prepare.state === "completed"
+            ? "已完成"
+            : prepare.state === "running"
+              ? "进行中"
+              : "未开始"
+        }}
+      </p>
+      <PrepareProgress v-if="prepare" :phase="prepare" />
+      <AppFormField id="auto-note" label="预处理后自动生成笔记" checkbox>
+        <input id="auto-note" v-model="autoNote" type="checkbox" :disabled="busy || running">
+      </AppFormField>
+      <div class="class-actions">
+        <AppButton :icon="FolderOpen" variant="secondary" type="button" @click="openClass"
+          >打开课次</AppButton
+        >
+        <AppButton
+          :icon="Play"
+          variant="primary"
+          v-if="!running"
+          type="button"
+          :disabled="busy"
+          @click="start"
+        >
+          {{ busy ? "正在提交…" : "开始处理" }}
+        </AppButton>
+        <AppButton
+          :icon="X"
+          variant="secondary"
+          v-else
+          type="button"
+          :disabled="busy"
+          @click="cancel"
+          >取消处理</AppButton
+        >
+        <AppButton
+          :icon="Trash2"
+          variant="danger"
+          type="button"
+          :disabled="busy || running"
+          @click="clearPrepare"
+        >
+          删除预处理输出
+        </AppButton>
+      </div>
     </template>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-  </section>
+  </AppPanel>
 </template>
 
 <style scoped>
-.class-tab {
-  padding: 0.75rem;
-  color: var(--color-text);
+.class-actions {
+  display: grid;
+  gap: 10px;
 }
-h2 {
-  font-size: 1rem;
+.class-actions :deep(.app-button) {
+  width: 100%;
 }
 h3 {
   font-size: 0.95rem;
 }
-button {
-  display: block;
-  width: 100%;
-  margin: 0.5rem 0;
-  padding: 0.5rem;
-}
 .error {
-  color: var(--color-danger);
+  color: var(--error);
 }
 </style>

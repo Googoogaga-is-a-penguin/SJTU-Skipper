@@ -44,7 +44,9 @@ class _Progress:
             now = time.monotonic()
             if self._callback is None:
                 return
-            if now - self._last < self._interval and self._received < self.total:
+            if now - self._last < self._interval and (
+                not self.total or self._received < self.total
+            ):
                 return
             self._last = now
             received = self._received

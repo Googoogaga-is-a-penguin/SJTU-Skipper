@@ -1,19 +1,39 @@
 :root {
   color-scheme: light dark;
-  --surface: light-dark(#ffffff, #202124);
-  --surface-subtle: light-dark(#f8f9fa, #292a2d);
-  --surface-raised: light-dark(#ffffff, #303134);
-  --fg: light-dark(#202124, #e8eaed);
-  --muted: light-dark(#5f6368, #9aa0a6);
-  --border: light-dark(#dadce0, #5f6368);
-  --accent: light-dark(#1a73e8, #8ab4f8);
-  --accent-soft: light-dark(#e8f0fe, #223a5e);
-  --success: light-dark(#137333, #81c995);
-  --warning: light-dark(#b06000, #fdd663);
-  --error: light-dark(#c5221f, #f28b82);
-  --shadow: light-dark(rgb(60 64 67 / 18%), rgb(0 0 0 / 38%));
+  --surface: light-dark(#ffffff, #131314);
+  --surface-subtle: light-dark(#f0f4f9, #1e1f20);
+  --surface-raised: light-dark(#ffffff, #1e1f20);
+  --layer: light-dark(#f0f4f9, #1e1f20);
+  --layer-2: light-dark(#e9eef6, #282a2c);
+  --fg: light-dark(#1f1f1f, #e3e3e3);
+  --muted: light-dark(#5f6368, #8e918f);
+  --border: light-dark(#d3dbe5, #3c4043);
+  --border-subtle: light-dark(#e4eaf2, #2c2e33);
+  --accent: light-dark(#0b57d0, #a8c7fa);
+  --on-accent: light-dark(#ffffff, #062e6f);
+  --accent-soft: light-dark(#d3e3fd, #004a77);
+  --selected-text: light-dark(#041e49, #c2e7ff);
+  --hover: light-dark(rgb(11 87 208 / 6%), rgb(168 199 250 / 8%));
+  --success: light-dark(#146c2e, #81c995);
+  --warning: light-dark(#9a5300, #fdd663);
+  --error: light-dark(#b3261e, #f2b8b5);
+  --shadow: light-dark(rgb(15 23 42 / 12%), rgb(0 0 0 / 44%));
+  --shadow-sm: 0 1px 3px var(--shadow);
+  --shadow-lg: 0 12px 32px var(--shadow);
+  --brand-gradient: light-dark(
+    linear-gradient(135deg, #0b57d0 0%, #1a73e8 52%, #4285f4 100%),
+    linear-gradient(135deg, #a8c7fa 0%, #8ab4f8 100%)
+  );
+  --brand-text-gradient: light-dark(
+    linear-gradient(115deg, #0b57d0, #1a73e8 50%, #4b8bf5),
+    linear-gradient(115deg, #a8c7fa, #c2e7ff 55%, #8ab4f8)
+  );
+  --surface-glow: radial-gradient(
+    ellipse 65% 42% at 50% -10%,
+    color-mix(in srgb, var(--accent) 8%, transparent),
+    transparent 72%
+  );
 }
-
 html[data-theme="light"] {
   color-scheme: light;
 }

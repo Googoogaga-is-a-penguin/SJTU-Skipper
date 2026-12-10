@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from config import AppConfig
@@ -38,6 +40,106 @@ def test_bootstrap_settings_llm_learning_preferences_and_files(tmp_path: Path) -
         settings_data = settings_resp.json()
         assert "groups" in settings_data
         assert "values" in settings_data
+        group_names = [group["name"] for group in settings_data["groups"]]
+        assert group_names == sorted(group_names)
+        items = {
+            item["key"]: item
+            for group in settings_data["groups"]
+            for item in group["items"]
+        }
+        for keys in (
+            ["input.canvas_base_url", "input.canvas_token"],
+            [
+                "learning.embedding_base_url",
+                "learning.embedding_api_key",
+                "learning.embedding_model",
+            ],
+            [
+                "stt.enabled",
+                "stt.provider",
+                "stt.server_url",
+                "stt.google.credentials_json",
+                "stt.google.credentials_file",
+                "stt.google.project_id",
+                "stt.google.location",
+                "stt.chunk_seconds",
+                "stt.google.model",
+                "stt.language",
+                "stt.google.language_code",
+                "stt.google.enable_punctuation",
+                "stt.timeout",
+                "stt.max_attempts",
+            ],
+            [
+                "vlm.enabled",
+                "vlm.chunk_seconds",
+                "vlm.fps",
+                "vlm.window_seconds",
+                "vlm.fusion",
+                "vlm.max_frames",
+                "vlm.history_windows",
+                "vlm.board_recall_top_k",
+            ],
+            [
+                "notes.chunks_enabled",
+                "notes.chunk_seconds",
+                "notes.overlap_seconds",
+                "notes.chunk_system_prompt",
+                "notes.generation_mode",
+                "notes.supplement_level",
+                "notes.system_prompt",
+                "notes.review_enabled",
+                "notes.review_max_rounds",
+                "notes.reviewer_prompt",
+            ],
+        ):
+            group = next(
+                group
+                for group in settings_data["groups"]
+                if any(item["key"] == keys[0] for item in group["items"])
+            )
+            assert [item["key"] for item in group["items"]] == keys
+            assert [items[key]["order"] for key in keys] == sorted(
+                items[key]["order"] for key in keys
+            )
+            sections = [items[key]["section"] for key in keys]
+            runs = [
+                section
+                for index, section in enumerate(sections)
+                if index == 0 or section != sections[index - 1]
+            ]
+            assert len(runs) == len(set(runs))
+        assert items["stt.provider"]["section"] == items["stt.server_url"]["section"]
+        assert items["stt.provider"]["section"] != items["stt.chunk_seconds"]["section"]
+        assert items["stt.chunk_seconds"]["section"] != items["stt.timeout"]["section"]
+        assert items["notes.chunk_seconds"]["visible_when"] == {
+            "key": "notes.chunks_enabled",
+            "values": [True],
+        }
+        assert items["notes.review_max_rounds"]["visible_when"] == {
+            "key": "notes.review_enabled",
+            "values": [True],
+        }
+        assert items["telemetry.endpoint"]["visible_when"] == {
+            "key": "telemetry.enabled",
+            "values": [True],
+        }
+        updated_settings = client.put(
+            "/api/settings",
+            json={
+                "values": {
+                    "notes.chunks_enabled": False,
+                    "notes.chunk_seconds": 720,
+                    "notes.review_enabled": False,
+                }
+            },
+        )
+        assert updated_settings.status_code == 200
+        updated_data = updated_settings.json()
+        assert updated_data["groups"] == settings_data["groups"]
+        assert updated_data["values"]["notes.chunks_enabled"] is False
+        assert updated_data["values"]["notes.chunk_seconds"] == 720
+        assert updated_data["values"]["notes.review_enabled"] is False
 
         # Learning CRUD
         created_learning = client.post(
@@ -51,6 +153,7 @@ def test_bootstrap_settings_llm_learning_preferences_and_files(tmp_path: Path) -
         assert created_learning.status_code == 200
         rec_id = created_learning.json()["id"]
         assert len(client.get("/api/learning?q=Linear").json()) == 1
+        assert client.get("/api/learning").json()[0]["id"] == rec_id
         assert client.delete(f"/api/learning/{rec_id}").status_code == 200
 
         # Preferences CRUD
@@ -76,3 +179,273 @@ def test_bootstrap_settings_llm_learning_preferences_and_files(tmp_path: Path) -
         assert client.get("/api/files/cls1/prepare/../../etc/passwd").status_code == 404
     finally:
         rt.stop()
+
+
+def test_local_media_and_worker_websocket_events(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import threading
+
+    from plugins.input import InputPlugin
+    from plugins.reader import ReaderPlugin
+    from plugins.settings import SettingsPlugin
+
+    monkeypatch.setenv("CANVAS_TOKEN", "")
+    runtime = build_runtime(
+        AppConfig(data_dir=tmp_path),
+        plugins=[SettingsPlugin(), ReaderPlugin(), InputPlugin()],
+    )
+    media = tmp_path / "lecture.mp4"
+    media.write_bytes(b"local-video")
+    meta = tmp_path / "classes" / "class" / "meta.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text(
+        json.dumps({"class_id": "class", "title": "Lecture", "sources": [str(media)]})
+    )
+    with TestClient(create_app(runtime)) as client:
+        response = client.get("/api/input/classes/class/media")
+        assert response.content == b"local-video"
+        assert client.get("/api/input/classes/class/media?part=1").status_code == 404
+        with client.websocket_connect("/ws") as websocket:
+            initial = websocket.receive_json()
+            assert initial["type"] == "scheduler.updated"
+            assert isinstance(initial["payload"]["pools"], list)
+            thread = threading.Thread(
+                target=lambda: runtime.bus.emit("reader.updated", class_id="class")
+            )
+            thread.start()
+            thread.join()
+            assert websocket.receive_json() == {
+                "type": "reader.updated",
+                "payload": {"class_id": "class"},
+            }
+            state = runtime.scheduler.snapshot().model_dump()
+            runtime.bus.emit("scheduler.updated", state=state)
+            assert websocket.receive_json() == {
+                "type": "scheduler.updated",
+                "payload": state,
+            }
+
+
+def test_invalid_scheduler_order_returns_client_error(tmp_path: Path) -> None:
+    runtime = build_runtime(AppConfig(data_dir=tmp_path))
+    with TestClient(create_app(runtime)) as client:
+        response = client.post(
+            "/api/scheduler/phases/reorder",
+            json={"order": [{"class_id": "missing", "phase": "note"}]},
+        )
+        assert response.status_code == 400
+
+
+def test_canvas_auth_failure_does_not_block_bootstrap_or_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from integrations.sjtu_canvas import InputError
+    from plugins.input import InputPlugin
+    from plugins.input.catalog import Catalog
+    from plugins.settings import SettingsPlugin
+
+    monkeypatch.setenv("CANVAS_TOKEN", "invalid-token")
+
+    def reject_auth(self):
+        raise InputError("Canvas token is invalid")
+
+    monkeypatch.setattr(Catalog, "list_courses", reject_auth)
+    runtime = build_runtime(
+        AppConfig(data_dir=tmp_path), plugins=[SettingsPlugin(), InputPlugin()]
+    )
+    with TestClient(create_app(runtime)) as client:
+        assert client.get("/api/bootstrap").status_code == 200
+        assert client.get("/api/settings").status_code == 200
+        tree = client.get("/api/input/tree")
+        assert tree.status_code == 200
+        assert len(tree.json()["errors"]) == 1
+        assert tree.json()["tree"] == []
+        assert client.get("/api/bootstrap").status_code == 200
+
+
+def test_unschedulable_queue_emits_one_error_toast(tmp_path: Path):
+    from core.scheduler import StepGroupSpec, StepSpec
+
+    runtime = build_runtime(AppConfig(data_dir=tmp_path))
+    runtime.scheduler.register_pool("test", "resource", "Resource", default_limit=1)
+    with (
+        TestClient(create_app(runtime)) as client,
+        client.websocket_connect("/ws") as websocket,
+    ):
+        assert websocket.receive_json()["type"] == "scheduler.updated"
+        runtime.scheduler.create_phase(
+            "class",
+            "custom",
+            (
+                StepGroupSpec(
+                    "group",
+                    (
+                        StepSpec(
+                            "work",
+                            lambda ctx: None,
+                            quota_fn=lambda ctx: {"resource": 2},
+                        ),
+                    ),
+                ),
+            ),
+        )
+        messages = []
+        while not messages or messages[-1]["type"] != "toast":
+            messages.append(websocket.receive_json())
+        assert messages[-1]["payload"]["level"] == "error"
+        phase = client.get("/api/scheduler/state").json()["phases"][0]
+        assert phase["state"] == "completed"
+        assert phase["meta"]["cancelled"] is True
+        runtime.scheduler.set_pool_limit("resource", 3)
+        assert websocket.receive_json()["type"] == "scheduler.updated"
+        runtime.bus.emit("reader.updated", class_id="sentinel")
+        assert websocket.receive_json() == {
+            "type": "reader.updated",
+            "payload": {"class_id": "sentinel"},
+        }
+
+
+def _llm_api_runtime(tmp_path: Path):
+    from plugins.llm_core.plugin import LLMPlugin
+    from plugins.settings import SettingsPlugin
+
+    return build_runtime(
+        AppConfig(data_dir=tmp_path), plugins=[SettingsPlugin(), LLMPlugin()]
+    )
+
+
+def test_llm_configuration_roundtrip_restart_and_rejection(tmp_path: Path) -> None:
+    definition = {
+        "models": {
+            "providers": {
+                "local": {
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "api": "openai-completions",
+                    "auth": "apiKey",
+                    "headers": {"X-Route": "local"},
+                    "compat": {"extraBody": {"nested": {"enabled": True}}},
+                    "modelOverrides": {"proof": {"maxTokens": 2000}},
+                    "extensions": {"routing": {"enabled": True}},
+                    "models": [
+                        {
+                            "id": "proof",
+                            "input": ["text", "image"],
+                            "reasoning": True,
+                            "contextWindow": 32000,
+                            "maxTokens": 4096,
+                            "cost": {
+                                "input": 1,
+                                "output": 2,
+                                "cacheRead": 0.1,
+                                "cacheWrite": 0.2,
+                            },
+                            "thinking": {
+                                "mode": "effort",
+                                "efforts": ["low", "high"],
+                                "defaultLevel": "low",
+                            },
+                            "headers": {"X-Model": "proof"},
+                            "compat": {"supportsDeveloperRole": False},
+                            "supportsTools": True,
+                            "extensions": {"route": [1, 2]},
+                        }
+                    ],
+                }
+            },
+            "providerIcons": {"local": "cpu"},
+            "extensions": {"routing": ["local"]},
+        },
+        "roles": {"default": "local/proof:high", "compaction": "@default:low"},
+    }
+    runtime = _llm_api_runtime(tmp_path)
+    with TestClient(create_app(runtime)) as client:
+        response = client.put("/api/llm/configuration", json=definition)
+        assert response.status_code == 200
+        assert response.json()["definitions"] == definition
+        assert response.json()["roles"]["compaction"]["thinkingLevel"] == "low"
+        patch = {
+            "headers": {"X-Route": "updated"},
+            "compat": {"extraBody": {"nested": {"enabled": False}}},
+            "modelOverrides": {"proof": {"maxTokens": 3000}},
+            "extensions": {"routing": {"enabled": False}},
+        }
+        response = client.post("/api/llm/providers", json={"id": "local", **patch})
+        assert response.status_code == 200
+        definition["models"]["providers"]["local"].update(patch)
+        assert response.json()["definitions"] == definition
+        persisted = (tmp_path / "settings.json").read_bytes()
+        for invalid in ("model", "role", "cycle"):
+            candidate = deepcopy(definition)
+            candidate["models"]["providers"]["local"]["headers"] = {
+                "X-Route": "invalid"
+            }
+            if invalid == "model":
+                candidate["models"]["providers"]["local"]["models"][0]["id"] = ""
+            elif invalid == "role":
+                candidate["roles"]["default"] = "local/missing"
+            else:
+                candidate["roles"] = {
+                    "default": "@compaction",
+                    "compaction": "@default",
+                }
+            response = client.put("/api/llm/configuration", json=candidate)
+            assert response.status_code in (400, 409)
+            assert client.get("/api/llm/catalog").json()["definitions"] == definition
+            assert (tmp_path / "settings.json").read_bytes() == persisted
+        assert (
+            client.put(
+                "/api/llm/configuration", json={"models": [], "roles": {}}
+            ).status_code
+            == 422
+        )
+    with TestClient(create_app(_llm_api_runtime(tmp_path))) as client:
+        response = client.get("/api/llm/catalog")
+        assert response.status_code == 200
+        assert response.json()["definitions"] == definition
+
+
+def test_llm_credentials_delete_persists_without_exposing_key(tmp_path: Path) -> None:
+    synthetic_key = "synthetic-credential-for-api-test"
+    with TestClient(create_app(_llm_api_runtime(tmp_path))) as client:
+        provider = client.get("/api/llm/catalog").json()["providers"][0]["id"]
+        response = client.post(
+            "/api/llm/credentials",
+            json={"provider": provider, "api_key": synthetic_key},
+        )
+        assert response.status_code == 200
+        assert synthetic_key not in response.text
+        catalog = client.get("/api/llm/catalog")
+        assert catalog.json()["providers"][0]["configured"] is True
+        assert synthetic_key not in catalog.text
+        response = client.delete(f"/api/llm/credentials/{provider}")
+        assert response.status_code == 200
+        assert response.json()["ok"] is True
+        assert synthetic_key not in response.text
+        assert (
+            client.get("/api/llm/catalog").json()["providers"][0]["configured"] is False
+        )
+    with TestClient(create_app(_llm_api_runtime(tmp_path))) as client:
+        response = client.get("/api/llm/catalog")
+        assert response.json()["providers"][0]["configured"] is False
+        assert synthetic_key not in response.text
+
+
+@pytest.mark.parametrize("force", [None, False, True])
+def test_llm_login_forwards_force(tmp_path: Path, monkeypatch, force) -> None:
+    runtime = _llm_api_runtime(tmp_path)
+    with TestClient(create_app(runtime)) as client:
+        service = runtime.services.require("llm")
+        calls = []
+
+        def start_login(provider, *, force):
+            calls.append((provider, force))
+            return {"ok": True}
+
+        monkeypatch.setattr(service._plugin, "_start_login", start_login)
+        body = {"provider": "opencode"}
+        if force is not None:
+            body["force"] = force
+        response = client.post("/api/llm/opencode/login", json=body)
+        assert response.status_code == 200
+        assert response.json()["ok"] is True
+        assert calls == [("opencode", force if force is not None else False)]

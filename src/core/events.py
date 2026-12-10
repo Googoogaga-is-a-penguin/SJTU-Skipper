@@ -19,9 +19,6 @@ from typing import Any
 logger = logging.getLogger("lecture_agent.events")
 
 CLOCK_TICK = "clock.tick"
-SESSION_STARTED = "session.started"
-SESSION_STOPPED = "session.stopped"
-STREAM_APPENDED = "stream.appended"
 EVENT_ERROR = "event.error"
 
 

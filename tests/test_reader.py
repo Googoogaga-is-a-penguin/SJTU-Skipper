@@ -1,216 +1,90 @@
 from __future__ import annotations
 
-from html.parser import HTMLParser
-from pathlib import Path
+import json
 
-from config import load_config
-from core import note_document as qa
-from core.runtime import build_runtime
-from core.ui import BlockType
-from plugins.reader import ReaderPlugin
+import pytest
+
+from core.scheduler import PhaseWorkspace, StepWorkspace
 
 
-def _make_runtime(tmp_path: Path):
-    cfg = load_config(data_dir=tmp_path)
-    runtime = build_runtime(cfg, plugins=[ReaderPlugin()])
-    runtime.start()
-    return runtime
-
-
-def _write(tmp_path: Path, name: str, text: str) -> str:
-    path = tmp_path / name
+def publish(tmp_path, name, text, phase="note"):
+    path = PhaseWorkspace(tmp_path, "lecture", phase).resolve(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
-    return str(path)
+    return path
 
 
-def test_reader_action_opens_document_tabs(tmp_path: Path) -> None:
-    runtime = _make_runtime(tmp_path)
-    try:
-        docs = [
-            {
-                "key": "knowledge",
-                "label": "知识",
-                "path": _write(tmp_path, "k.md", "# 知识\n\n## 定义\n\n$a^2$\n"),
-            },
-            {
-                "key": "gossip",
-                "label": "闲话",
-                "path": _write(tmp_path, "g.md", "# 闲话\n\n聊天。\n"),
-            },
+def test_reader_lists_published_chunks_and_temporary_drafts(tmp_path, reader):
+    publish(tmp_path, "note_knowledge.md", "# Knowledge\nPublished")
+    publish(tmp_path, "chunks/0000/note_knowledge.md", "Chunk")
+    publish(tmp_path, "source.md", "Not a note")
+    with StepWorkspace(tmp_path, "lecture", "note", "write") as draft:
+        draft.path("note_knowledge.md").write_text("Draft", encoding="utf-8")
+        documents = reader.list_documents("lecture")
+        assert [item["path"] for item in documents["published"]] == [
+            "note_knowledge.md"
         ]
-        result = runtime.ui.dispatch_action(
-            "reader.open", {"title": "笔记", "docs": docs, "active": "gossip"}
-        )
-        assert result.ok, result.message
-
-        state = runtime.ui.state()
-        assert state["active_page"] == result.open_page == "reader:main"
-        blocks = state["page_content"][result.open_page]
-        tabs = next(block for block in blocks if block["type"] == BlockType.TABS)
-        assert [tab["title"] for tab in tabs["tabs"]] == ["知识", "闲话"]
-        assert tabs["tabs"][0]["active"] is False
-        assert tabs["tabs"][1]["active"] is True
-        markdown = [
-            b
-            for tab in tabs["tabs"]
-            for b in tab["blocks"]
-            if b["type"] == BlockType.MARKDOWN
+        assert [item["path"] for item in documents["chunks"]] == [
+            "chunks/0000/note_knowledge.md"
         ]
-        assert markdown and "定义" in markdown[0]["html"]
-    finally:
-        runtime.stop()
-
-
-def test_document_selection_is_request_scoped(tmp_path: Path, navigation) -> None:
-    from core.navigation import Navigation, navigation_scope
-
-    runtime = _make_runtime(tmp_path)
-    try:
-        reader = runtime.services.require("reader")
-        page = reader.show(
-            title="Notes",
-            docs=[
-                {
-                    "key": "first",
-                    "label": "First",
-                    "path": _write(tmp_path, "first.md", "First"),
-                },
-                {
-                    "key": "second",
-                    "label": "Second",
-                    "path": _write(tmp_path, "second.md", "Second"),
-                },
-            ],
-            active="first",
+        (item,) = documents["drafts"]
+        content = reader.get_content(
+            "lecture", "draft", "note", item["path"], step_id=item["step_id"]
         )
-        assert navigation.doc == "first"
-        with navigation_scope(Navigation(page=page, doc="second", pages=[page])):
-            tabs = runtime.ui.state()["page_content"][page][0]["tabs"]
-            assert [tab["active"] for tab in tabs] == [False, True]
-        tabs = runtime.ui.state()["page_content"][page][0]["tabs"]
-        assert [tab["active"] for tab in tabs] == [True, False]
-    finally:
-        runtime.stop()
-
-
-def test_reader_action_rejects_empty_docs(tmp_path: Path) -> None:
-    runtime = _make_runtime(tmp_path)
-    try:
-        result = runtime.ui.dispatch_action("reader.open", {"docs": []})
-        assert not result.ok
-    finally:
-        runtime.stop()
-
-
-class _FootnoteLinks(HTMLParser):
-    def __init__(self, html: str) -> None:
-        super().__init__()
-        self.ids: list[str] = []
-        self.targets: list[str] = []
-        self.feed(html)
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = dict(attrs)
-        if attributes.get("id"):
-            self.ids.append(str(attributes["id"]))
-        href = attributes.get("href") or ""
-        if tag == "a" and href.startswith("#fn"):
-            self.targets.append(href[1:])
-
-
-def test_document_footnotes_survive_length_and_qa(tmp_path: Path) -> None:
-    runtime = _make_runtime(tmp_path)
-    try:
-        formula = r"$f_{X_1}(x_1)=e^{-x_1^2/2}$"
-        display = "$$\nf(x_1,x_2)=f_1*f_2\n\n+g_1*g_2\n$$"
-        text = (
-            "# Normal marginal counterexample\n\n"
-            f"The marginal is {formula}[^normal-counterexample].\n\n"
-            + "Probability context paragraph.\n\n" * 180
-            + "The joint density is not normal[^normal-counterexample].\n\n"
-            + display
-            + "\n\n"
-            + "[^normal-counterexample]: Integrate the density with $x_1*x_2$.\n"
-            + '    <script>alert(1)</script><b onclick="alert(2)">Checked</b>\n'
-        )
-        path = _write(tmp_path, "normal.md", text)
-        second_path = _write(
-            tmp_path,
-            "other.md",
-            "Another result[^normal-counterexample].\n\n"
-            "[^normal-counterexample]: A separate document.\n",
-        )
-        reader = runtime.services.require("reader")
-        reader.show(
-            title="Probability",
-            docs=[
-                {"key": "normal", "label": "Normal", "path": path},
-                {"key": "other", "label": "Other", "path": second_path},
-            ],
+        assert content["markdown"] == draft.path("note_knowledge.md").read_text()
+        assert content["readonly"] is True
+    assert reader.list_documents("lecture")["drafts"] == []
+    with pytest.raises(ValueError):
+        reader.get_content(
+            "lecture", "draft", "note", item["path"], step_id=item["step_id"]
         )
 
-        def rendered() -> tuple[list[dict], str]:
-            blocks = runtime.ui.state()["page_content"]["reader:main"]
-            tabs = next(block for block in blocks if block["type"] == BlockType.TABS)[
-                "tabs"
-            ]
-            note_blocks = tabs[0]["blocks"]
-            html = "".join(
-                block["html"]
-                for tab in tabs
-                for block in tab["blocks"]
-                if block["type"] == BlockType.MARKDOWN
-            )
-            assert "[^normal-counterexample]" not in html
-            assert formula in html and "$x_1*x_2$" in html
-            assert "$$\nf(x_1,x_2)=f_1*f_2\n+g_1*g_2\n$$" in html
-            assert "<em>" not in html
-            assert "<script" not in html and "onclick" not in html
-            return note_blocks, html
 
-        _, html = rendered()
-        links = _FootnoteLinks(html)
-        assert len(links.targets) == 6
-        assert len(links.ids) == len(set(links.ids))
-        assert all(target in links.ids for target in links.targets)
+def test_reader_preserves_markdown_and_footnotes(tmp_path, reader):
+    text = (
+        "# Heading\n\n" + "Paragraph.\n" * 1000 + "Footnote[^a]\n\n[^a]: Definition\n"
+    )
+    publish(tmp_path, "note_knowledge.md", text)
+    content = reader.get_content("lecture", "published", "note", "note_knowledge.md")
+    assert content["markdown"] == text
+    assert content["qa_items"] == []
 
-        created = reader.qa_begin(
-            path,
-            question="Why does this work?[^normal-counterexample]\n\n"
-            "[^normal-counterexample]: Question context.",
-            selection="The marginal is",
-        )
-        assert created["anchored"]
-        reader.qa_finish(
-            path,
-            created["id"],
-            answer="Integrate $x_1*x_2$[^normal-counterexample].\n\n"
-            "[^normal-counterexample]: Answer context.",
-        )
-        blocks, html = rendered()
-        question = next(block for block in blocks if block["type"] == BlockType.QA)
-        assert question["path"] == path and question["id"] == created["id"]
-        assert question["delete_action"] == "reader.qa_delete"
-        assert question["collapse_action"] == "reader.qa_collapse"
-        assert [block["type"] for block in blocks] == ["markdown", "qa", "markdown"]
-        assert "footnote-ref" in blocks[0]["html"]
-        assert "footnote-item" in blocks[2]["html"]
-        assert "qa:begin" not in html and "reader-qa-" not in html
-        assert qa.parse_blocks(Path(path).read_text("utf-8"))[0].question == (
-            "Why does this work?[^normal-counterexample]\n\n"
-            "[^normal-counterexample]: Question context."
-        )
-        links = _FootnoteLinks(html + question["answer_html"])
-        assert len(links.targets) == 8
-        assert len(links.ids) == len(set(links.ids))
-        assert all(target in links.ids for target in links.targets)
 
-        result = runtime.ui.dispatch_action(
-            question["delete_action"], {"path": path, "id": created["id"]}
-        )
-        assert result.ok
-        blocks, _ = rendered()
-        assert not any(block["type"] == BlockType.QA for block in blocks)
-        assert Path(path).read_text("utf-8").strip() == text.strip()
-    finally:
-        runtime.stop()
+@pytest.mark.parametrize(
+    "path", ["missing.md", "../other/note_knowledge.md", "/etc/passwd"]
+)
+def test_reader_rejects_unknown_document(tmp_path, reader, path):
+    publish(tmp_path, "note_knowledge.md", "Text")
+    with pytest.raises(ValueError):
+        reader.get_content("lecture", "published", "note", path)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        (20, 40, [(1, 20, 40)]),
+        (50, 80, [(1, 50, 60), (2, 0, 20)]),
+        (60, 80, [(2, 0, 20)]),
+        (110, 120, [(2, 50, 60)]),
+    ],
+)
+def test_chunk_video_ranges(tmp_path, reader, start, end, expected):
+    reader._plugin.ctx.scheduler.create_phase(
+        "lecture",
+        "prepare",
+        [],
+        meta={"parts": [{"start": 0, "end": 60}, {"start": 60, "end": 120}]},
+    )
+    path = publish(tmp_path, "chunks/0000/note_knowledge.md", "Chunk", "prepare")
+    (path.parent / "interval.json").write_text(json.dumps({"start": start, "end": end}))
+    with StepWorkspace(tmp_path, "lecture", "prepare", "live_notes") as draft:
+        target = draft.path("chunks/0000/note_knowledge.md")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("Chunk")
+        documents = reader.list_documents("lecture")
+        assert documents["drafts"] == []
+        (item,) = documents["chunks"]
+        assert [
+            (row["video_number"], row["start"], row["end"])
+            for row in item["video_ranges"]
+        ] == expected

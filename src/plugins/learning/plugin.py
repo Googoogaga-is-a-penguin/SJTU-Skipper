@@ -3,10 +3,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
+
 from core.plugin import Plugin, PluginContext
 
 from .embeddings import EmbeddingClient, EmbeddingError, EmbeddingSettings
-from .store import Assessment, LearningError, LearningStore, Level, Record
+from .extensions import register as register_extensions
+from .store import Assessment, LearningError, LearningStore, Level, Record, VectorSpace
 
 
 class LearningService:
@@ -49,6 +52,7 @@ class LearningService:
 class LearningPlugin(Plugin):
     id = "learning"
     requires = ("settings", "agent")
+    optional_requires = ("ask", "notes")
     provides = ("learning",)
 
     def setup(self, ctx: PluginContext) -> None:
@@ -58,6 +62,7 @@ class LearningPlugin(Plugin):
         self._encoder = EmbeddingClient()
         self._service = LearningService(self)
         ctx.register_service(self.id, self._service)
+        register_extensions(self)
 
     def teardown(self) -> None:
         self._encoder.close()
@@ -97,9 +102,7 @@ class LearningPlugin(Plugin):
                     batch.model != space.response_model
                     or batch.vectors.shape[1] != space.dimensions
                 ):
-                    raise EmbeddingError(
-                        "搜索失败：向量端点返回的模型或维数不一致．请检查向量模型设置．"
-                    )
+                    raise EmbeddingError("搜索失败：向量端点返回的模型或维数不一致．")
                 self.store.save_vectors(
                     space,
                     generation,
@@ -113,8 +116,8 @@ class LearningPlugin(Plugin):
                     ),
                 )
                 indexed = self.store.indexed_records(space, generation)
-        except EmbeddingError:
-            if not keywords:
+        except EmbeddingError as error:
+            if "模型或维数不一致" in str(error) or not keywords:
                 raise
             records = self.store.all_records(generation)
             scores = _substring_scores(records, query, keywords)
@@ -187,13 +190,18 @@ def _substring_scores(
     )
     scores = np.zeros(len(records), dtype=np.float64)
     for index, record in enumerate(records):
-        text = f"{record.assessment.topic}\n{record.assessment.evidence}".casefold()
-        scores[index] = sum(1.0 for needle in needles if needle in text)
+        topic = record.assessment.topic.strip().casefold()
+        evidence = record.assessment.evidence.casefold()
+        for needle in needles:
+            if needle == topic:
+                scores[index] += 3.0
+            elif needle in topic:
+                scores[index] += 2.0 + 0.5 * min(1.0, len(needle) / max(len(topic), 1))
+            elif len(topic) >= 2 and topic in needle:
+                scores[index] += 1.6
+            if needle in evidence:
+                scores[index] += 0.8
     return scores
 
-
-import numpy as np
-
-from .store import VectorSpace
 
 __all__ = ["LearningPlugin", "LearningService"]

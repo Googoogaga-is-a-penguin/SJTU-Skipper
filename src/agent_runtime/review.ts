@@ -39,6 +39,7 @@ const reviewSchema = type({
     line_end: "number.integer >= 1",
   }).array(),
 });
+export type ReviewReport = typeof reviewSchema.infer;
 export interface ReviewOptions {
   prompt: string;
   role: string;
@@ -50,7 +51,7 @@ export interface ReviewOptions {
 export interface ReviewDelivery {
   round: number;
   digest: string;
-  report?: unknown;
+  report?: ReviewReport;
   error?: string;
   stale: boolean;
 }

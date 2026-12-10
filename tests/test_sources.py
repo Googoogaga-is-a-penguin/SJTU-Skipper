@@ -1,88 +1,124 @@
-from core.media import SourceKind
-from core.streams import StreamHub
-from plugins.input.sources import FFmpegSource, SourceManager, SourceSpec
+import io
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from core.scheduler import EOF, GroupChannel
+from plugins.input.sources import FFmpegSource, SourceSpec, _frames, read_video
 
 
-def completed_source(monkeypatch):
-    def start(source):
-        source._running = True
-        source._ended_emitted = True
-        source._session_id = source._hub.current.session_id
-
-    monkeypatch.setattr(FFmpegSource, "start", start)
-
-
-def test_class_identity_overrides_source_url(monkeypatch, tmp_path):
-    completed_source(monkeypatch)
-    hub = StreamHub()
-    root = tmp_path / "sessions"
-    manager = SourceManager(hub=hub, emit=lambda *args, **kwargs: None, media_root=root)
-    class_id = "12345-20261110-0755"
-    for kind, url in (
-        (SourceKind.LIVE, "https://example.test/live"),
-        (SourceKind.RECORDING, "https://example.test/recording-1"),
-        (SourceKind.RECORDING, "https://example.test/recording-2"),
-    ):
-        manager.start(SourceSpec(kind=kind, url=url, course={"class_id": class_id}))
-        assert hub.current.session_id == class_id
-        assert manager._current._media_dir == root / class_id / "media"
-    assert [session.session_id for session in hub.list_sessions()].count(class_id) == 1
-    manager.stop()
+@pytest.mark.parametrize(
+    "data,expected",
+    [
+        (b"garbage", []),
+        (b"\xff\xd8partial", []),
+        (
+            b"junk\xff\xd8one\xff\xd9junk\xff\xd8two\xff\xd9tail",
+            [b"\xff\xd8one\xff\xd9", b"\xff\xd8two\xff\xd9"],
+        ),
+    ],
+)
+def test_jpeg_splitter_ignores_incomplete_tail(data, expected):
+    assert list(_frames(data)) == expected
 
 
-def test_manual_source_identity_is_repeatable(monkeypatch):
-    completed_source(monkeypatch)
-    hub = StreamHub()
-    manager = SourceManager(hub=hub, emit=lambda *args, **kwargs: None)
-    url = "https://example.test/manual.wav"
-    manager.start(SourceSpec(url=url))
-    first = hub.current
-    manager.start(SourceSpec(url=url))
-    assert hub.current.session_id == first.session_id
-    assert hub.current is not first
-    manager.start(SourceSpec(url=url + "?version=2"))
-    assert hub.current.session_id != first.session_id
-    manager.stop()
+def test_read_video_preserves_timeline_offset(monkeypatch):
+    seen = []
+
+    def decode(command, ctx):
+        seen.extend(command)
+        yield b"garbage\xff"
+        yield b"\xd8one\xff\xd9\xff\xd8two"
+        yield b"\xff\xd9"
+
+    monkeypatch.setattr("plugins.input.sources._decode", decode)
+    frames = list(read_video("part.mp4", 2, 1, offset=12, fps=2, ctx=None))
+    assert [frame.timestamp for frame in frames] == [12, 12.5]
+    assert [frame.data for frame in frames] == [
+        b"\xff\xd8one\xff\xd9",
+        b"\xff\xd8two\xff\xd9",
+    ]
+    assert seen[seen.index("-ss") + 1] == "2"
+    assert seen[seen.index("-t") + 1] == "1"
 
 
-def test_continuation_requires_same_class(monkeypatch):
-    completed_source(monkeypatch)
-    hub = StreamHub()
-    manager = SourceManager(hub=hub, emit=lambda *args, **kwargs: None)
-    manager.start(SourceSpec(url="part-1", course={"class_id": "first"}))
-    first = hub.current
-    first.transcript.append("first period")
-    manager.start(
-        SourceSpec(url="part-2", course={"class_id": "first"}, continue_session=True)
+def test_audio_source_keeps_subsecond_tail_and_closes_channel(monkeypatch):
+    cancel = threading.Event()
+    ctx = SimpleNamespace(
+        channel=GroupChannel(), cancel_event=cancel, is_cancelled=cancel.is_set
     )
-    assert hub.current is first
-    assert first.transcript[0].text == "first period"
-    manager.start(
-        SourceSpec(url="other", course={"class_id": "second"}, continue_session=True)
+    pcm = b"\x01\x00" * 4800
+    process = SimpleNamespace(stdout=io.BytesIO(pcm), wait=lambda: 0)
+    source = FFmpegSource(
+        SourceSpec("part.mp4"), ctx, audio=True, video=False, audio_seconds=0.5
     )
-    assert hub.current is not first and hub.current.session_id == "second"
-    assert len(hub.current.transcript) == 0
-    manager.stop()
+    monkeypatch.setattr(source, "_process", lambda command: process)
+    source._audio()
+    channel = ctx.channel.channel("audio")
+    items = []
+    while (item := channel.get(cancel)) is not EOF:
+        items.append(item)
+    assert b"".join(item["pcm"] for item in items) == pcm
+    assert [item["start"] for item in items] == pytest.approx([0, 0.2])
+    assert [item["end"] for item in items] == pytest.approx([0.2, 0.3])
+    assert all(item["sample_rate"] == 16000 for item in items)
 
 
-def test_fill_preserves_target_artifacts(monkeypatch, tmp_path):
-    completed_source(monkeypatch)
-    hub = StreamHub()
-    target = "12345-20261110-0755"
-    directory = tmp_path / target
-    directory.mkdir()
-    transcript = directory / "transcript.jsonl"
-    transcript.write_text('{"text":"existing"}\n', encoding="utf-8")
-    manager = SourceManager(
-        hub=hub, emit=lambda *args, **kwargs: None, media_root=tmp_path
+def test_closing_video_reader_kills_decoder_and_removes_cancel_callback(monkeypatch):
+    from core.scheduler.models import CancellationEvent
+
+    cancel = CancellationEvent()
+    stream = io.BytesIO(b"\xff\xd8one\xff\xd9\xff\xd8two\xff\xd9")
+
+    class Process:
+        stdout = stream
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self):
+            return self.returncode or 0
+
+    process = Process()
+    monkeypatch.setattr(
+        "plugins.input.sources.subprocess.Popen", lambda *a, **kw: process
     )
-    manager.start(
-        SourceSpec(
-            url="https://example.test/recording",
-            meta={"class_id": target, "fill_for": target},
-        )
-    )
-    assert hub.current.session_id == target
-    assert manager._current._media_dir == directory / "media"
-    assert transcript.read_text("utf-8") == '{"text":"existing"}\n'
-    manager.stop()
+    ctx = SimpleNamespace(is_cancelled=cancel.is_set, on_cancel=cancel.on_cancel)
+    frames = read_video("part.mp4", 0, 1, offset=0, fps=2, ctx=ctx)
+    assert next(frames).timestamp == 0
+    frames.close()
+    assert process.returncode == -9
+    assert stream.closed
+    assert cancel._callbacks == []
+
+
+def test_live_video_flags_apply_to_the_input():
+    from plugins.input.ffmpeg import build_video_cmd
+
+    command = build_video_cmd("live.flv", live=True)
+    assert command.index("-fflags") < command.index("-i")
+    assert command.index("-probesize") < command.index("-i")
+    assert command.index("-an") > command.index("-i")
+
+
+def test_audio_reader_limits_decoder_tail_and_closes(monkeypatch):
+    from plugins.input.sources import read_audio
+
+    closed = []
+
+    def decode(command, ctx):
+        try:
+            yield b"\x01"
+            yield b"\x00" * 1000
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr("plugins.input.sources._decode", decode)
+    audio = b"".join(read_audio("part.mp4", 0, 0.01, ctx=None))
+    assert len(audio) == 320
+    assert closed == [True]

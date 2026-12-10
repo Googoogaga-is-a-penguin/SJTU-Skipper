@@ -6,10 +6,10 @@ const plugin: FrontendPlugin = {
     context.registerSelectionAction({
       id: "ask.ask.instant",
       title: "提问（快速）",
-      run: ({ text, classId, targetPath, parentQaId }) => {
+      run: ({ text, before, after, classId, targetPath, parentQaId }) => {
         window.dispatchEvent(
           new CustomEvent("reader:ask", {
-            detail: { text, classId, targetPath, parentQaId, intensity: "instant" },
+            detail: { text, before, after, classId, targetPath, parentQaId, intensity: "instant" },
           }),
         );
       },
@@ -17,10 +17,10 @@ const plugin: FrontendPlugin = {
     context.registerSelectionAction({
       id: "ask.ask.research",
       title: "提问（深度）",
-      run: ({ text, classId, targetPath, parentQaId }) => {
+      run: ({ text, before, after, classId, targetPath, parentQaId }) => {
         window.dispatchEvent(
           new CustomEvent("reader:ask", {
-            detail: { text, classId, targetPath, parentQaId, intensity: "research" },
+            detail: { text, before, after, classId, targetPath, parentQaId, intensity: "research" },
           }),
         );
       },

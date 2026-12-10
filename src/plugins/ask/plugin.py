@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -11,7 +12,6 @@ from core.file_access import path_lock
 from core.note_document import AskIntensity, QaStatus
 from core.plugin import Plugin, PluginContext
 from core.scheduler import (
-    FileSpec,
     PhaseWorkspace,
     StepContext,
     StepGroupSpec,
@@ -21,8 +21,6 @@ from core.settings_spec import SettingsSpec, SettingType
 from core.workspace import FileWorkspace
 
 from .prompts import INSTANT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT
-
-ACTION = "ask.ask"
 
 
 class AskService:
@@ -58,12 +56,19 @@ class AskPlugin(Plugin):
             self._settings.register(spec)
         ctx.register_service("ask", AskService(self))
         ctx.events.on("scheduler.updated", self._on_scheduler)
+        ctx.scheduler.register_phase_factory(
+            "ask", lambda record: self._groups(record.class_id, record)
+        )
 
     def _on_scheduler(self, event) -> None:
         if self._closed:
             return
         for phase in event.get("state", {}).get("phases", []):
-            if phase["phase"] != "ask" or phase["state"] != "completed":
+            if (
+                phase["phase"] != "ask"
+                or phase["state"] != "completed"
+                or phase.get("meta", {}).get("cancelled")
+            ):
                 continue
             path = self._qa_path(phase["class_id"])
             with path_lock(path):
@@ -102,7 +107,15 @@ class AskPlugin(Plugin):
             if item is None:
                 raise KeyError(qa_id)
             if delete:
-                items.remove(item)
+                removed = {qa_id}
+                while (
+                    children := {
+                        q["id"] for q in items if q.get("parent_qa_id") in removed
+                    }
+                    - removed
+                ):
+                    removed.update(children)
+                items = [q for q in items if q["id"] not in removed]
             else:
                 item.update(values)
             self._write(path, items)
@@ -132,20 +145,30 @@ class AskPlugin(Plugin):
             "parent_qa_id": payload.get("parent_qa_id"),
             "target_path": target,
             "anchor_quote": str(payload.get("anchor_quote") or ""),
-            "before": str(payload.get("before") or ""),
-            "after": str(payload.get("after") or ""),
+            "before": str(payload.get("before") or "")[
+                -max(0, int(self._settings.get("ask.before_chars", 2000))) :
+            ]
+            if int(self._settings.get("ask.before_chars", 2000)) > 0
+            else "",
+            "after": str(payload.get("after") or "")[
+                : max(0, int(self._settings.get("ask.after_chars", 2000)))
+            ],
             "question": question,
             "answer": "",
-            "intensity": str(payload.get("intensity") or AskIntensity.INSTANT),
+            "intensity": str(
+                AskIntensity(payload.get("intensity") or AskIntensity.INSTANT)
+            ),
             "status": QaStatus.PENDING,
             "collapsed": False,
         }
         with path_lock(path):
             items = self._read(path)
-            if item["parent_qa_id"] and not any(
-                q["id"] == item["parent_qa_id"] for q in items
-            ):
-                raise ValueError("Unknown parent question")
+            if item["parent_qa_id"]:
+                parent = next(
+                    (q for q in items if q["id"] == item["parent_qa_id"]), None
+                )
+                if parent is None or parent["target_path"] != target:
+                    raise ValueError("Unknown parent question for this document")
             items.append(item)
             self._write(path, items)
         self._schedule(class_id)
@@ -166,19 +189,88 @@ class AskPlugin(Plugin):
             )
             if phase is not None and phase.state != TaskState.COMPLETED:
                 return
+            path = self._qa_path(class_id)
+            with path_lock(path):
+                pending = [
+                    item
+                    for item in self._read(path)
+                    if item["status"] == QaStatus.PENDING
+                ]
+            if not pending:
+                return
+            documents = self.ctx.require("reader").list_documents(class_id)
+            available = documents["published"] + documents["chunks"]
+            targets = {item["target_path"] for item in pending}
+            research = any(
+                item["intensity"] == AskIntensity.RESEARCH for item in pending
+            )
+            dependencies = {
+                document["phase"]
+                for document in available
+                if research or document["path"] in targets
+            }
+            if research:
+                notes = self.ctx.service("notes")
+                if notes is not None and notes.source_path(class_id) is not None:
+                    dependencies.add("note")
             self.ctx.scheduler.create_phase(
                 class_id,
                 "ask",
-                (StepGroupSpec("answers", (StepSpec("answer", self._run),)),),
+                self._groups(class_id),
                 replace_completed=True,
+                depends_on=tuple(sorted(dependencies)),
             )
+
+    def _groups(self, class_id, record=None):
+        if record is not None:
+            return tuple(
+                StepGroupSpec(
+                    group.id,
+                    tuple(
+                        StepSpec(step.id, self._run, quota_fn=lambda ctx: {"llm": 1})
+                        for step in group.steps
+                    ),
+                    depends_on=tuple(group.depends_on),
+                )
+                for group in record.groups
+            )
+        path = self._qa_path(class_id)
+        with path_lock(path):
+            pending = [
+                item for item in self._read(path) if item["status"] == QaStatus.PENDING
+            ]
+        ids = {item["id"] for item in pending}
+        return tuple(
+            StepGroupSpec(
+                f"ask_{item['id']}",
+                (
+                    StepSpec(
+                        f"ask_{item['id']}",
+                        self._run,
+                        quota_fn=lambda ctx: {"llm": 1},
+                    ),
+                ),
+                depends_on=(f"ask_{item['parent_qa_id']}",)
+                if item.get("parent_qa_id") in ids
+                else (),
+            )
+            for item in pending
+        )
 
     def _run(self, ctx: StepContext) -> None:
         path = self._qa_path(ctx.class_id)
-        while not ctx.is_cancelled():
+        if not ctx.is_cancelled():
             with path_lock(path):
                 items = self._read(path)
-                item = next((q for q in items if q["status"] == QaStatus.PENDING), None)
+                item = next(
+                    (
+                        q
+                        for q in items
+                        if f"ask_{q['id']}" == ctx.step_id
+                        and q["status"] == QaStatus.PENDING
+                    ),
+                    None,
+                )
             if item is None:
                 return
             session = None
@@ -192,23 +284,75 @@ class AskPlugin(Plugin):
                     if doc["path"] == item["target_path"]
                     and doc["source_kind"] != "draft"
                 )
-                spec = FileSpec(phase=document["phase"], path=document["path"])
-                source = PhaseWorkspace(
-                    self.ctx.data_dir, ctx.class_id, spec.phase
-                ).resolve(spec.path)
-                content = source.read_text("utf-8")
-                frozen = ctx.workspace.path("document.md")
-                frozen.write_text(content, encoding="utf-8")
+                ancestors = []
+                by_id = {q["id"]: q for q in items}
+                parent_id = item.get("parent_qa_id")
+                while parent_id:
+                    parent = by_id[parent_id]
+                    ancestors.append(parent)
+                    parent_id = parent.get("parent_qa_id")
+                ancestors.reverse()
+                history_items = (
+                    ancestors
+                    if ancestors
+                    else [
+                        q
+                        for q in items
+                        if q["target_path"] == item["target_path"]
+                        and q["status"] == QaStatus.DONE
+                    ]
+                )
                 history = "\n".join(
-                    f"Q: {q['question']}\nA: {q['answer']}"
-                    for q in items
-                    if q["target_path"] == item["target_path"]
-                    and q["status"] == QaStatus.DONE
+                    f"Q: {q['question']}\nA: {q['answer']}" for q in history_items
                 )
+                history_limit = max(
+                    0, int(self._settings.get("ask.history_chars", 1000))
+                )
+                history = history[-history_limit:] if history_limit else ""
+                selection_limit = max(
+                    0, int(self._settings.get("ask.selection_chars", 800))
+                )
+                selection = item["anchor_quote"][:selection_limit]
                 prompt = (
-                    f"{content if research else item['before'] + item['anchor_quote'] + item['after']}\n\n"
-                    f"{history}\n\n{item['question']}"
+                    f"Document: {item['target_path']}\n\n"
+                    f"Selected text:\n{selection}\n\n"
+                    f"Before selection:\n{item['before']}\n\n"
+                    f"After selection:\n{item['after']}\n\n"
+                    f"Previous questions:\n{history}\n\n"
+                    f"Question:\n{item['question']}"
                 )
+                files = {}
+                if research:
+                    source = PhaseWorkspace(
+                        self.ctx.data_dir, ctx.class_id, document["phase"]
+                    ).resolve(document["path"])
+                    frozen = ctx.workspace.path("document.md")
+                    shutil.copyfile(source, frozen)
+                    files["document.md"] = frozen
+                    for doc in docs["published"] + docs["chunks"]:
+                        logical = f"{doc['phase']}/{doc['path']}"
+                        if doc == document:
+                            files[logical] = frozen
+                            continue
+                        original = PhaseWorkspace(
+                            self.ctx.data_dir, ctx.class_id, doc["phase"]
+                        ).resolve(doc["path"])
+                        destination = ctx.workspace.path(logical)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(original, destination)
+                        files[logical] = destination
+                    notes = self.ctx.service("notes")
+                    source_path = (
+                        notes.source_path(ctx.class_id) if notes is not None else None
+                    )
+                    if source_path is not None:
+                        destination = ctx.workspace.path("lecture_source.md")
+                        shutil.copyfile(source_path, destination)
+                        files["lecture_source.md"] = destination
+                    prompt += (
+                        "\n\nRead these authorized files when needed: "
+                        + ", ".join(files)
+                    )
                 profile = AgentProfile(
                     name=f"ask-{item['id']}",
                     role="ask_research" if research else "ask_instant",
@@ -218,6 +362,11 @@ class AskPlugin(Plugin):
                             RESEARCH_SYSTEM_PROMPT
                             if research
                             else INSTANT_SYSTEM_PROMPT,
+                        )
+                        or (
+                            RESEARCH_SYSTEM_PROMPT
+                            if research
+                            else INSTANT_SYSTEM_PROMPT
                         )
                     ),
                     tools=[AgentToolName.READ, AgentToolName.GREP, AgentToolName.GLOB]
@@ -231,27 +380,42 @@ class AskPlugin(Plugin):
                         name=profile.name,
                         agent=profile,
                         class_id=ctx.class_id,
-                        workspace=FileWorkspace(
-                            {"document.md": frozen}, readonly=("document.md",)
-                        ),
+                        workspace=FileWorkspace(files, readonly=tuple(files)),
                         student_source=lambda question=item["question"]: (question,),
+                        meta={"phase": ctx.phase, "step_id": ctx.step_id},
                     )
                     self._active.add(session.id)
-                result = self._agent.run(session.id, prompt)
+                remove_cancel = ctx.on_cancel(
+                    lambda session_id=session.id: self._agent.cancel(session_id)
+                )
+                try:
+                    result = self._agent.run(session.id, prompt)
+                finally:
+                    remove_cancel()
+                if ctx.is_cancelled():
+                    return
                 if result.error:
                     raise RuntimeError(result.error)
-                self.update_qa(
-                    ctx.class_id,
-                    item["id"],
-                    answer=result.final_message.strip(),
-                    status=QaStatus.DONE,
-                    collapsed=True,
-                )
+                with path_lock(path):
+                    if any(q["id"] == item["id"] for q in self._read(path)):
+                        self.update_qa(
+                            ctx.class_id,
+                            item["id"],
+                            answer=result.final_message.strip(),
+                            status=QaStatus.DONE,
+                            collapsed=True,
+                        )
             except Exception as exc:
                 self.ctx.logger.exception("Question answering failed")
-                self.update_qa(
-                    ctx.class_id, item["id"], answer=str(exc), status=QaStatus.ERROR
-                )
+                if not ctx.is_cancelled():
+                    with path_lock(path):
+                        if any(q["id"] == item["id"] for q in self._read(path)):
+                            self.update_qa(
+                                ctx.class_id,
+                                item["id"],
+                                answer=str(exc),
+                                status=QaStatus.ERROR,
+                            )
             finally:
                 if session is not None:
                     self._agent.close(session.id)
@@ -323,4 +487,4 @@ _SETTING_SPECS: list[SettingsSpec] = [
 ]
 
 
-__all__ = ["ACTION", "AskPlugin"]
+__all__ = ["AskPlugin"]

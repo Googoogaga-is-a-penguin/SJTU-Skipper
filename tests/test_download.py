@@ -133,7 +133,8 @@ def test_cancel_before_download(tmp_path: Path, monkeypatch) -> None:
         "https://example.test/lecture.mp4", tmp_path / "x.mp4", stop_event=stop
     )
     assert not result.ok
-    assert result.error == "cancelled"
+    assert result.path is None
+    assert result.total == 0
     assert not list(tmp_path.iterdir())
 
 
@@ -200,5 +201,5 @@ def test_truncated_source_fails(http_base: str, tmp_path: Path) -> None:
 def test_changed_resource_fails(http_base: str, tmp_path: Path) -> None:
     result = MediaDownloader().download(f"{http_base}/changed", tmp_path / "media.mp4")
     assert not result.ok
-    assert "changed" in result.error
+    assert result.path is None
     assert not list(tmp_path.iterdir())

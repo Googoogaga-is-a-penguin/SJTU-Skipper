@@ -1,48 +1,52 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { RefreshCw } from "@lucide/vue";
+import AppButton from "../../components/AppButton.vue";
+import { computed, ref, watch } from "vue";
 import { requestJson } from "../../api/client";
 import type { SttFeedResponse } from "../../api/schemas";
 import { appStore } from "../../stores/app";
+import { useViewUpdates } from "../../core/viewUpdates";
 const classId = computed(() => appStore.state.selectedClassId);
-const feed = ref<SttFeedResponse>({ entries: [] });
+const feed = ref<SttFeedResponse>({ class_id: "", entries: [], items: [] });
 const error = ref("");
-let socket: WebSocket | undefined;
 async function refresh() {
+  const requestedClassId = classId.value;
   if (!classId.value) {
-    feed.value = { entries: [] };
+    feed.value = { class_id: "", entries: [], items: [] };
     return;
   }
   try {
-    feed.value = await requestJson<SttFeedResponse>(
+    const result = await requestJson<SttFeedResponse>(
       "GET",
       `/api/stt/${encodeURIComponent(classId.value)}`,
     );
     error.value = "";
+    if (requestedClassId !== classId.value) return;
+    feed.value = result;
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   }
 }
-function onMessage(event: MessageEvent<string>) {
-  try {
-    const value = JSON.parse(event.data) as { type?: string };
-    if (value.type === "stt.updated") void refresh();
-  } catch {
-    /* Ignore malformed WebSocket frames. */
-  }
-}
-watch(classId, () => void refresh());
-onMounted(() => {
-  void refresh();
-  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(`${protocol}//${location.host}/ws`);
-  socket.addEventListener("message", onMessage);
-});
-onUnmounted(() => socket?.close());
+const { schedule } = useViewUpdates(
+  refresh,
+  (event) =>
+    event.type === "stt.updated" &&
+    (!event.payload.class_id || event.payload.class_id === classId.value),
+);
+watch(classId, schedule, { immediate: true });
 </script>
 <template>
   <main class="debug-page">
     <h1>STT 调试</h1>
-    <button type="button" @click="refresh">刷新</button>
+    <AppButton
+      variant="secondary"
+      :icon="RefreshCw"
+      type="button"
+      @click="refresh"
+      icon-only
+      aria-label="刷新"
+      title="刷新"
+    />
     <p v-if="error" role="alert">{{ error }}</p>
     <pre
       v-for="(entry, index) in feed.entries"
@@ -59,7 +63,7 @@ onUnmounted(() => socket?.close());
 pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  border-bottom: 1px solid var(--border-color, #ccc);
+  border-bottom: 1px solid var(--border, #ccc);
   padding: 0.5rem 0;
 }
 </style>

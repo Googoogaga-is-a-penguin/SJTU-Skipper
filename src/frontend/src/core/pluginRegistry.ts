@@ -1,4 +1,4 @@
-import type { Component } from "vue";
+import { shallowReactive, type Component } from "vue";
 
 export type SidebarSide = "left" | "right";
 
@@ -13,13 +13,16 @@ export interface TabRegistration {
 export interface PageRegistration {
   id: string;
   title: string;
+  icon: Component;
   component: Component;
+  menu?: "course" | "view" | "debug";
 }
 
 export interface CommandRegistration {
   id: string;
   title: string;
-  description?: string;
+  icon: Component;
+  description: string;
   run: () => void | Promise<void>;
 }
 
@@ -58,11 +61,11 @@ export interface FrontendPlugin {
   setup(context: FrontendPluginContext): void;
 }
 
-export const tabs: TabRegistration[] = [];
-export const pages: PageRegistration[] = [];
-export const commands: CommandRegistration[] = [];
-export const selectionActions: SelectionActionRegistration[] = [];
-export const settingsSections: SettingsSectionRegistration[] = [];
+export const tabs = shallowReactive<TabRegistration[]>([]);
+export const pages = shallowReactive<PageRegistration[]>([]);
+export const commands = shallowReactive<CommandRegistration[]>([]);
+export const selectionActions = shallowReactive<SelectionActionRegistration[]>([]);
+export const settingsSections = shallowReactive<SettingsSectionRegistration[]>([]);
 
 const pluginLoaders: Record<string, () => Promise<{ default: FrontendPlugin }>> = {
   scheduler: () => import("../plugins/scheduler"),

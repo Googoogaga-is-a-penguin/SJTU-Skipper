@@ -17,31 +17,33 @@ if TYPE_CHECKING:
     from plugins.settings import SettingsService
 
 
-BASE_URL = "learning.embedding_base_url"
-MODEL = "learning.embedding_model"
-API_KEY = "learning.embedding_api_key"
-_KEY_ENDPOINT = "learning.embedding_key_endpoint"
-
 _SPECS = (
     SettingsSpec(
-        key=BASE_URL,
+        key="learning.embedding_base_url",
         label="向量端点地址（可选）",
         default="",
-        hidden=True,
-        readonly=True,
+        group="学情",
+        section="向量检索",
+        order=0,
         placeholder="http://127.0.0.1:8080/v1",
         description="留空时自动使用关键词子串模糊检索；配置后启用向量与关键词混合检索．",
     ),
-    SettingsSpec(key=MODEL, label="模型 ID", default="", hidden=True, readonly=True),
     SettingsSpec(
-        key=API_KEY,
+        key="learning.embedding_model",
+        label="模型 ID",
+        default="",
+        group="学情",
+        section="向量检索",
+        order=20,
+    ),
+    SettingsSpec(
+        key="learning.embedding_api_key",
         label="API 密钥（可选）",
         type=SettingType.STRING,
-        secret=True,
-        hidden=True,
-        nullable=True,
-        readonly=True,
-        description="更换端点地址时不沿用旧密钥．如果新端点无需鉴权，请留空．",
+        group="学情",
+        section="向量检索",
+        order=10,
+        description="向量端点的 API 密钥．无需鉴权时留空．",
     ),
 )
 
@@ -69,12 +71,6 @@ class EmbeddingSettings:
         self._lock = RLock()
         for spec in _SPECS:
             self._service.register(spec, plugin_id=ctx.plugin_id)
-        self._service.register(
-            SettingsSpec(
-                key=_KEY_ENDPOINT, label="", default="", hidden=True, readonly=True
-            ),
-            plugin_id=ctx.plugin_id,
-        )
 
     def optional_snapshot(self) -> EmbeddingConfig | None:
         with self._lock:
@@ -90,13 +86,12 @@ class EmbeddingSettings:
         return config
 
     def _read(self) -> EmbeddingConfig:
-        base_url = self._service.get(BASE_URL)
-        key = (
-            self._service.get(API_KEY)
-            if self._service.get(_KEY_ENDPOINT) == base_url
-            else ""
+        base_url = self._service.get("learning.embedding_base_url")
+        return EmbeddingConfig(
+            base_url,
+            self._service.get("learning.embedding_model"),
+            self._service.get("learning.embedding_api_key") or "",
         )
-        return EmbeddingConfig(base_url, self._service.get(MODEL), key or "")
 
 
 def _normalize_base_url(value: Any) -> str:
@@ -155,19 +150,13 @@ class EmbeddingClient:
                 ),
             )
         except httpx2.RequestError:
-            raise EmbeddingError(
-                "无法连接向量端点．请检查端点地址和网络连接．"
-            ) from None
+            raise EmbeddingError("无法连接向量端点．") from None
         if not response.is_success:
-            raise EmbeddingError(
-                f"向量端点返回 HTTP {response.status_code}．请检查向量模型设置和端点状态．"
-            )
+            raise EmbeddingError(f"向量端点返回 HTTP {response.status_code}．")
         try:
             return _decode_batch(response.json(), len(texts))
         except (TypeError, ValueError, OverflowError):
-            raise EmbeddingError(
-                "向量端点返回的数据不符合 OpenAI 兼容接口．请检查端点和模型 ID．"
-            ) from None
+            raise EmbeddingError("向量端点返回的数据不符合 OpenAI 兼容接口．") from None
 
 
 def _decode_batch(payload: Any, size: int) -> EmbeddingBatch:

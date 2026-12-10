@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { mkdir, writeFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { AuthStorage, completeSimple, type AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createAgentSession, Settings, SessionManager } from "@oh-my-pi/pi-coding-agent";
@@ -11,10 +11,6 @@ import {
 import { getModelsConfigSchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema-bundle";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import {
-  parseSessionContent,
-  type SessionLoadResult,
-} from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { Model, Api } from "@oh-my-pi/pi-ai";
 import { Workspace } from "./workspace";
 import { resolveEditMode } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -22,12 +18,14 @@ import { registerOpenCode } from "./opencode";
 import { generate } from "./generate";
 import { compact as compactContext } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ReviewGate, type ReviewOptions } from "./review";
+import { ReviewGate } from "./review";
 import {
   extensionTools,
   completionHooks,
   type RuntimeCallback,
   type ToolCallRecord,
+  type ExtensionToolResult,
+  type CompletionHookResult,
 } from "./extensions";
 import { observeExecution } from "./execution";
 import { providerView } from "./provider-view";
@@ -44,6 +42,7 @@ import {
   IpcMethod,
   RuntimeEvent,
   ProviderSource,
+  ReasoningMode,
   WorkspaceTool,
   agentRoleSchema,
   type Emit,
@@ -51,12 +50,12 @@ import {
   type RuntimePersistence,
   modelsConfigurationSchema,
   rolesConfigurationSchema,
-  credentialSchema,
-  roleDefinitionsSchema,
-  telemetryConfigSchema,
   type RoleDefinition,
-  extensionsSchema,
   type SessionExtensions,
+  type IpcParams,
+  type IpcOperation,
+  type RuntimeEventData,
+  type ProviderDefinition,
 } from "./schemas";
 import { normalizeModels, type DiscoveredModel } from "./discovery";
 
@@ -69,8 +68,75 @@ const BUILTIN_ROLES: RoleDefinition[] = [
   { id: AgentRole.DEFAULT, title: "默认", input: ["text"] },
   { id: AgentRole.COMPACTION, title: "上下文压缩", input: ["text"] },
 ];
-const DEFAULT_API = "openai-completions";
 const DISCOVERY_TIMEOUT_MS = 30_000;
+interface RuntimeInfo {
+  providers: {
+    id: string;
+    auth: NonNullable<ProviderDefinition["auth"]>;
+    configured: boolean;
+    source: ProviderSource;
+  }[];
+  role_definitions: RoleDefinition[];
+  roles: Record<
+    string,
+    { provider: string; model: string; thinkingLevel?: ResolvedModelRoleValue["thinkingLevel"] }
+  >;
+  role_errors: Record<string, { selector: string; error: string }>;
+}
+interface RuntimeCatalog extends RuntimeInfo {
+  providers: (RuntimeInfo["providers"][number] & {
+    api: string;
+    baseUrl: string;
+    models: ProviderDefinition["models"];
+  })[];
+  definitions: { models: ModelsConfiguration; roles: Record<string, string> };
+  definition_schema: object;
+  selectors: Record<string, string>;
+}
+export interface RunResult {
+  session_id: string;
+  final_message: string;
+  final_message_block_ids: string[];
+  steps: number;
+  error: string;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_miss_tokens: number;
+  review_passed: boolean;
+}
+interface GenerationResult {
+  content: string;
+  model: string;
+  provider: string;
+  finish_reason: AssistantMessage["stopReason"];
+  usage: AssistantMessage["usage"];
+  error?: { code: string; message: string };
+}
+export interface IpcResults {
+  [IpcMethod.PING]: { bun: string };
+  [IpcMethod.INFO]: RuntimeInfo;
+  [IpcMethod.CONFIGURE]: RuntimeInfo;
+  [IpcMethod.CATALOG]: RuntimeCatalog;
+  [IpcMethod.ROLES_SYNC]: RuntimeCatalog;
+  [IpcMethod.MODELS_SET]: RuntimeCatalog;
+  [IpcMethod.PROVIDER_SET]: RuntimeCatalog;
+  [IpcMethod.PROVIDER_REMOVE]: RuntimeCatalog;
+  [IpcMethod.ROLE_SET]: RuntimeCatalog;
+  [IpcMethod.DISCOVER]: DiscoveryResult;
+  [IpcMethod.GENERATE]: GenerationResult;
+  [IpcMethod.CREATE_SESSION]: { id: string; model: string };
+  [IpcMethod.RUN]: RunResult;
+  [IpcMethod.MESSAGE]: { accepted: boolean; reason?: MessageRejectionReason };
+  [IpcMethod.TELEMETRY_CONFIGURE]: { ok: boolean };
+  [IpcMethod.CANCEL]: { ok: boolean };
+  [IpcMethod.CLOSE_SESSION]: { ok: boolean };
+  [IpcMethod.COMPACT]: { ok: boolean };
+  [IpcMethod.LOGOUT]: { ok: boolean };
+  [IpcMethod.CREDENTIALS]: { ok: boolean };
+  [IpcMethod.IMPORT_CREDENTIALS]: { ok: boolean };
+}
 interface DiscoveryResult {
   base_url: string;
   models: DiscoveredModel[];
@@ -78,6 +144,7 @@ interface DiscoveryResult {
 interface Configuration {
   models: string;
   roles: string;
+  definitions: ModelsConfiguration;
   registry: ModelRegistry;
   allowed: Model<Api>[];
   selectors: Record<string, string>;
@@ -131,7 +198,7 @@ export class Runtime {
   }
   private setRoles(definitions: RoleDefinition[]) {
     const roles = new Map<string, RoleDefinition>();
-    for (const definition of roleDefinitionsSchema.assert(definitions)) {
+    for (const definition of definitions) {
       if (roles.has(definition.id)) throw new Error(`Duplicate role: ${definition.id}`);
       roles.set(definition.id, definition);
     }
@@ -147,12 +214,11 @@ export class Runtime {
           .join("\n")
       : "";
   }
-  private async message(params: Record<string, unknown>) {
-    const conversation = this.sessions.get(String(params.session_id));
+  private async message(params: IpcParams[IpcMethod.MESSAGE]) {
+    const conversation = this.sessions.get(params.session_id);
     const control = conversation?.run;
     const text = params.message;
-    if (typeof text !== "string" || !text.trim())
-      return { accepted: false, reason: MessageRejectionReason.EMPTY };
+    if (!text.trim()) return { accepted: false, reason: MessageRejectionReason.EMPTY };
     if (!conversation || !control?.acceptingMessages || control.cancelled || conversation.closing)
       return { accepted: false, reason: MessageRejectionReason.INACTIVE };
     ++control.generation;
@@ -404,6 +470,7 @@ export class Runtime {
     return {
       models: Bun.YAML.stringify(parsed, null, 2),
       roles: Bun.YAML.stringify(selectors, null, 2),
+      definitions: parsed,
       registry,
       allowed,
       selectors,
@@ -491,7 +558,7 @@ export class Runtime {
     if (persist) {
       this.persistence?.save({
         settings: {
-          models: validate(modelsConfigurationSchema, Bun.YAML.parse(config.models), "models.yml"),
+          models: structuredClone(config.definitions),
           roles: config.selectors,
         },
       });
@@ -503,7 +570,7 @@ export class Runtime {
     const config = await this.load();
     return {
       config,
-      models: validate(modelsConfigurationSchema, Bun.YAML.parse(config.models), "models.yml"),
+      models: structuredClone(config.definitions),
       roles: config.selectors,
     };
   }
@@ -513,7 +580,7 @@ export class Runtime {
     const { config, models, roles } = await this.definitions();
     const providers = Object.entries(models.providers).map(([id, provider]) => ({
       id,
-      api: String(provider.api ?? DEFAULT_API),
+      api: String(provider.api ?? "openai-completions"),
       auth: provider.auth ?? "apiKey",
       baseUrl: String(provider.baseUrl ?? ""),
       configured:
@@ -571,62 +638,9 @@ export class Runtime {
     return normalizeModels(body);
   }
 
-  private async savedTranscriptPath(id: string) {
-    const pointer = path.join(this.root, `session-${id}.path`);
-    const saved = (await Bun.file(pointer).exists()) ? (await Bun.file(pointer).text()).trim() : "";
-    if (!saved) throw new Error(`Saved session transcript is unavailable: ${id}`);
-    let loaded: SessionLoadResult;
-    try {
-      loaded = parseSessionContent(await readFile(saved, "utf8"));
-    } catch {
-      throw new Error(`Saved session transcript is unreadable: ${id}`);
-    }
-    if (
-      loaded.invalidHeader ||
-      loaded.malformedRecords ||
-      !loaded.entries.some((entry) => entry.type === "message")
-    )
-      throw new Error(`Saved session transcript is invalid: ${id}`);
-    return saved;
-  }
-
-  private async openSavedSession(id: string, saved: string, suppressBreadcrumb = false) {
-    const manager = await SessionManager.open(saved, path.join(this.root, "sessions"), undefined, {
-      initialCwd: path.join(this.root, "workspaces", id),
-      throwIfMissing: true,
-      suppressBreadcrumb,
-    });
-    if (
-      !manager
-        .getBranch()
-        .some((entry) => entry.type === "message" && entry.message.role === "user")
-    ) {
-      await manager.close();
-      throw new Error(`Saved session transcript has no conversation: ${id}`);
-    }
-    return manager;
-  }
-
-  private async sessionTranscript(id: string) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(id) || this.sessions.has(id) || this.opening.has(id))
-      return { path: null };
-    try {
-      const saved = await this.savedTranscriptPath(id);
-      const manager = await this.openSavedSession(id, saved, true);
-      await manager.close();
-      return { path: manager.getSessionFile() ?? null };
-    } catch {
-      return { path: null };
-    }
-  }
-
   private async info() {
     const config = await this.load();
-    const definitions = validate(
-      modelsConfigurationSchema,
-      Bun.YAML.parse(config.models),
-      "models.yml",
-    );
+    const definitions = config.definitions;
     const providers = Object.entries(definitions.providers).map(([id, p]) => ({
       id,
       auth: p.auth ?? "apiKey",
@@ -641,74 +655,63 @@ export class Runtime {
     };
   }
 
-  async dispatch(
-    method:
-      | IpcMethod.CATALOG
-      | IpcMethod.ROLES_SYNC
-      | IpcMethod.MODELS_SET
-      | IpcMethod.PROVIDER_SET
-      | IpcMethod.PROVIDER_REMOVE
-      | IpcMethod.ROLE_SET,
-    params: Record<string, unknown>,
+  async dispatch<M extends IpcMethod>(
+    method: M,
+    params: IpcParams[M],
     emit: Emit,
-  ): ReturnType<Runtime["catalog"]>;
-  async dispatch(
-    method: IpcMethod.INFO | IpcMethod.CONFIGURE,
-    params: Record<string, unknown>,
-    emit: Emit,
-  ): ReturnType<Runtime["info"]>;
-  async dispatch(
-    method: IpcMethod.DISCOVER,
-    params: Record<string, unknown>,
-    emit: Emit,
-  ): Promise<DiscoveryResult>;
-  async dispatch(method: IpcMethod, params: Record<string, unknown>, emit: Emit): Promise<unknown>;
-  async dispatch(method: IpcMethod, params: Record<string, unknown>, emit: Emit): Promise<unknown> {
+  ): Promise<IpcResults[M]> {
     if (this.persistenceError) throw this.persistenceError;
-    const result = await this.dispatchRequest(method, params, emit);
+    const operation = [method, params] as IpcOperation;
+    const result = await this.dispatchRequest(...operation, emit);
     if (this.persistenceError) throw this.persistenceError;
-    return result;
+    return result as IpcResults[M];
   }
 
-  private async dispatchRequest(
-    method: IpcMethod,
-    params: Record<string, unknown>,
-    emit: Emit,
-  ): Promise<unknown> {
+  private async dispatchRequest(...[method, params, emit]: [...IpcOperation, emit: Emit]) {
     if (method === IpcMethod.TELEMETRY_CONFIGURE) {
-      await configureTelemetry(validate(telemetryConfigSchema, params, "telemetry config"));
+      await configureTelemetry(params);
       return { ok: true };
     }
     if (method === IpcMethod.COMPACT) {
-      const compactConversation = this.sessions.get(String(params.session_id));
-      if (!compactConversation) throw new Error(`Unknown session: ${String(params.session_id)}`);
+      const compactConversation = this.sessions.get(params.session_id);
+      if (!compactConversation) throw new Error(`Unknown session: ${params.session_id}`);
       if (compactConversation.compactionError) throw new Error(compactConversation.compactionError);
       await compactConversation.session.compact();
       return { ok: true };
     }
     if (method === IpcMethod.MESSAGE) return this.message(params);
-    if (method === IpcMethod.SESSION_TRANSCRIPT)
-      return this.sessionTranscript(String(params.session_id));
     if (method === IpcMethod.CANCEL || method === IpcMethod.CLOSE_SESSION) {
-      const conversation = this.sessions.get(String(params.session_id));
+      const conversation = this.sessions.get(params.session_id);
       if (conversation?.run) void this.stopRun(conversation, conversation.run).catch(() => {});
     }
     await this.initialize();
     if (method === IpcMethod.PING) return { bun: Bun.version };
     if (method === IpcMethod.GENERATE) {
-      const id = String(params.session_id ?? crypto.randomUUID());
+      const id = params.session_id ?? crypto.randomUUID();
       const controller = new AbortController();
       this.generations.set(id, controller);
       try {
         const config = await this.load();
         controller.signal.throwIfAborted();
-        const role = validate(agentRoleSchema, params.role ?? AgentRole.DEFAULT, "agent role");
+        const role = params.role ?? AgentRole.DEFAULT;
         const resolved = this.resolve(config, role);
-        const classId = (params.class_id as string | undefined) ?? null;
+        const classId = params.class_id ?? null;
         return await generate(
           await this.requestModel(resolved.model, id),
           config.registry.resolver(resolved.model, id),
-          { ...params, ...(resolved.thinkingLevel ? { reasoning: resolved.thinkingLevel } : {}) },
+          {
+            ...params,
+            ...(resolved.thinkingLevel
+              ? {
+                  reasoning:
+                    resolved.thinkingLevel === "off"
+                      ? ReasoningMode.OFF
+                      : resolved.thinkingLevel === "auto" || resolved.thinkingLevel === "inherit"
+                        ? ReasoningMode.AUTO
+                        : resolved.thinkingLevel,
+                }
+              : {}),
+          },
           emit,
           controller.signal,
           (message, durationMs) =>
@@ -728,7 +731,7 @@ export class Runtime {
     }
     if (method === IpcMethod.ROLES_SYNC) {
       const previous = this.roleDefinitions;
-      this.setRoles(roleDefinitionsSchema.assert(params.roles));
+      this.setRoles(params.roles);
       try {
         const config = await this.load();
         await this.storeConfiguration(
@@ -753,44 +756,43 @@ export class Runtime {
       return this.dispatch(IpcMethod.INFO, {}, emit);
     }
     if (method === IpcMethod.CATALOG) return this.catalog();
-    if (method === IpcMethod.DISCOVER) return this.discover(String(params.provider));
+    if (method === IpcMethod.DISCOVER) return this.discover(params.provider);
     if (method === IpcMethod.MODELS_SET) {
-      const provider = String(params.provider);
+      const provider = params.provider;
       const { models, roles } = await this.definitions();
       const definition = models.providers[provider];
       if (!definition) throw new Error(`Unknown provider: ${provider}`);
-      const next = params.models as typeof definition.models;
+      const next = params.models;
       if (!next.length) throw new Error("至少保留一个模型");
       definition.models = next;
       return this.applyEdited(models, roles);
     }
     if (method === IpcMethod.PROVIDER_SET) {
-      const id = String(params.id);
+      const id = params.id;
       const { models, roles } = await this.definitions();
       const existing = models.providers[id];
-      if (params.definition !== undefined) {
+      if ("definition" in params) {
         models.providers = {
           ...models.providers,
-          [id]: params.definition as ModelsConfiguration["providers"][string],
+          [id]: params.definition,
         };
         return this.applyEdited(models, roles);
       }
-      const patch: Record<string, unknown> = { ...(existing ?? {}) };
-      if (params.base_url !== undefined)
-        patch.baseUrl = String(params.base_url).trim().replace(/\/+$/, "");
-      if (params.api !== undefined) patch.api = String(params.api);
+      const patch: ProviderDefinition = { ...existing, models: existing?.models ?? [] };
+      if (params.base_url !== undefined) patch.baseUrl = params.base_url.trim().replace(/\/+$/, "");
+      if (params.api !== undefined) patch.api = params.api;
       if (params.auth !== undefined) patch.auth = params.auth;
-      if (!existing?.models?.length) {
+      if (!patch.models.length) {
         // A provider is only usable with models; take them from the endpoint.
-        const discovered = await this.fetchModels(id, String(patch.baseUrl ?? ""));
+        const discovered = await this.fetchModels(id, patch.baseUrl ?? "");
         if (!discovered.length) throw new Error("端点没有返回任何模型");
-        patch.models = discovered.map((model) => ({ ...model }) as Record<string, unknown>);
+        patch.models = discovered;
       }
-      models.providers = { ...models.providers, [id]: patch as never };
+      models.providers = { ...models.providers, [id]: patch };
       return this.applyEdited(models, roles);
     }
     if (method === IpcMethod.PROVIDER_REMOVE) {
-      const provider = String(params.provider);
+      const provider = params.provider;
       const { config, models, roles } = await this.definitions();
       if (!models.providers[provider]) throw new Error(`Unknown provider: ${provider}`);
       const defaultRole = this.inspectRole(config, AgentRole.DEFAULT);
@@ -804,10 +806,10 @@ export class Runtime {
       return this.applyEdited(models, roles);
     }
     if (method === IpcMethod.ROLE_SET) {
-      const role = validate(agentRoleSchema, params.role, "agent role");
+      const role = params.role;
       if (!this.roleDefinitions.has(role)) throw new Error(`Unknown role: ${role}`);
       const previous = await this.load();
-      const selector = validate(agentRoleSchema, params.selector, `role ${role}`);
+      const selector = params.selector;
       const next = await this.configuration(
         previous.models,
         Bun.YAML.stringify({ ...previous.selectors, [role]: selector }),
@@ -823,26 +825,24 @@ export class Runtime {
       return this.catalog();
     }
     if (method === IpcMethod.CREDENTIALS || method === IpcMethod.IMPORT_CREDENTIALS) {
-      const credential =
-        method === IpcMethod.CREDENTIALS
-          ? { type: "api_key" as const, key: String(params.key) }
-          : validate(credentialSchema, params.credential, "credential");
       // biome-ignore lint/style/noNonNullAssertion: Dispatch waits for auth initialization.
-      await this.auth!.credentials.set(String(params.provider), credential);
+      const auth = this.auth!;
+      if (method === IpcMethod.CREDENTIALS)
+        await auth.credentials.set(params.provider, { type: "api_key", key: params.key });
+      else await auth.credentials.set(params.provider, params.credential);
       return { ok: true };
     }
     if (method === IpcMethod.LOGOUT) {
       // biome-ignore lint/style/noNonNullAssertion: Dispatch waits for auth initialization.
-      await this.auth!.credentials.remove(String(params.provider));
+      await this.auth!.credentials.remove(params.provider);
       return { ok: true };
     }
     if (method === IpcMethod.INFO) return this.info();
-    if (method === IpcMethod.CREATE_SESSION || method === IpcMethod.REOPEN_SESSION) {
+    if (method === IpcMethod.CREATE_SESSION) {
       const config = await this.load();
-      const id = String(params.id);
+      const id = params.id;
       const existing = this.sessions.get(id);
       if (existing) {
-        if (method === IpcMethod.REOPEN_SESSION) throw new Error(`Session is already open: ${id}`);
         return { id, model: existing.session.model?.id ?? "" };
       }
       if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
@@ -851,15 +851,11 @@ export class Runtime {
       if (this.opening.has(id)) throw new Error(`Session is already opening: ${id}`);
       this.opening.add(id);
       try {
-        const sessionDir = path.join(this.root, "sessions");
-        const pointer = path.join(this.root, `session-${id}.path`);
-        const saved =
-          method === IpcMethod.REOPEN_SESSION ? await this.savedTranscriptPath(id) : undefined;
-        const role = validate(agentRoleSchema, params.role ?? AgentRole.DEFAULT, "agent role");
-        const classId = params.class_id as string | undefined;
+        const role = params.role ?? AgentRole.DEFAULT;
+        const classId = params.class_id;
         const resolved = this.resolve(config, role);
-        const extensions = extensionsSchema.assert(params.extensions ?? {});
-        const taskPrompt = [String(params.prompt ?? ""), ...(extensions.prompts ?? [])]
+        const extensions = params.extensions ?? {};
+        const taskPrompt = [params.prompt ?? "", ...(extensions.prompts ?? [])]
           .filter(Boolean)
           .join("\n\n");
         const compact = this.inspectRole(config, AgentRole.COMPACTION);
@@ -871,11 +867,8 @@ export class Runtime {
         const cwd = path.join(this.root, "workspaces", id);
         await mkdir(cwd, { recursive: true });
         const workspace = new Workspace(cwd);
-        await workspace.initialize(
-          (params.files ?? {}) as Record<string, string>,
-          (params.readonly ?? []) as string[],
-        );
-        const compactionOverrides = (params.compaction ?? {}) as Record<string, unknown>;
+        await workspace.initialize(params.files ?? {}, params.readonly ?? []);
+        const compactionOverrides = params.compaction ?? {};
         const settings = Settings.isolated({
           modelRoles: config.selectors,
           steeringMode: "all",
@@ -894,7 +887,7 @@ export class Runtime {
             ]),
           ),
         });
-        const declaredReview = (params.meta as { review?: ReviewOptions } | undefined)?.review;
+        const declaredReview = params.meta?.review;
         const reviewOptions = declaredReview ? { ...declaredReview } : undefined;
         if (reviewOptions) {
           for (const name of [...reviewOptions.targets, ...reviewOptions.sources]) {
@@ -906,7 +899,7 @@ export class Runtime {
         const gate = reviewOptions
           ? new ReviewGate(cwd, reviewOptions, async (role, prompt, files, signal, operation) => {
               const child = `${id}-review`;
-              const reviewerEvent = (data: Record<string, unknown>) =>
+              const reviewerEvent = (data: RuntimeEventData) =>
                 this.sessions.get(id)?.emit(RuntimeEvent.REVIEWER, {
                   ...data,
                   session_id: id,
@@ -917,7 +910,7 @@ export class Runtime {
                 });
               const childEvents: Emit = (name, data) => reviewerEvent({ ...data, event: name });
               signal?.throwIfAborted();
-              let cancellation: Promise<unknown> | undefined;
+              let cancellation: Promise<{ ok: boolean }> | undefined;
               let output: { final_message: string; final_message_block_ids: string[] } | undefined;
               const abort = () => {
                 cancellation ??= this.dispatch(IpcMethod.CANCEL, { session_id: child }, emit);
@@ -931,10 +924,7 @@ export class Runtime {
                   await reviewer.workspace.initialize(files, Object.keys(files));
                 } else {
                   await this.dispatch(
-                    saved &&
-                      (await Bun.file(path.join(this.root, `session-${child}.path`)).exists())
-                      ? IpcMethod.REOPEN_SESSION
-                      : IpcMethod.CREATE_SESSION,
+                    IpcMethod.CREATE_SESSION,
                     {
                       id: child,
                       role,
@@ -953,11 +943,11 @@ export class Runtime {
                   await this.dispatch(IpcMethod.CANCEL, { session_id: child }, emit);
                   signal.throwIfAborted();
                 }
-                const result = (await this.dispatch(
+                const result = await this.dispatch(
                   IpcMethod.RUN,
                   { session_id: child, instruction: prompt },
                   childEvents,
-                )) as { error?: string; final_message: string; final_message_block_ids: string[] };
+                );
                 if (result.error) throw new Error(result.error);
                 signal?.throwIfAborted();
                 output = result;
@@ -981,14 +971,13 @@ export class Runtime {
             api.on("context", async ({ messages }) => {
               if (messages.every((message) => message.role === "user" && message.steering)) return;
               if (!this.callback) throw new Error("Runtime callback handler is unavailable");
-              const text = await this.callback({
+              const text = (await this.callback({
                 session_id: id,
                 role,
                 kind: "context",
                 name: "context",
                 arguments: {},
-              });
-              if (typeof text !== "string") throw new TypeError("Extension context must be text");
+              })) as string;
               if (text) {
                 return {
                   messages: [
@@ -1028,16 +1017,11 @@ export class Runtime {
                   thinkingLevel:
                     compact.thinkingLevel === "auto" ? undefined : compact.thinkingLevel,
                   sessionId: id,
-                  completeImpl: (model, context, options) => {
-                    let started = Date.now();
-                    return completeSimple(model, context, {
-                      ...options,
-                      onAttempt: (message) => {
-                        const ended = Date.now();
-                        recordCompaction(message, ended - started);
-                        started = ended;
-                      },
-                    });
+                  completeImpl: async (model, context, options) => {
+                    const started = Date.now();
+                    const message = await completeSimple(model, context, options);
+                    recordCompaction(message, Date.now() - started);
+                    return message;
                   },
                   onRemoteUsage: (message) => recordCompaction(message, message.duration ?? 0),
                 },
@@ -1049,7 +1033,7 @@ export class Runtime {
           extensions.tools ?? [],
           async (name, parameters, signal) => {
             if (!this.callback) throw new Error("Runtime callback handler is unavailable");
-            return this.callback(
+            return (await this.callback(
               {
                 session_id: id,
                 role,
@@ -1063,7 +1047,7 @@ export class Runtime {
                 },
               },
               signal,
-            );
+            )) as ExtensionToolResult;
           },
         );
         for (const tool of extensions.tools ?? []) {
@@ -1072,10 +1056,7 @@ export class Runtime {
         }
         if (gate) customTools.push(gate.tool());
         const toolNames = [
-          ...new Set([
-            ...((params.tools ?? []) as string[]),
-            ...customTools.map((tool) => tool.name),
-          ]),
+          ...new Set([...(params.tools ?? []), ...customTools.map((tool) => tool.name)]),
         ];
         const available = new Set([
           ...Object.values(WorkspaceTool).filter((name) => name !== WorkspaceTool.REQUEST_REVIEW),
@@ -1093,9 +1074,7 @@ export class Runtime {
         }
         for (const name of toolNames)
           if (!available.has(name)) throw new Error(`Unknown tool: ${name}`);
-        const manager = saved
-          ? await this.openSavedSession(id, saved)
-          : SessionManager.create(cwd, sessionDir);
+        const manager = SessionManager.inMemory(cwd);
         const result = await createAgentSession({
           cwd,
           agentId: id,
@@ -1154,8 +1133,6 @@ export class Runtime {
               throw new Error("Model is outside the project configuration");
           },
         });
-        const sessionFile = manager.getSessionFile();
-        if (sessionFile) await writeFile(pointer, sessionFile, { mode: 0o600 });
         for (const tool of result.session.agent.state.tools) {
           if (unique.has(tool.name)) continue;
           const execute = tool.execute.bind(tool);
@@ -1198,16 +1175,16 @@ export class Runtime {
           emit,
           review: gate,
           reviewerId: gate ? `${id}-review` : undefined,
-          taskPrompt: saved ? (extensions.prompts ?? []).join("\n\n") : taskPrompt,
+          taskPrompt,
           extensions,
-          reviewTargets: (params.meta as { review_targets?: string[] } | undefined)?.review_targets,
+          reviewTargets: params.meta?.review_targets,
         });
         return { id, model: result.session.model?.id ?? "" };
       } finally {
         this.opening.delete(id);
       }
     }
-    const id = String(params.session_id);
+    const id = params.session_id;
     const generation = this.generations.get(id);
     if (method === IpcMethod.CANCEL && generation) {
       generation.abort();
@@ -1253,7 +1230,7 @@ export class Runtime {
       let steps = 0;
       const stopExecution = observeExecution(conversation.session, emit, id);
       const toolCalls: ToolCallRecord[] = [];
-      const pendingTools = new Map<string, { name: string; arguments: unknown }>();
+      const pendingTools = new Map<string, Pick<ToolCallRecord, "name" | "arguments">>();
       const unsubscribe = conversation.session.subscribe((event) => {
         const base = { session_id: id, step: steps };
         if (event.type === "turn_start") {
@@ -1291,10 +1268,8 @@ export class Runtime {
       });
       try {
         emit(RuntimeEvent.RUN_READY, { session_id: id });
-        const task = [conversation.taskPrompt, String(params.instruction)]
-          .filter(Boolean)
-          .join("\n\n");
-        let prompts = [task, ...((params.follow_ups ?? []) as string[])];
+        const task = [conversation.taskPrompt, params.instruction].filter(Boolean).join("\n\n");
+        let prompts = [task, ...(params.follow_ups ?? [])];
         conversation.taskPrompt = undefined;
         for (;;) {
           await this.settleRun(conversation, control);
@@ -1393,7 +1368,7 @@ export class Runtime {
               conversation.extensions.completion_hooks ?? [],
               async (name) => {
                 if (!this.callback) throw new Error("Runtime callback handler is unavailable");
-                return this.callback(
+                return (await this.callback(
                   {
                     session_id: id,
                     role: conversation.role,
@@ -1411,7 +1386,7 @@ export class Runtime {
                     },
                   },
                   control.controller.signal,
-                );
+                )) as CompletionHookResult | null;
               },
             );
             if (control.cancelled) throw new Error("Agent run cancelled");
@@ -1442,11 +1417,11 @@ export class Runtime {
         const usageTotals = messages.reduce(
           (acc, message) => {
             if (message.role !== "assistant") return acc;
-            const usage = (message.usage as unknown as Record<string, number>) || {};
-            acc.input += Number(usage.input || 0);
-            acc.output += Number(usage.output || 0);
-            acc.cacheRead += Number(usage.cacheRead || 0);
-            acc.total += Number(usage.totalTokens || 0);
+            const usage = message.usage;
+            acc.input += usage.input;
+            acc.output += usage.output;
+            acc.cacheRead += usage.cacheRead;
+            acc.total += usage.totalTokens;
             return acc;
           },
           { input: 0, output: 0, cacheRead: 0, total: 0 },

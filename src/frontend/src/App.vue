@@ -1,29 +1,49 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
-import { mountEnabledPlugins } from "./core/pluginRegistry";
+import { onMounted, onUnmounted, ref } from "vue";
+import { mountEnabledPlugins, pages, tabs } from "./core/pluginRegistry";
 import { appStore } from "./stores/app";
 import CommandPalette from "./components/CommandPalette.vue";
 import SplitWorkspace from "./components/SplitWorkspace.vue";
 import ToastBanner from "./components/ToastBanner.vue";
 
 const ready = ref(false);
-onMounted(async () => {
-  appStore.initializeTheme();
+const startupError = ref("");
+function onKeydown(event: KeyboardEvent): void {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "p") {
+    event.preventDefault();
+    appStore.state.paletteOpen = !appStore.state.paletteOpen;
+  }
+}
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKeydown);
+  appStore.disconnectWebSocket();
+  appStore.disposeNavigation();
+});
+async function initialize(): Promise<void> {
+  startupError.value = "";
   try {
     const boot = await appStore.loadBootstrap();
-    const pluginIds = Array.from(new Set(["scheduler", ...(boot.plugins ?? [])]));
-    await mountEnabledPlugins(pluginIds);
+    await mountEnabledPlugins(Array.from(new Set(["scheduler", ...(boot.plugins ?? [])])));
+    appStore.initializeNavigation([...pages, ...tabs].map((page) => page.id));
     appStore.connectWebSocket();
+    ready.value = true;
   } catch (error) {
-    appStore.toast(error instanceof Error ? error.message : String(error), "error");
-    await mountEnabledPlugins(["scheduler"]);
+    startupError.value = error instanceof Error ? error.message : String(error);
   }
-  ready.value = true;
+}
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown);
+  appStore.initializeTheme();
+  void initialize();
 });
 </script>
 
 <template>
   <SplitWorkspace v-if="ready" />
+  <div v-else-if="startupError" class="loading" role="alert">
+    <p>启动失败：{{ startupError }}</p>
+    <button type="button" @click="initialize">重新加载</button>
+  </div>
   <div v-else class="loading">正在加载…</div>
   <CommandPalette />
   <ToastBanner />

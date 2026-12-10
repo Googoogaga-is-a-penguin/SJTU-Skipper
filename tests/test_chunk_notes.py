@@ -1,116 +1,186 @@
 import json
 
-import pytest
-
-from config import load_config
-from core.runtime import build_runtime
-from plugins.agent import AgentPlugin
-from plugins.notes import NotesPlugin
-from plugins.reader import ReaderPlugin
-from plugins.settings import SettingsPlugin
-from tests.support import FakeLLM
-from tests.test_agent import StubLLMPlugin
-
-
-@pytest.fixture
-def notes_app(tmp_path):
-    runtime = build_runtime(
-        load_config(data_dir=tmp_path),
-        llm=FakeLLM(),
-        plugins=[
-            SettingsPlugin(),
-            StubLLMPlugin(),
-            AgentPlugin(),
-            ReaderPlugin(),
-            NotesPlugin(),
-        ],
-    )
-    runtime.start()
-    try:
-        yield runtime
-    finally:
-        runtime.stop()
-
-
-def test_toggle_retains_source_and_published_chunks(tmp_path, navigation, notes_app):
-    navigation.class_id = "lecture"
-    root = tmp_path / "sessions" / "lecture"
-    notes = root / "notes"
-    notes.mkdir(parents=True)
-    transcript = root / "transcript.jsonl"
-    original = '{"start": 0, "end": 2, "text": "Original theorem"}\n'
-    transcript.write_text(original)
-    preview = notes / "chunk_note_knowledge.md"
-    preview.write_text("# Draft\n\nTheorem with conditions.\n")
-    service = notes_app.services.require("notes")
-    assert service.status()["chunk_enabled"]
-
-    assert notes_app.ui.dispatch_action("notes.chunk_toggle", {"enabled": False}).ok
-
-    assert not service.status()["chunk_enabled"]
-    assert transcript.read_text() == original
-    assert service.draft_paths() == {"knowledge": preview}
-    result = notes_app.ui.dispatch_action("notes.chunk_read")
-    assert result.ok, result.message
-    tabs = notes_app.ui.state()["page_content"][result.open_page][0]["tabs"]
-    assert "Theorem with conditions." in tabs[0]["blocks"][0]["html"]
-
-
-@pytest.mark.parametrize("selected", ["", "boot"])
-def test_empty_selection_hides_notes(selected, navigation, notes_app):
-    navigation.class_id = selected
-    notes_app.hub.start_session("processing")
-    tab = next(tab for tab in notes_app.ui.state()["right_tabs"] if tab["id"] == "note")
-    item = next(item for item in tab["toolbox"] if item["id"] == "notes.chunks")
-    assert item["blocks"] == []
-    assert not notes_app.ui.dispatch_action("notes.chunk_read").ok
-
-
-@pytest.mark.parametrize("target", ["", "boot"])
-def test_invalid_read_target_rejected(target, tmp_path, navigation, notes_app):
-    navigation.class_id = "selected"
-    notes = tmp_path / "sessions" / "selected" / "notes"
-    notes.mkdir(parents=True)
-    (notes / "chunk_note_knowledge.md").write_text("# Selected draft\n")
-    result = notes_app.ui.dispatch_action("notes.chunk_read", {"session_id": target})
-    assert not result.ok and not result.open_page
-
-
-@pytest.mark.parametrize(
-    "action, prefix, title, suffix",
-    [
-        ("notes.read", "note", "完整笔记", "notes"),
-        ("notes.chunk_read", "chunk_note", "分段笔记", "chunk-notes"),
-    ],
+from core.class_material import render
+from core.scheduler import (
+    FileSpec,
+    GroupChannel,
+    PhaseWorkspace,
+    StepContext,
+    StepWorkspace,
 )
-def test_notes_use_selected_or_explicit_class(
-    tmp_path, navigation, notes_app, action, prefix, title, suffix
+from core.scheduler.models import CancellationEvent
+from plugins.notes.prompts import NOTE_HEADERS
+
+
+def test_chunk_publishes_separate_files_with_bounded_sources(
+    note_env, tmp_path, monkeypatch
 ):
-    navigation.class_id = "selected"
-    navigation.class_meta = {"course_name": "线性代数", "label": "第一讲"}
-    missing = notes_app.ui.dispatch_action(action)
-    assert not missing.ok and not missing.open_page
-    for sid in ("selected", "task-page"):
-        root = tmp_path / "sessions" / sid
-        (root / "notes").mkdir(parents=True)
-        (root / "notes" / f"{prefix}_notice.md").write_text(
-            f"# Published\n\nContent for {sid}.\n", encoding="utf-8"
+    pipeline, _, agent, _ = note_env
+    rendered = []
+
+    def capture(records):
+        rendered.append(records)
+        return render(records)
+
+    monkeypatch.setattr("plugins.notes.pipeline.render", capture)
+    records = [
+        {"start": 0, "end": 1, "text": "Previous"},
+        {"start": 60, "end": 61, "text": "Current"},
+        {"start": 120, "end": 121, "text": "Future"},
+    ]
+    path = PhaseWorkspace(tmp_path, "lecture", "prepare").resolve("stt/chunk.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8"
+    )
+    reads = (FileSpec(phase="prepare", path="stt/chunk.jsonl"),)
+    group = pipeline.chunk_group(1, 60, 120, 0, reads, ())
+    (step,) = group.steps
+    progress = []
+    with StepWorkspace(
+        tmp_path, "lecture", "prepare", step.id, reads=step.reads
+    ) as workspace:
+        ctx = StepContext(
+            "lecture",
+            "prepare",
+            step.id,
+            group.id,
+            workspace,
+            GroupChannel(),
+            CancellationEvent(),
+            progress_reporter=progress.append,
         )
-        (root / "meta.json").write_text(
-            json.dumps({"meta": {"course_name": "数值分析", "class_label": "第二讲"}}),
-            encoding="utf-8",
+        step.runner(ctx)
+        assert progress == [
+            {"completed": value, "total": 60, "unit": "seconds"} for value in (0, 60)
+        ]
+        (session,) = agent.sessions
+        assert session.role == "note_chunk"
+        assert [row["start"] for row in rendered[1]] == [60]
+        assert [row["start"] for row in rendered[2]] == [0]
+        generated = {
+            name: workspace.path(f"chunks/0001/{name}").read_bytes()
+            for name in NOTE_HEADERS
+        }
+        workspace.commit(step.writes)
+    interval = json.loads(
+        PhaseWorkspace(tmp_path, "lecture", "prepare")
+        .resolve("chunks/0001/interval.json")
+        .read_text()
+    )
+    assert interval == {"start": 60, "end": 120}
+    for name in NOTE_HEADERS:
+        assert (
+            PhaseWorkspace(tmp_path, "lecture", "prepare")
+            .resolve(f"chunks/0001/{name}")
+            .read_bytes()
+            == generated[name]
         )
-    for sid, metadata, payload in (
-        ("selected", "线性代数 第一讲", {}),
-        ("task-page", "数值分析 第二讲", {"session_id": "task-page"}),
-    ):
-        result = notes_app.ui.dispatch_action(action, payload)
-        assert result.ok, result.message
-        page = f"reader:notes:{sid}:{suffix}"
-        assert result.open_page == page
-        state = notes_app.ui.state()
-        titles = {item["id"]: item["title"] for item in state["pages"]}
-        assert titles[page] == f"{title} · {metadata}"
-        (tab,) = state["page_content"][page][0]["tabs"]
-        assert tab["meta"]["doc_key"] == "notice"
-        assert f"Content for {sid}." in tab["blocks"][0]["html"]
+
+
+def test_empty_chunk_does_not_call_agent(note_env, tmp_path):
+    pipeline, _, agent, _ = note_env
+    group = pipeline.chunk_group(0, 0, 60, 0, (), ())
+    (step,) = group.steps
+    progress = []
+    with StepWorkspace(tmp_path, "lecture", "prepare", step.id) as workspace:
+        ctx = StepContext(
+            "lecture",
+            "prepare",
+            step.id,
+            group.id,
+            workspace,
+            GroupChannel(),
+            CancellationEvent(),
+            progress_reporter=progress.append,
+        )
+        step.runner(ctx)
+        assert progress[-1] == {"completed": 60, "total": 60, "unit": "seconds"}
+        assert agent.sessions == []
+        for name, header in NOTE_HEADERS.items():
+            assert workspace.path(f"chunks/0000/{name}").read_text() == header
+
+
+def test_crossing_transcript_is_context_not_duplicate_core(
+    note_env, tmp_path, monkeypatch
+):
+    pipeline, _, _, _ = note_env
+    rendered = []
+
+    def capture(records):
+        rendered.append(records)
+        return render(records)
+
+    monkeypatch.setattr("plugins.notes.pipeline.render", capture)
+    path = PhaseWorkspace(tmp_path, "lecture", "prepare").resolve("stt/chunk.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"start": 55, "end": 65, "text": "Previous proof"},
+                {"start": 60, "end": 70, "text": "New content"},
+            ]
+        )
+        + "\n"
+    )
+    reads = (FileSpec(phase="prepare", path="stt/chunk.jsonl"),)
+    group = pipeline.chunk_group(1, 60, 120, 0, reads, ())
+    (step,) = group.steps
+    with StepWorkspace(
+        tmp_path, "lecture", "prepare", step.id, reads=reads
+    ) as workspace:
+        step.runner(
+            StepContext(
+                "lecture",
+                "prepare",
+                step.id,
+                group.id,
+                workspace,
+                GroupChannel(),
+                CancellationEvent(),
+            )
+        )
+    assert [row["start"] for row in rendered[0]] == [55, 60]
+    assert [row["start"] for row in rendered[1]] == [60]
+    assert [row["start"] for row in rendered[2]] == [55]
+
+
+def test_recognition_gap_is_visible_in_note_source(note_env, tmp_path, monkeypatch):
+    pipeline, _, _, _ = note_env
+    rendered = []
+
+    def capture(records):
+        rendered.append(records)
+        return render(records)
+
+    monkeypatch.setattr("plugins.notes.pipeline.render", capture)
+    path = PhaseWorkspace(tmp_path, "lecture", "prepare").resolve("visual.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"start": 0, "end": 10, "error": {"message": "Board recognition failed"}}
+        )
+        + "\n"
+    )
+    reads = (FileSpec(phase="prepare", path="visual.jsonl"),)
+    group = pipeline.chunk_group(0, 0, 60, 0, reads, ())
+    (step,) = group.steps
+    with StepWorkspace(
+        tmp_path, "lecture", "prepare", step.id, reads=reads
+    ) as workspace:
+        step.runner(
+            StepContext(
+                "lecture",
+                "prepare",
+                step.id,
+                group.id,
+                workspace,
+                GroupChannel(),
+                CancellationEvent(),
+            )
+        )
+    (gap,) = rendered[1]
+    assert gap["start"] == 0
+    assert gap["end"] == 10
+    assert gap["text"] == gap["error"]["message"]

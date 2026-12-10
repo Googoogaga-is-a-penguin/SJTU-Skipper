@@ -149,21 +149,21 @@ class SJTUVideoClient:
             response = self._client.request(method, url, **kwargs)
         except httpx2.TimeoutException as exc:
             raise VideoNetworkError(
-                f"{service} request timed out: {method} {_safe_url_label(url)}"
+                f"{service} 请求超时：{method} {_safe_url_label(url)}．"
             ) from exc
         except httpx2.TransportError as exc:
             raise VideoNetworkError(
-                f"{service} network failure: {method} {_safe_url_label(url)}"
+                f"{service} 网络请求失败：{method} {_safe_url_label(url)}．"
             ) from exc
 
         if response.status_code >= 400:
             message = self._safe_error_message(response)
             if response.status_code in {401, 403}:
                 raise VideoAuthError(
-                    f"{service} denied access ({response.status_code}): {message}"
+                    f"{service} 拒绝访问（HTTP {response.status_code}）：{message}．"
                 )
             raise VideoIntegrationError(
-                f"{service} returned HTTP {response.status_code}: {message}"
+                f"{service} 请求失败（HTTP {response.status_code}）：{message}．"
             )
         return response
 
@@ -219,7 +219,7 @@ class SJTUVideoClient:
             return response.json()
         except json.JSONDecodeError as exc:
             raise VideoIntegrationError(
-                f"{service_label} returned invalid JSON from {_safe_url_label(response.url)}."
+                f"{service_label} 返回的 JSON 无效：{_safe_url_label(response.url)}．"
             ) from exc
 
     @staticmethod
@@ -243,24 +243,25 @@ class SJTUVideoClient:
         code = payload.get("code")
         success = payload.get("success")
         if code is not None and str(code).lower() not in _SUCCESS_CODES:
-            message = (
-                payload.get("msg")
-                or payload.get("message")
-                or "SJTU video API returned an error."
+            message = payload.get("msg") or payload.get("message") or "视频服务返回错误"
+            error = (
+                VideoAuthError if str(code) in {"401", "403"} else VideoIntegrationError
             )
-            raise VideoIntegrationError(_redact_sensitive_text(str(message)))
+            raise error(f"视频服务请求失败：{_redact_sensitive_text(str(message))}．")
         if success is False:
             message = (
                 payload.get("msg")
                 or payload.get("message")
-                or "SJTU video API returned success=false."
+                or "视频服务返回 success=false"
             )
-            raise VideoIntegrationError(_redact_sensitive_text(str(message)))
+            raise VideoIntegrationError(
+                f"视频服务请求失败：{_redact_sensitive_text(str(message))}．"
+            )
         return payload.get("data", payload)
 
     def _video_headers(self) -> dict[str, str]:
         if not self.video_token:
-            raise VideoAuthError("SJTU video token is missing. Resolve LTI auth first.")
+            raise VideoAuthError("视频访问令牌缺失．")
         if self._is_new_system or self.video_token.startswith("eyJ"):
             return {
                 "Accept": "application/json, text/plain, */*",
@@ -289,14 +290,12 @@ class SJTUVideoClient:
         if selected is None and target_action is None and forms:
             selected = forms[0]
         if selected is None:
-            expected = f" for {target_action}" if target_action else ""
-            raise VideoAuthError(
-                f"SJTU video LTI page did not contain the expected form{expected}."
-            )
+            expected = f"（{target_action}）" if target_action else ""
+            raise VideoAuthError(f"视频 LTI 页面缺少授权表单{expected}．")
 
         action = str(selected.get("action") or "")
         if not action:
-            raise VideoAuthError("SJTU video LTI form did not include an action URL.")
+            raise VideoAuthError("视频 LTI 表单缺少提交地址．")
         data: dict[str, str] = {}
         for element in selected.find_all(["input", "button"]):
             name = element.get("name")
@@ -314,7 +313,7 @@ class SJTUVideoClient:
         match = re.search(r"(?:^|[?&#])tokenId=([^&#]+)", location)
         if match:
             return match.group(1)
-        raise VideoAuthError("SJTU video LTI redirect did not include tokenId.")
+        raise VideoAuthError("视频 LTI 跳转地址缺少 tokenId．")
 
     def current_auth(self) -> VideoAuth:
         return VideoAuth(
@@ -330,14 +329,10 @@ class SJTUVideoClient:
             params={"id": VIDEO_LTI_TOOL_ID, "launch_type": "course_navigation"},
         )
         if not isinstance(payload, Mapping):
-            raise VideoAuthError(
-                "Canvas sessionless launch returned a non-object payload."
-            )
+            raise VideoAuthError("Canvas LTI 启动响应不是对象．")
         launch_url = str(payload.get("url") or "").strip()
         if not launch_url.startswith(("http://", "https://")):
-            raise VideoAuthError(
-                "Canvas sessionless launch did not return a usable launch URL."
-            )
+            raise VideoAuthError("Canvas LTI 启动响应缺少有效地址．")
         return launch_url
 
     def resolve_course_video_auth(
@@ -347,6 +342,11 @@ class SJTUVideoClient:
 
         if not force and self.video_token and self.video_course_id:
             return self.current_auth()
+
+        self.video_token = ""
+        self.video_course_id = ""
+        self._auth_source = VideoAuthSource.NONE
+        self._is_new_system = False
 
         launch_url = self.get_sessionless_launch_url(course_id)
         launch_response = self._request(
@@ -405,9 +405,7 @@ class SJTUVideoClient:
                 query_qs = parse_qs(parsed_loc.query)
                 jwt_token = query_qs.get("jwt_token", [""])[0]
             if not jwt_token:
-                raise VideoAuthError(
-                    "SJTU video LTI launch redirect did not include jwt_token."
-                )
+                raise VideoAuthError("视频 LTI 跳转地址缺少 jwt_token．")
 
             ctx_response = self._request(
                 "GET",
@@ -419,16 +417,18 @@ class SJTUVideoClient:
                 },
                 service="video launch context",
             )
-            ctx_data = self._decode_json(ctx_response, "SJTU video context")
-            canvas_rec = (ctx_data.get("data") or {}).get("canvasRecord") or {}
+            ctx_data = self._unwrap_video_payload(
+                self._decode_json(ctx_response, "SJTU video context")
+            )
+            if not isinstance(ctx_data, Mapping):
+                raise VideoAuthError("视频授权上下文不是对象．")
+            canvas_rec = ctx_data.get("canvasRecord") or {}
             tecl_id = canvas_rec.get("teachingClassId")
             if not tecl_id:
-                course_rec = (ctx_data.get("data") or {}).get("course") or {}
+                course_rec = ctx_data.get("course") or {}
                 tecl_id = course_rec.get("teachingClassId")
             if not tecl_id:
-                raise VideoAuthError(
-                    "SJTU video launch context did not contain teachingClassId."
-                )
+                raise VideoAuthError("视频授权上下文缺少 teachingClassId．")
 
             self.video_token = jwt_token
             self.video_course_id = str(tecl_id)
@@ -465,9 +465,7 @@ class SJTUVideoClient:
             auth_required=False,
         )
         if not isinstance(data, Mapping):
-            raise VideoAuthError(
-                "SJTU video token exchange returned a non-object payload."
-            )
+            raise VideoAuthError("视频令牌交换响应不是对象．")
         params = data.get("params") if isinstance(data.get("params"), Mapping) else {}
         video_token = str(
             data.get("token")
@@ -483,11 +481,9 @@ class SJTUVideoClient:
             or ""
         ).strip()
         if not video_token:
-            raise VideoAuthError("SJTU video token exchange did not return a token.")
+            raise VideoAuthError("视频令牌交换响应缺少访问令牌．")
         if not video_course_id:
-            raise VideoAuthError(
-                "SJTU video token exchange did not return a course id."
-            )
+            raise VideoAuthError("视频令牌交换响应缺少课程 ID．")
         self.video_token = video_token
         self.video_course_id = video_course_id
         self._auth_source = VideoAuthSource.CANVAS_SESSIONLESS_LTI
@@ -498,7 +494,7 @@ class SJTUVideoClient:
             return self.current_auth()
         if course_id is None:
             raise VideoAuthError(
-                "Canvas course_id is required unless SJTU_VIDEO_TOKEN and SJTU_VIDEO_COURSE_ID are configured."
+                "未配置 SJTU_VIDEO_TOKEN 和 SJTU_VIDEO_COURSE_ID．请提供 Canvas course_id．"
             )
         return self.resolve_course_video_auth(course_id)
 
@@ -519,8 +515,9 @@ class SJTUVideoClient:
                 headers=self._video_headers(),
                 service="video list",
             )
-            payload = self._decode_json(response, "SJTU video list")
-            data = payload.get("data") if isinstance(payload, Mapping) else payload
+            data = self._unwrap_video_payload(
+                self._decode_json(response, "SJTU video list")
+            )
             records = (data.get("records") if isinstance(data, Mapping) else None) or []
             videos = []
             for item in records:
@@ -555,15 +552,11 @@ class SJTUVideoClient:
         else:
             records = data
         if not isinstance(records, list):
-            raise VideoIntegrationError(
-                "SJTU video list response did not contain a records list."
-            )
+            raise VideoIntegrationError("视频列表响应缺少 records 列表．")
         try:
             return [CanvasVideo.model_validate(item) for item in records]
         except ValidationError as exc:
-            raise VideoIntegrationError(
-                "SJTU video list response shape is not supported yet."
-            ) from exc
+            raise VideoIntegrationError("视频列表响应格式不受支持．") from exc
 
     def get_video_info(self, course_id: int | None, video_id: str) -> VideoInfo:
         self._ensure_auth(course_id)
@@ -575,12 +568,11 @@ class SJTUVideoClient:
                 headers=self._video_headers(),
                 service="video info",
             )
-            payload = self._decode_json(response, "SJTU video info")
-            data = payload.get("data") if isinstance(payload, Mapping) else payload
+            data = self._unwrap_video_payload(
+                self._decode_json(response, "SJTU video info")
+            )
             if not isinstance(data, Mapping):
-                raise VideoIntegrationError(
-                    "SJTU video info response did not contain an object."
-                )
+                raise VideoIntegrationError("视频信息响应不是对象．")
             play_list = data.get("courseVodViewList") or []
             return VideoInfo(
                 id=str(video_id),
@@ -601,17 +593,11 @@ class SJTUVideoClient:
         )
         if isinstance(data, list):
             if not data:
-                raise VideoIntegrationError(
-                    f"SJTU video info response is empty for video {video_id}."
-                )
+                raise VideoIntegrationError(f"视频 {video_id} 的信息响应为空．")
             data = data[0]
         if not isinstance(data, Mapping):
-            raise VideoIntegrationError(
-                "SJTU video info response did not contain an object."
-            )
+            raise VideoIntegrationError("视频信息响应不是对象．")
         try:
             return VideoInfo.model_validate(data)
         except ValidationError as exc:
-            raise VideoIntegrationError(
-                "SJTU video info response shape is not supported yet."
-            ) from exc
+            raise VideoIntegrationError("视频信息响应格式不受支持．") from exc

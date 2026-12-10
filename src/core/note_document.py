@@ -24,9 +24,6 @@ class AskIntensity(StrEnum):
     RESEARCH = "research"
 
 
-QUESTION_PREFIX = "提问"
-ANSWER_PREFIX = "回答"
-
 _BLOCK_RE = re.compile(
     r"<!--\s*qa:begin\s*(?P<meta>\{.*?\})\s*-->(?P<body>.*?)<!--\s*qa:end\s*-->",
     re.DOTALL,
@@ -87,11 +84,11 @@ def build_block(
     answer_text = (answer or "").strip() or "_正在思考…_"
     lines = [
         f"<!-- qa:begin {meta} -->",
-        f"**{QUESTION_PREFIX}（{ts}）**",
+        f"**提问（{ts}）**",
         "",
         (question or "").strip(),
         "",
-        f"**{ANSWER_PREFIX}**",
+        "**回答**",
         "",
         answer_text,
         "",

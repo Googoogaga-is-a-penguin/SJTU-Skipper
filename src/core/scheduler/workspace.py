@@ -10,7 +10,7 @@ from typing import Self
 
 from core.file_access import path_lock
 
-from .models import FileSpec
+from .models import FileSpec, PhaseKey
 
 FICLONE = 0x40049409
 
@@ -26,6 +26,7 @@ def normalize_rel_path(path: str) -> str:
 
 class PhaseWorkspace:
     def __init__(self, data_dir: Path, class_id: str, phase: str) -> None:
+        PhaseKey(class_id=class_id, phase=phase)
         self.workspace_dir = data_dir / "classes" / class_id / "phases" / phase
 
     def resolve(self, rel_path: str) -> Path:
@@ -59,44 +60,59 @@ class StepWorkspace:
         self.data_dir = data_dir
         self.class_id = class_id
         self.phase = phase
+        self.step_id = step_id
         self.reads = reads
         self.tmp_dir = (
             data_dir / "tmp" / class_id / phase / f"{step_id}-{uuid.uuid4().hex[:8]}"
         )
         self.phase_dir = data_dir / "classes" / class_id / "phases" / phase
+        self._prepared = False
 
     def __enter__(self) -> Self:
         return self.prepare()
 
     def prepare(self) -> StepWorkspace:
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
-        for spec in self.reads:
-            src = (
-                self.data_dir
-                / "classes"
-                / self.class_id
-                / "phases"
-                / spec.phase
-                / spec.path
-            )
-            dst = (
-                self.tmp_dir / spec.path
-                if spec.phase == self.phase
-                else self.tmp_dir / "_deps" / spec.phase / spec.path
-            )
-            if src.is_file():
-                self._clone_file(src, dst)
-                if spec.phase != self.phase:
-                    dst.chmod(0o444)
+        try:
+            for spec in self.reads:
+                src = self._source_path(spec.phase, spec.path)
+                dst = self._staged_path(spec.phase, spec.path)
+                files = src.rglob("*") if src.is_dir() else (src,)
+                if src.is_dir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                for source in files:
+                    target = dst / source.relative_to(src) if src.is_dir() else dst
+                    if source.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    elif source.is_file():
+                        self._clone_file(source, target)
+                        if spec.phase != self.phase:
+                            target.chmod(0o444)
+        except Exception:
+            self.cleanup()
+            raise
+        self._prepared = True
         return self
 
+    def _source_path(self, phase: str, rel: str) -> Path:
+        return self.data_dir / "classes" / self.class_id / "phases" / phase / rel
+
+    def _staged_path(self, phase: str, rel: str) -> Path:
+        if phase == self.phase:
+            return self.tmp_dir / rel
+        return self.tmp_dir / "_deps" / phase / rel
+
     def path(self, rel_path: str, *, phase: str | None = None) -> Path:
+        """Resolve inputs before admission without copies. Quota functions must only read."""
         rel = normalize_rel_path(rel_path)
-        return (
-            self.tmp_dir / rel
-            if phase is None or phase == self.phase
-            else self.tmp_dir / "_deps" / normalize_rel_path(phase) / rel
-        )
+        input_phase = normalize_rel_path(phase) if phase is not None else self.phase
+        if not self._prepared:
+            for spec in self.reads:
+                if spec.phase == input_phase and (
+                    rel == spec.path or rel.startswith(spec.path + "/")
+                ):
+                    return self._source_path(input_phase, rel)
+        return self._staged_path(input_phase, rel)
 
     def read_path(self, spec: FileSpec) -> Path:
         return self.path(spec.path, phase=spec.phase)
@@ -124,15 +140,29 @@ class StepWorkspace:
 
     def commit(self, writes: tuple[str, ...]) -> None:
         for rel_path in writes:
-            source = self.path(rel_path)
-            if not source.is_file():
-                continue
-            target = self.phase_dir / normalize_rel_path(rel_path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with path_lock(target):
-                temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-                shutil.copy2(source, temp)
+            rel = normalize_rel_path(rel_path)
+            source = self._staged_path(self.phase, rel)
+            target = self.phase_dir / rel
+            if source.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                for child in source.rglob("*"):
+                    destination = target / child.relative_to(source)
+                    if child.is_dir():
+                        destination.mkdir(parents=True, exist_ok=True)
+                    elif child.is_file():
+                        self._publish_file(child, destination)
+            elif source.is_file():
+                self._publish_file(source, target)
+
+    def _publish_file(self, source: Path, target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with path_lock(target):
+            temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                self._clone_file(source, temp)
                 os.replace(temp, target)
+            finally:
+                temp.unlink(missing_ok=True)
 
     def read_draft(self, rel_path: str) -> bytes | None:
         path = self.path(rel_path)

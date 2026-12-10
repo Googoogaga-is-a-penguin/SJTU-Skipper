@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Check, RefreshCw, Save, Trash2, X } from "@lucide/vue";
 import { onMounted, ref } from "vue";
 import { requestJson } from "../../api/client";
 import type {
@@ -8,6 +9,9 @@ import type {
   PreferencesResponse,
   PreferenceValue,
 } from "../../api/schemas";
+import AppButton from "../../components/AppButton.vue";
+import AppPanel from "../../components/AppPanel.vue";
+import AppSelect from "../../components/AppSelect.vue";
 
 const preferences = ref<PreferencesResponse>({ confirmed: [], pending: [] });
 const text = ref("");
@@ -27,7 +31,7 @@ async function run(action: () => Promise<void>): Promise<void> {
   try {
     await action();
   } catch (cause) {
-    error.value = `偏好操作失败：${cause instanceof Error ? cause.message : String(cause)}．检查连接后重试．`;
+    error.value = `偏好操作失败：${cause instanceof Error ? cause.message : String(cause)}`;
   } finally {
     busy.value = false;
   }
@@ -57,57 +61,110 @@ async function resolve(id: string, accept: boolean): Promise<void> {
 onMounted(() => void run(load));
 </script>
 <template>
-  <main class="preference-page">
-    <header>
-      <h1>偏好</h1>
-      <button type="button" :disabled="busy" @click="run(load)">刷新偏好</button>
-    </header>
+  <AppPanel class="preference-page" title="偏好">
+    <template #actions>
+      <AppButton
+        :icon="RefreshCw"
+        variant="text"
+        type="button"
+        :disabled="busy"
+        @click="run(load)"
+        icon-only
+        aria-label="刷新偏好"
+        title="刷新偏好"
+      />
+    </template>
     <form @submit.prevent="add">
       <label>偏好正文<textarea v-model="text" required /></label>
-      <label
+      <label for="preference-scope"
         >适用范围
-        <select v-model="scope">
-          <option value="ask">问答</option>
-          <option value="notes">笔记</option>
-        </select>
+        <AppSelect
+          id="preference-scope"
+          v-model="scope"
+          :options="[
+            { value: 'ask', label: '问答' },
+            { value: 'notes', label: '笔记' },
+          ]"
+          aria-label="适用范围"
+        />
       </label>
-      <button type="submit" :disabled="busy || !text.trim()">保存偏好</button>
+      <AppButton :icon="Save" variant="primary" type="submit" :disabled="busy || !text.trim()"
+        >保存偏好</AppButton
+      >
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
     <section>
-      <h2>待确认建议</h2>
+      <h3>待确认建议</h3>
       <p v-if="!preferences.pending.length">没有待确认的偏好建议．</p>
-      <article v-for="item in preferences.pending" :key="item.id">
-        <h3>{{ !item.before ? "新增偏好" : !item.after ? "删除偏好" : "替换偏好" }}</h3>
+      <AppPanel v-for="item in preferences.pending" :key="item.id" class="preference-record">
+        <template #header>
+          <h4>{{ !item.before ? "新增偏好" : !item.after ? "删除偏好" : "替换偏好" }}</h4>
+        </template>
         <template v-if="item.before">
-          <h4>原偏好</h4>
+          <h5>原偏好</h5>
           <p>{{ item.before.text }}</p>
           <small>{{ scopeLabel(item.before) }}</small>
         </template>
         <template v-if="item.after">
-          <h4>建议偏好</h4>
+          <h5>建议偏好</h5>
           <p>{{ item.after.text }}</p>
           <small>{{ scopeLabel(item.after) }}</small>
         </template>
-        <button type="button" :disabled="busy" @click="resolve(item.id, true)">接受建议</button>
-        <button type="button" :disabled="busy" @click="resolve(item.id, false)">拒绝建议</button>
-      </article>
+        <AppButton
+          :icon="Check"
+          variant="primary"
+          type="button"
+          :disabled="busy"
+          @click="resolve(item.id, true)"
+          >接受建议</AppButton
+        >
+        <AppButton
+          :icon="X"
+          variant="danger"
+          type="button"
+          :disabled="busy"
+          @click="resolve(item.id, false)"
+          >拒绝建议</AppButton
+        >
+      </AppPanel>
     </section>
     <section>
-      <h2>已确认偏好</h2>
+      <h3>已确认偏好</h3>
       <p v-if="!preferences.confirmed.length">还没有偏好．保存偏好后，偏好会显示在这里．</p>
-      <article v-for="item in preferences.confirmed" :key="item.id">
+      <AppPanel v-for="item in preferences.confirmed" :key="item.id" class="preference-record">
         <p>{{ item.text }}</p>
         <small>{{ scopeLabel(item) }}</small>
-        <button type="button" :disabled="busy" @click="remove(item)">删除偏好</button>
-      </article>
+        <AppButton
+          :icon="Trash2"
+          variant="danger"
+          type="button"
+          :disabled="busy"
+          @click="remove(item)"
+          >删除偏好</AppButton
+        >
+      </AppPanel>
     </section>
-  </main>
+  </AppPanel>
 </template>
 <style scoped>
-.preference-page {
-  padding: 1rem;
-  color: var(--color-text);
+.preference-page > section {
+  margin-top: 24px;
+}
+h3 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+h5 {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
 }
 form {
   display: grid;
@@ -117,30 +174,18 @@ textarea {
   min-height: 5rem;
   padding: 0.5rem;
 }
-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
 label {
   display: grid;
   gap: 0.35rem;
 }
-select {
-  padding: 0.5rem;
-}
-button {
-  margin-right: 0.5rem;
-}
-article {
-  padding: 0.75rem;
-  border-bottom: 1px solid var(--color-border);
-}
-article p {
+.preference-record p {
   white-space: pre-wrap;
 }
 small {
-  color: var(--color-muted);
+  color: var(--muted);
   margin-right: 1rem;
+}
+.preference-record {
+  margin-block: 0.75rem;
 }
 </style>

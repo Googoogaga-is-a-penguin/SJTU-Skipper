@@ -319,3 +319,89 @@ def test_reorder_phases_cancel_and_recovery(tmp_path: Path) -> None:
         assert not (tmp_path / "tmp").exists()
     finally:
         recovered.stop()
+
+
+def test_directory_inputs_and_atomic_reflink_publication(tmp_path: Path, monkeypatch):
+    shared = PhaseWorkspace(tmp_path, "class", "note")
+    assets = shared.resolve("assets")
+    assets.mkdir(parents=True)
+    (assets / "keep.png").write_bytes(b"unchanged")
+    (assets / "change.png").write_bytes(b"old")
+    clones = []
+    clone_file = StepWorkspace._clone_file
+
+    def clone(source, target):
+        clones.append((source, target))
+        clone_file(source, target)
+
+    monkeypatch.setattr(StepWorkspace, "_clone_file", staticmethod(clone))
+    workspace = StepWorkspace(
+        tmp_path,
+        "class",
+        "note",
+        "write",
+        reads=(FileSpec(phase="note", path="assets"),),
+    )
+    with workspace:
+        staged = workspace.path("assets")
+        (staged / "change.png").write_bytes(b"new")
+        (staged / "nested").mkdir()
+        (staged / "nested" / "new.png").write_bytes(b"new image")
+        workspace.path("scratch.png").write_bytes(b"discard")
+        assert (assets / "change.png").read_bytes() == b"old"
+        (assets / "other-step.png").write_bytes(b"preserved")
+        clones.clear()
+        workspace.commit(("assets",))
+        assert {source.name for source, _ in clones} == {
+            "keep.png",
+            "change.png",
+            "new.png",
+        }
+        assert all(target.name.endswith(".tmp") for _, target in clones)
+    assert (assets / "keep.png").read_bytes() == b"unchanged"
+    assert (assets / "change.png").read_bytes() == b"new"
+    assert (assets / "nested" / "new.png").read_bytes() == b"new image"
+    assert (assets / "other-step.png").read_bytes() == b"preserved"
+    assert not shared.resolve("scratch.png").exists()
+
+
+def test_admitted_recognition_does_not_wait_for_download_workers(tmp_path):
+    entered = threading.Event()
+    engine = SchedulerEngine(tmp_path)
+    engine.register_pool("test", "download", "Download", default_limit=64)
+    engine.register_pool("test", "recognize", "Recognize", default_limit=1)
+
+    def download(ctx):
+        ctx.cancel_event.wait()
+
+    groups = [
+        StepGroupSpec(
+            f"download_{i}",
+            (
+                StepSpec(
+                    f"download_{i}", download, quota_fn=lambda ctx: {"download": 1}
+                ),
+            ),
+        )
+        for i in range(40)
+    ]
+    groups.append(
+        StepGroupSpec(
+            "recognize",
+            (
+                StepSpec(
+                    "recognize",
+                    lambda ctx: entered.set(),
+                    quota_fn=lambda ctx: {"recognize": 1},
+                ),
+            ),
+        )
+    )
+    engine.create_phase("class", "prepare", groups)
+    engine.start()
+    try:
+        assert entered.wait(2)
+        phase = engine.snapshot().phases[0]
+        assert all(group.state == TaskState.RUNNING for group in phase.groups[:40])
+    finally:
+        engine.stop()

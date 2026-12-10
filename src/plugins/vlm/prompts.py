@@ -17,9 +17,6 @@ BOARD_RECOGNITION_PROMPT = """逐块转录图像中可辨认的手写板书．�
 每行输出一条 Markdown，公式用 $…$．没有任何可读手写内容，或画面板书与「已记录板书」完全一致而无新增改动时，只输出【黑板暂无板书】．不得输出标题、代码围栏或说明．"""
 
 
-BLANK_BOARD_MARKER = "【黑板暂无板书】"
-
-
 def build_recognition_messages(
     *,
     timestamp: str,
@@ -31,7 +28,7 @@ def build_recognition_messages(
     if recalled_board:
         board_text = "\n".join(item.strip() for item in recalled_board if item.strip())
         if board_text:
-            text += f"\n\n已记录板书（未改动行勿重复输出，无新增时输出{BLANK_BOARD_MARKER}）：\n{board_text}"
+            text += f"\n\n已记录板书（未改动行勿重复输出，无新增时输出【黑板暂无板书】）：\n{board_text}"
     if prior_transcript:
         text += f"\n\n前文转写：\n{prior_transcript}"
     return [

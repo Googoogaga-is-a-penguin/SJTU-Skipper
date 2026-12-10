@@ -60,9 +60,9 @@ FALLBACK_MODEL = "long"
 MAX_WINDOW_SECONDS = 55.0
 
 MODEL_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("chirp_3", "chirp_3（最新多语言模型，推荐）"),
+    (DEFAULT_MODEL, "chirp_3（最新多语言模型，推荐）"),
     ("chirp_2", "chirp_2（上一代多语言模型）"),
-    ("long", "long（长音频）"),
+    (FALLBACK_MODEL, "long（长音频）"),
     ("short", "short（短音频）"),
     ("telephony", "telephony（电话音频）"),
     ("telephony_short", "telephony_short（电话短音频）"),
@@ -535,24 +535,7 @@ def _error_message(status: int, data: Any, body: str) -> str:
             message = str(error)
     if not message:
         message = body or "未知错误"
-    hint = ""
-    if status == 401:
-        hint = "；请检查服务账号 / OAuth 凭据是否有效且未过期"
-    elif status == 403:
-        hint = (
-            "；请确认已启用 Speech-to-Text API，且账号有 "
-            "speech.recognizers.recognize 权限"
-        )
-    elif status == 404:
-        hint = "；请确认 project ID / location / recognizer 是否正确"
-    elif status == 429:
-        hint = "；配额或速率超限"
-    elif status == 400 and _is_model_location_error(message):
-        hint = (
-            "；该模型在当前区域不可用（chirp_* 不支持 global），"
-            "请把区域改成 us 或 asia-southeast1 等区域"
-        )
-    return f"Google STT v2 HTTP {status}：{message}{hint}"
+    return f"Google STT v2 HTTP {status}：{message}"
 
 
 def _parse_duration(value: Any) -> float:
@@ -573,7 +556,7 @@ def _parse_duration(value: Any) -> float:
 def _parse_results(data: Any, duration: float | None) -> list[SpeechSegment]:
     results = data.get("results", []) if isinstance(data, dict) else None
     if not isinstance(results, list):
-        raise SttError("Google STT v2 返回的转写结果格式无效．请检查 STT 提供方．")
+        raise SttError("Google STT v2 返回的转写结果格式无效．")
     chunk_end = float(duration) if duration and duration > 0 else 0.0
     segments: list[SpeechSegment] = []
     previous_end = 0.0

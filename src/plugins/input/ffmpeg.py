@@ -6,8 +6,6 @@ _log = logging.getLogger("lecture_agent.plugins.input.ffmpeg")
 
 _SOI = bytes([0xFF, 0xD8])
 _EOI = bytes([0xFF, 0xD9])
-# Any 0xFF marker that is not a restart marker (D0-D7)
-_MARKER_PREFIX = 0xFF
 
 
 class JPEGParseError(ValueError):
@@ -149,7 +147,6 @@ def build_video_cmd(
     """
     cmd = ["ffmpeg"]
     _append_http_headers(cmd, headers)
-    cmd.extend(["-hide_banner", "-loglevel", "error", "-i", url])
     if live:
         cmd.extend(
             [
@@ -165,6 +162,7 @@ def build_video_cmd(
                 "0",
             ]
         )
+    cmd.extend(["-hide_banner", "-loglevel", "error", "-i", url])
     video_filter = f"fps={fps}"
     if width > 0:
         video_filter += f",scale={width}:-1"

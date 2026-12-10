@@ -1,65 +1,59 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { RefreshCw } from "@lucide/vue";
+import AppButton from "../../components/AppButton.vue";
+import { computed, ref, watch } from "vue";
 import { requestJson } from "../../api/client";
-import type { VlmFeedResponse } from "../../api/schemas";
+import type { BoardEntry, VlmFeedResponse } from "../../api/schemas";
 import { appStore } from "../../stores/app";
+import { useViewUpdates } from "../../core/viewUpdates";
 const classId = computed(() => appStore.state.selectedClassId);
-const feed = ref<VlmFeedResponse>({ entries: [] });
+const feed = ref<VlmFeedResponse>({ class_id: "", entries: [], items: [] });
 const error = ref("");
-let socket: WebSocket | undefined;
 async function refresh() {
+  const requestedClassId = classId.value;
   if (!classId.value) {
-    feed.value = { entries: [] };
+    feed.value = { class_id: "", entries: [], items: [] };
     return;
   }
   try {
-    feed.value = await requestJson<VlmFeedResponse>(
+    const result = await requestJson<VlmFeedResponse>(
       "GET",
       `/api/vlm/${encodeURIComponent(classId.value)}`,
     );
     error.value = "";
+    if (requestedClassId !== classId.value) return;
+    feed.value = result;
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   }
 }
-function onMessage(event: MessageEvent<string>) {
-  try {
-    const value = JSON.parse(event.data) as { type?: string };
-    if (value.type === "vlm.updated") void refresh();
-  } catch {
-    /* Ignore malformed WebSocket frames. */
-  }
-}
-function imageUrl(entry: unknown): string | null {
-  if (typeof entry !== "object" || entry === null) return null;
-  const value = entry as Record<string, unknown>;
-  const file = value.image_path ?? value.image ?? value.path;
-  const phase = value.phase;
-  const step = value.step_id;
-  if (
-    typeof file !== "string" ||
-    !file ||
-    file.startsWith("/") ||
-    file.split("/").some((part) => part === "..")
-  )
-    return null;
-  if (typeof phase !== "string" || !phase) return null;
-  const query = typeof step === "string" && step ? `?step_id=${encodeURIComponent(step)}` : "";
+const { schedule } = useViewUpdates(
+  refresh,
+  (event) =>
+    event.type === "vlm.updated" &&
+    (!event.payload.class_id || event.payload.class_id === classId.value),
+);
+function imageUrl(entry: BoardEntry): string | null {
+  const file = entry.image_path;
+  if (!file) return null;
+  const phase = entry.phase ?? "prepare";
+  const query = entry.step_id ? `?step_id=${encodeURIComponent(entry.step_id)}` : "";
   return `/api/files/${encodeURIComponent(classId.value)}/${encodeURIComponent(phase)}/${file.split("/").map(encodeURIComponent).join("/")}${query}`;
 }
-watch(classId, () => void refresh());
-onMounted(() => {
-  void refresh();
-  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(`${protocol}//${location.host}/ws`);
-  socket.addEventListener("message", onMessage);
-});
-onUnmounted(() => socket?.close());
+watch(classId, schedule, { immediate: true });
 </script>
 <template>
   <main class="debug-page">
     <h1>VLM 调试</h1>
-    <button type="button" @click="refresh">刷新</button>
+    <AppButton
+      variant="secondary"
+      :icon="RefreshCw"
+      type="button"
+      @click="refresh"
+      icon-only
+      aria-label="刷新"
+      title="刷新"
+    />
     <p v-if="error" role="alert">{{ error }}</p>
     <article v-for="(entry, index) in feed.entries" :key="index">
       <img v-if="imageUrl(entry)" :src="imageUrl(entry) ?? undefined" alt="VLM 识别图像预览">
@@ -74,7 +68,7 @@ onUnmounted(() => socket?.close());
   overflow: auto;
 }
 article {
-  border-bottom: 1px solid var(--border-color, #ccc);
+  border-bottom: 1px solid var(--border, #ccc);
   padding: 0.75rem 0;
 }
 img {

@@ -77,17 +77,21 @@ class LLMService:
     def set_callback_handler(self, handler):
         self._runtime().set_callback_handler(handler)
 
-    def session_transcript(self, session_id):
-        return self._runtime().session_transcript(session_id)
-
     def cancel(self, session_id):
         return self._runtime().cancel(session_id)
+
+    def configure_telemetry(self, config):
+        self._runtime().configure_telemetry(config)
 
     def close(self):
         self._runtime().close()
 
     def catalog(self):
         return self._plugin.catalog()
+
+    def configure(self, models, roles):
+        self._plugin._call(IpcMethod.CONFIGURE, models=models, roles=roles)
+        return self.catalog()
 
     def discover(self, provider):
         return self._plugin.discover(provider)
@@ -137,17 +141,19 @@ class LLMPlugin(Plugin):
 
     def setup(self, ctx: PluginContext) -> None:
         self._settings = ctx.require("settings")
+        ctx.scheduler.register_pool(self.id, "llm", "LLM", default_limit=8)
         self._telemetry = ctx.service("telemetry")
         runtime = RuntimeClient(
             ctx.data_dir, settings=self._settings, telemetry=self._telemetry
         )
         self._runtime = runtime
+        service = LLMService(self)
         if self._telemetry is not None:
             self._unsubscribe_telemetry = self._telemetry.on_config_change(
-                lambda cfg: runtime.configure_telemetry(cfg.to_runtime_dict()),
+                lambda cfg: service.configure_telemetry(cfg.to_runtime_dict()),
                 owner=self.id,
             )
-        ctx.register_service("llm", LLMService(self))
+        ctx.register_service("llm", service)
 
     def catalog(self) -> dict[str, Any]:
         result = self._call(IpcMethod.CATALOG)
@@ -167,15 +173,17 @@ class LLMPlugin(Plugin):
         )
 
     def set_provider(self, provider: str, **definition: Any) -> dict[str, Any]:
-        models = definition.pop("models", None)
-        if models is not None:
-            catalog = self._call(IpcMethod.CATALOG)
-            current = catalog["definitions"]["models"]["providers"].get(provider, {})
-            updated = {**current, **definition, "models": models}
-            if "base_url" in updated:
-                updated["baseUrl"] = updated.pop("base_url").strip().rstrip("/")
-            return self._call(IpcMethod.PROVIDER_SET, id=provider, definition=updated)
-        return self._call(IpcMethod.PROVIDER_SET, id=provider, **definition)
+        if "base_url" in definition:
+            definition["baseUrl"] = definition.pop("base_url").strip().rstrip("/")
+        if set(definition) <= {"baseUrl", "api", "auth"}:
+            if "baseUrl" in definition:
+                definition["base_url"] = definition.pop("baseUrl")
+            return self._call(IpcMethod.PROVIDER_SET, id=provider, **definition)
+        catalog = self._call(IpcMethod.CATALOG)
+        current = catalog["definitions"]["models"]["providers"].get(provider, {})
+        return self._call(
+            IpcMethod.PROVIDER_SET, id=provider, definition={**current, **definition}
+        )
 
     def remove_provider(self, provider: str) -> dict[str, Any]:
         return self._call(IpcMethod.PROVIDER_REMOVE, provider=provider)
@@ -189,7 +197,11 @@ class LLMPlugin(Plugin):
         return self._call(IpcMethod.ROLE_SET, role=role, selector=selector)
 
     def set_credentials(self, provider: str, key: str) -> dict[str, Any]:
-        return self._call(IpcMethod.CREDENTIALS, provider=provider, key=key)
+        return (
+            self._call(IpcMethod.CREDENTIALS, provider=provider, key=key)
+            if key.strip()
+            else self.delete_credentials(provider)
+        )
 
     def delete_credentials(self, provider: str) -> dict[str, Any]:
         return self._call(IpcMethod.LOGOUT, provider=provider)
@@ -326,7 +338,7 @@ class LLMPlugin(Plugin):
             self._cancel_login()
             return {
                 "ok": False,
-                "message": "无法启动 OpenCode 授权．检查网络后重试．",
+                "message": "无法启动 OpenCode 授权．",
                 "refresh": True,
             }
         return {
@@ -359,12 +371,12 @@ class LLMPlugin(Plugin):
                     return
                 login.cancel.wait(max(1, int(flow.interval)))
             if not login.cancel.is_set():
-                self._login_status = "OpenCode 授权超时．请重新关联．"
+                self._login_status = "OpenCode 授权超时．"
         except (OpenCodeGoError, RuntimeError):
-            self._login_status = "OpenCode 授权失败．请重新关联．"
+            self._login_status = "OpenCode 授权失败．"
         except Exception:
             logger.exception("OpenCode device login failed")
-            self._login_status = "OpenCode 凭据保存失败．请重新关联．"
+            self._login_status = "OpenCode 凭据保存失败．"
         finally:
             with self._login_lock:
                 if self._login is login:

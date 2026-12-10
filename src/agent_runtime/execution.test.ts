@@ -3,7 +3,7 @@ import { ExecutionBlockKind, ExecutionBlockStatus, observeExecution } from "./ex
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 test("streams reasoning and write arguments before execution", () => {
-  let receive: (event: unknown) => void = () => {};
+  let receive: (event: object) => void = () => {};
   const updates: {
     block?: {
       arguments?: { content?: string };
@@ -21,19 +21,20 @@ test("streams reasoning and write arguments before execution", () => {
       receive = callback;
       return () => {};
     },
-  } as unknown as AgentSession;
+  } as AgentSession;
   const stop = observeExecution(
     session,
-    (_name, data) => updates.push(structuredClone(data) as unknown as (typeof updates)[number]),
+    (_name, data) => updates.push(structuredClone(data) as (typeof updates)[number]),
     "writer",
   );
   receive({ type: "message_start", message: { role: "assistant" } });
+  const thinking = "Check the theorem conditions";
   receive({
     type: "message_update",
     assistantMessageEvent: {
       type: "thinking_delta",
       contentIndex: 0,
-      partial: { content: [{ type: "thinking", thinking: "Check the theorem conditions" }] },
+      partial: { content: [{ type: "thinking", thinking }] },
     },
   });
   const part = {
@@ -61,7 +62,7 @@ test("streams reasoning and write arguments before execution", () => {
       partial: { content: [null, part] },
     },
   });
-  expect(updates.at(-1)?.block?.arguments?.content).toContain("Full paragraph");
+  expect(updates.at(-1)?.block?.arguments?.content).toBe(part.arguments.content);
   receive({
     type: "tool_execution_start",
     toolCallId: "write-1",
@@ -79,12 +80,12 @@ test("streams reasoning and write arguments before execution", () => {
   expect(updates.at(-1)?.metrics.context_tokens).toBe(32000);
   expect(
     updates.find((update) => update.block?.kind === ExecutionBlockKind.THINKING)?.block?.text,
-  ).toContain("theorem");
+  ).toBe(thinking);
   stop();
 });
 
 test("run block IDs remain distinct and interrupted blocks finish", () => {
-  let receive: (event: unknown) => void = () => {};
+  let receive: (event: object) => void = () => {};
   const updates: {
     block?: { id: string; kind: ExecutionBlockKind; status: ExecutionBlockStatus; text?: string };
   }[] = [];
@@ -94,11 +95,11 @@ test("run block IDs remain distinct and interrupted blocks finish", () => {
       receive = callback;
       return () => {};
     },
-  } as unknown as AgentSession;
+  } as AgentSession;
   const start = () =>
     observeExecution(
       session,
-      (_name, data) => updates.push(structuredClone(data) as unknown as (typeof updates)[number]),
+      (_name, data) => updates.push(structuredClone(data) as (typeof updates)[number]),
       "writer",
     );
   const turn = () => {
@@ -142,7 +143,7 @@ test("run block IDs remain distinct and interrupted blocks finish", () => {
 });
 
 test("final output IDs exclude preceding assistant messages", () => {
-  let receive: (event: unknown) => void = () => {};
+  let receive: (event: object) => void = () => {};
   const updates: { block?: { id: string; kind: ExecutionBlockKind } }[] = [];
   const session = {
     getContextUsage: () => undefined,
@@ -150,10 +151,10 @@ test("final output IDs exclude preceding assistant messages", () => {
       receive = callback;
       return () => {};
     },
-  } as unknown as AgentSession;
+  } as AgentSession;
   const stop = observeExecution(
     session,
-    (_name, data) => updates.push(structuredClone(data) as unknown as (typeof updates)[number]),
+    (_name, data) => updates.push(structuredClone(data) as (typeof updates)[number]),
     "reviewer",
   );
   const message = (parts: { type: string; text?: string; thinking?: string }[]) => {

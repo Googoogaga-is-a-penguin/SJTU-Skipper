@@ -1,4 +1,4 @@
-"""Runtime wiring: event bus, streams, UI, services and plugin DAG."""
+"""Connect the event bus, scheduler, services, and plugin dependency graph."""
 
 from __future__ import annotations
 
@@ -56,9 +56,6 @@ class LLMProxy:
     def cancel(self, session_id: str):
         return self._service().cancel(session_id)
 
-    def session_transcript(self, session_id: str) -> Path | None:
-        return self._service().session_transcript(session_id)
-
     def set_callback_handler(
         self, handler: Callable[[dict[str, Any]], Any] | None
     ) -> None:
@@ -112,6 +109,12 @@ class Runtime:
             self.clock.start()
             try:
                 order = self.plugins.load()
+                from .scheduler import PoolDefinition
+
+                for pool in self.scheduler.list_pools():
+                    self.scheduler._on_pool_registered(
+                        PoolDefinition.model_validate(pool)
+                    )
                 self.scheduler.start()
             except Exception:
                 self.scheduler.stop()
@@ -199,7 +202,47 @@ def build_runtime(
     def on_state_change(snapshot: Any) -> None:
         bus.emit("scheduler.updated", state=snapshot.model_dump())
 
-    scheduler = SchedulerEngine(config.data_dir, on_state_change=on_state_change)
+    scheduler = SchedulerEngine(
+        config.data_dir,
+        on_state_change=on_state_change,
+        on_error=lambda message: bus.emit("toast", level="error", message=message),
+    )
+
+    def register_pool_setting(definition):
+        from .settings_spec import SettingsSpec, SettingType
+
+        settings = services.get("settings")
+        if settings is None:
+            return
+        key = f"pool.{definition.id}"
+        settings.register(
+            SettingsSpec(
+                key=key,
+                label=definition.title,
+                type=SettingType.INT,
+                default=definition.default_limit,
+                group="任务配额",
+            ),
+            plugin_id=definition.owner,
+        )
+        scheduler.set_pool_limit(definition.id, int(settings.get(key)))
+
+    scheduler._on_pool_registered = register_pool_setting
+
+    def unregister_pool_setting(pool_id):
+        settings = services.get("settings")
+        if settings is not None:
+            settings.unregister(f"pool.{pool_id}")
+
+    scheduler._on_pool_unregistered = unregister_pool_setting
+
+    def update_pool(event):
+        key = event.get("key", "")
+        if key.startswith("pool."):
+            scheduler.set_pool_limit(key.removeprefix("pool."), int(event.get("new")))
+        bus.emit("settings.updated")
+
+    bus.on("settings.changed", update_pool, plugin_id="runtime")
 
     def context_factory(plugin_id: str) -> PluginContext:
         return PluginContext(
@@ -230,6 +273,7 @@ def build_runtime(
         plugins=manager,
         scheduler=scheduler,
     )
+    scheduler.runtime = runtime
     if plugins:
         manager.register_all(plugins)
     for spec in config.plugins:

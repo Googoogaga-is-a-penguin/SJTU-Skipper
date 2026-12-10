@@ -57,15 +57,19 @@ class GroupChannel:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._channels: dict[str, BoundedChannel[Any]] = {}
+        self._closed = False
 
     def channel(self, name: str, maxsize: int = 32) -> BoundedChannel[Any]:
         with self._lock:
             if name not in self._channels:
                 self._channels[name] = BoundedChannel(maxsize)
+                if self._closed:
+                    self._channels[name].close()
             return self._channels[name]
 
     def close_all(self) -> None:
         with self._lock:
+            self._closed = True
             channels = tuple(self._channels.values())
         for channel in channels:
             channel.close()

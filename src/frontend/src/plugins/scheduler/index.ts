@@ -1,17 +1,26 @@
+import { ListTodo } from "@lucide/vue";
+import { appStore } from "../../stores/app";
 import type { FrontendPlugin } from "../../core/pluginRegistry";
 import QueuePage from "./QueuePage.vue";
 
 const plugin: FrontendPlugin = {
   id: "scheduler",
   setup(context) {
-    context.registerTab({
+    context.registerCommand({
+      id: "scheduler.queue",
+      title: "打开任务队列",
+      icon: ListTodo,
+      description: "查看课次处理任务的状态和执行进度．",
+      run: () =>
+        appStore.openPage({ id: "scheduler", title: "任务队列", kind: "scheduler", props: {} }),
+    });
+    context.registerPage({
       id: "scheduler",
       title: "任务队列",
-      side: "right",
-      order: 10,
+      icon: ListTodo,
       component: QueuePage,
+      menu: "view",
     });
-    context.registerCommand({ id: "scheduler.queue", title: "打开任务队列", run: () => undefined });
   },
 };
 

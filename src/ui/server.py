@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,14 +22,20 @@ from core.runtime import Runtime
 from core.services import ServiceNotFound
 
 from .schemas import (
+    AgentLogResponse,
     AgentMessageRequest,
     AskRequest,
     BootstrapResponse,
+    ClassDocumentsResponse,
     CollapseRequest,
+    CourseTreeResponse,
+    DocumentContentResponse,
     LearningUpsertRequest,
     LlmCatalogResponse,
+    LlmConfigurationRequest,
     LlmCredentialsRequest,
     LlmDiscoverResponse,
+    LlmLoginRequest,
     LlmLoginResponse,
     LlmModelsRequest,
     LlmProviderRequest,
@@ -42,6 +50,8 @@ from .schemas import (
     SettingsResponse,
     SettingsUpdateRequest,
     StartClassRequest,
+    SttFeedResponse,
+    VlmFeedResponse,
 )
 
 logger = logging.getLogger("lecture_agent.server")
@@ -101,6 +111,8 @@ def _stop_runtime(runtime: Runtime, timeout: float = SHUTDOWN_TIMEOUT) -> None:
 def _json(value: Any) -> Any:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
+    if is_dataclass(value):
+        return _json(asdict(value))
     if isinstance(value, dict):
         return {str(k): _json(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -136,11 +148,10 @@ def _service(runtime: Runtime, name: str) -> Any:
 def create_app(runtime: Runtime) -> FastAPI:
     clients: set[WebSocket] = set()
     lock = threading.Lock()
+    event_loop: asyncio.AbstractEventLoop | None = None
 
     def publish(payload: dict[str, Any]) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+        if event_loop is None:
             return
 
         async def send() -> None:
@@ -153,10 +164,12 @@ def create_app(runtime: Runtime) -> FastAPI:
                     with lock:
                         clients.discard(ws)
 
-        loop.create_task(send())
+        asyncio.run_coroutine_threadsafe(send(), event_loop)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        nonlocal event_loop
+        event_loop = asyncio.get_running_loop()
         owns = not runtime.started
         app.state.media_client = httpx2.AsyncClient(
             follow_redirects=True,
@@ -179,7 +192,14 @@ def create_app(runtime: Runtime) -> FastAPI:
                 runtime.bus.on(
                     topic,
                     lambda event, t=event_type: publish(
-                        {"type": t, "payload": event or {}}
+                        {
+                            "type": t,
+                            "payload": _json(
+                                event.get("state")
+                                if t == "scheduler.updated"
+                                else dict(event.payload)
+                            ),
+                        }
                     ),
                     plugin_id="server",
                 )
@@ -196,6 +216,7 @@ def create_app(runtime: Runtime) -> FastAPI:
             await client.aclose()
             if owns:
                 _stop_runtime(runtime)
+            event_loop = None
 
     app = FastAPI(title="Lecture Agent", version="0.2.0", lifespan=lifespan)
     if STATIC_DIR.exists():
@@ -209,21 +230,14 @@ def create_app(runtime: Runtime) -> FastAPI:
     def bootstrap() -> Any:
         settings = runtime.services.get("settings")
         inp = runtime.services.get("input")
-        tree_data = _call(inp, "get_tree") if inp and hasattr(inp, "get_tree") else {}
-        classes = (
-            tree_data.get("classes", [])
-            if isinstance(tree_data, dict)
-            else list(tree_data or [])
-        )
+        classes = _call(inp, "get_classes") if inp else []
         return {
             "plugins": list(runtime.plugins.loaded),
             "commands": [],
             "pools": runtime.scheduler.list_pools(),
             "classes": classes,
             "scheduler": _json(runtime.scheduler.snapshot()),
-            "settings": _call(settings, "values")
-            if settings and hasattr(settings, "values")
-            else {},
+            "settings": _call(settings, "all", public=True) if settings else {},
         }
 
     @app.get("/api/scheduler/state", response_model=SchedulerState)
@@ -232,32 +246,75 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.post("/api/scheduler/phases/reorder", response_model=SchedulerState)
     def reorder(req: ReorderPhasesRequest) -> Any:
-        return _json(runtime.scheduler.reorder_phases(req.order))
+        return _json(_call(runtime.scheduler, "reorder_phases", req.order))
 
     @app.post("/api/scheduler/phases/{class_id}/{phase}/cancel")
     def cancel_phase(class_id: str, phase: str) -> Any:
-        return _json(runtime.scheduler.cancel_phase(class_id, phase))
+        return _json(_call(runtime.scheduler, "cancel_phase", class_id, phase))
 
     @app.delete("/api/scheduler/classes/{class_id}/phases/{phase}/output")
     def clear_output(class_id: str, phase: str) -> dict[str, bool]:
+        _safe_component(class_id)
+        _safe_component(phase)
         try:
             runtime.scheduler.clear_phase_output(class_id, phase)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True}
 
-    @app.get("/api/input/tree")
+    @app.get(
+        "/api/input/tree",
+        response_model=CourseTreeResponse,
+        response_model_exclude_unset=True,
+    )
     def input_tree() -> Any:
         return _json(_call(_service(runtime, "input"), "get_tree"))
 
-    @app.post("/api/input/refresh")
+    @app.post(
+        "/api/input/refresh",
+        response_model=CourseTreeResponse,
+        response_model_exclude_unset=True,
+    )
     def input_refresh() -> Any:
         return _json(_call(_service(runtime, "input"), "refresh_tree"))
 
+    @app.get(
+        "/api/input/courses/{course_id}/classes",
+        response_model=CourseTreeResponse,
+        response_model_exclude_unset=True,
+    )
+    def input_course_classes(course_id: str) -> Any:
+        return _json(_call(_service(runtime, "input"), "get_course_classes", course_id))
+
+    @app.get("/api/input/classes/{class_id}")
+    def input_class(class_id: str, resolve_media: bool = True) -> Any:
+        _safe_component(class_id)
+        return _json(
+            _call(_service(runtime, "input"), "get_class", class_id, resolve_media)
+        )
+
+    @app.get("/api/input/classes/{class_id}/media")
+    def input_local_media(class_id: str, part: int = 0) -> FileResponse:
+        _safe_component(class_id)
+        path = runtime.data_dir / "classes" / class_id / "meta.json"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Class not found")
+        sources = json.loads(path.read_text("utf-8")).get("sources", [])
+        if part < 0 or part >= len(sources):
+            raise HTTPException(status_code=404, detail="Media part not found")
+        source = str(sources[part])
+        if source.startswith(("http://", "https://")):
+            raise HTTPException(status_code=404, detail="No local media file")
+        media = Path(source).expanduser().resolve()
+        if not media.is_file():
+            raise HTTPException(status_code=404, detail="Media file not found")
+        return FileResponse(media)
+
     @app.post("/api/input/classes/{class_id}/start")
     def input_start(class_id: str, req: StartClassRequest) -> Any:
+        _safe_component(class_id)
         return _json(
-            _call(_service(runtime, "input"), "start_class", class_id, req.mode)
+            _call(_service(runtime, "input"), "start_class", class_id, req.auto_note)
         )
 
     @app.post("/api/input/manual")
@@ -266,11 +323,15 @@ def create_app(runtime: Runtime) -> FastAPI:
             _call(_service(runtime, "input"), "create_manual", **req.model_dump())
         )
 
-    @app.get("/api/reader/documents/{class_id}")
+    @app.get(
+        "/api/reader/documents/{class_id}",
+        response_model=ClassDocumentsResponse,
+        response_model_exclude_none=True,
+    )
     def documents(class_id: str) -> Any:
         return _json(_call(_service(runtime, "reader"), "list_documents", class_id))
 
-    @app.get("/api/reader/content")
+    @app.get("/api/reader/content", response_model=DocumentContentResponse)
     def content(
         class_id: str,
         source_kind: str,
@@ -316,11 +377,11 @@ def create_app(runtime: Runtime) -> FastAPI:
     def delete_qa(class_id: str, qa_id: str) -> Any:
         return _json(_call(_service(runtime, "ask"), "delete_qa", class_id, qa_id))
 
-    @app.get("/api/stt/{class_id}")
+    @app.get("/api/stt/{class_id}", response_model=SttFeedResponse)
     def stt_feed(class_id: str) -> Any:
         return _json(_call(_service(runtime, "stt"), "get_feed", class_id))
 
-    @app.get("/api/vlm/{class_id}")
+    @app.get("/api/vlm/{class_id}", response_model=VlmFeedResponse)
     def vlm_feed(class_id: str) -> Any:
         return _json(_call(_service(runtime, "vlm"), "get_feed", class_id))
 
@@ -349,6 +410,16 @@ def create_app(runtime: Runtime) -> FastAPI:
     )
     def llm_catalog() -> Any:
         return _json(_call(_service(runtime, "llm"), "catalog"))
+
+    @app.put(
+        "/api/llm/configuration",
+        response_model=LlmCatalogResponse,
+        response_model_exclude_unset=True,
+    )
+    def llm_configure(req: LlmConfigurationRequest) -> Any:
+        return _json(
+            _call(_service(runtime, "llm"), "configure", req.models, req.roles)
+        )
 
     @app.post(
         "/api/llm/providers",
@@ -404,9 +475,20 @@ def create_app(runtime: Runtime) -> FastAPI:
             )
         )
 
+    @app.delete("/api/llm/credentials/{provider}")
+    def llm_credentials_delete(provider: str) -> Any:
+        return _json(_call(_service(runtime, "llm"), "delete_credentials", provider))
+
     @app.post("/api/llm/opencode/login", response_model=LlmLoginResponse)
-    def llm_login(req: LlmProviderRequest) -> Any:
-        return _json(_call(_service(runtime, "llm"), "opencode_login", req.provider))
+    def llm_login(req: LlmLoginRequest) -> Any:
+        return _json(
+            _call(
+                _service(runtime, "llm"),
+                "opencode_login",
+                req.provider,
+                force=req.force,
+            )
+        )
 
     @app.delete("/api/llm/opencode/login", response_model=LlmLoginResponse)
     def llm_login_cancel() -> Any:
@@ -414,7 +496,18 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.get("/api/learning")
     def learning_get(q: str = "") -> Any:
-        return _json(_call(_service(runtime, "learning"), "search", q))
+        service = _service(runtime, "learning")
+        if q.strip():
+            return _json(_call(service, "search", q))
+        return [
+            {
+                "id": record.id,
+                "topic": record.assessment.topic,
+                "level": record.assessment.level.value,
+                "evidence": record.assessment.evidence,
+            }
+            for record in _call(service, "records")
+        ]
 
     @app.post("/api/learning")
     def learning_put(req: LearningUpsertRequest) -> Any:
@@ -448,8 +541,15 @@ def create_app(runtime: Runtime) -> FastAPI:
     def preferences_delete(pref_id: str) -> Any:
         return _json(_call(_service(runtime, "preference"), "delete", pref_id))
 
-    @app.get("/api/agent/logs/{class_id}/{phase}/{step_id}")
+    @app.get(
+        "/api/agent/logs/{class_id}/{phase}/{step_id}",
+        response_model=AgentLogResponse,
+        response_model_exclude_none=True,
+    )
     def agent_logs(class_id: str, phase: str, step_id: str) -> Any:
+        _safe_component(class_id)
+        _safe_component(phase)
+        _safe_component(step_id)
         return _json(
             _call(_service(runtime, "agent"), "get_log", class_id, phase, step_id)
         )
@@ -458,6 +558,9 @@ def create_app(runtime: Runtime) -> FastAPI:
     def agent_message(
         class_id: str, phase: str, step_id: str, req: AgentMessageRequest
     ) -> Any:
+        _safe_component(class_id)
+        _safe_component(phase)
+        _safe_component(step_id)
         return _json(
             _call(
                 _service(runtime, "agent"),
@@ -515,13 +618,14 @@ def create_app(runtime: Runtime) -> FastAPI:
             raise HTTPException(status_code=404, detail="file not found")
         root = (runtime.data_dir / "classes" / class_id / "phases" / phase).resolve()
         path = (root / subpath).resolve()
+        if step_id:
+            data = runtime.scheduler.read_draft(class_id, phase, step_id, subpath)
+            if data is None:
+                raise HTTPException(status_code=404, detail="draft not found")
+            return StreamingResponse(
+                iter([data]), media_type="application/octet-stream"
+            )
         if not str(path).startswith(str(root) + "/") or not path.is_file():
-            if step_id:
-                data = runtime.scheduler.read_draft(class_id, phase, step_id, subpath)
-                if data is not None:
-                    return StreamingResponse(
-                        iter([data]), media_type="application/octet-stream"
-                    )
             raise HTTPException(status_code=404, detail="file not found")
         return FileResponse(path)
 

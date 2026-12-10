@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { copyFile, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { compileScript, compileStyle, compileTemplate, parse } from "@vue/compiler-sfc";
 import type { BunPlugin } from "bun";
@@ -81,3 +81,7 @@ if (!result.success) {
   process.exit(1);
 }
 await Bun.write(resolve(outdir, "index.html"), Bun.file(resolve(import.meta.dir, "index.html")));
+await copyFile(
+  resolve(root, "node_modules/hls.js/dist/hls.worker.js"),
+  resolve(outdir, "hls.worker.js"),
+);

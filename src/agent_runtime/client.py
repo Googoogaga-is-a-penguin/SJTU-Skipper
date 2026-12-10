@@ -45,13 +45,13 @@ class RuntimeClient:
             },
         }
         self._role_owners: dict[str, str] = {}
-        self._saved_role_selectors: dict[str, Any] | None = None
+        self._saved_role_selectors: dict[str, str] | None = None
         self._deferred_role_selectors: dict[str, str] = {}
         self._registry_persistence = False
         self._roles_ready = threading.Event()
         self._roles_ready.set()
 
-    def _load_role_selectors(self) -> dict[str, Any]:
+    def _load_role_selectors(self) -> dict[str, str]:
         if self._saved_role_selectors is None:
             settings = self._settings or self._settings_store()
             self._saved_role_selectors = dict(settings.get("llm.roles") or {})
@@ -83,9 +83,9 @@ class RuntimeClient:
             return pattern[3:], suffix
         return None, suffix
 
-    def _default_selector(self, saved: dict[str, Any]) -> str:
+    def _default_selector(self, saved: dict[str, str]) -> str:
         def expand(role: str, seen: set[str]) -> str:
-            if role in seen or not isinstance(saved.get(role), str):
+            if role in seen or role not in saved:
                 raise ValueError("Default role has no model selector")
             patterns = []
             for pattern in saved[role].split(","):
@@ -113,15 +113,14 @@ class RuntimeClient:
 
         return expand("default", set())
 
-    def _role_selectors(self) -> dict[str, Any]:
+    def _role_selectors(self) -> dict[str, str]:
         saved = self._load_role_selectors()
         selectors = {role: saved.get(role, "@default") for role in self._roles}
         self._deferred_role_selectors = {}
         deferred = {
             role
             for role, selector in selectors.items()
-            if isinstance(selector, str)
-            and any(
+            if any(
                 target is not None and target not in self._roles
                 for part in selector.split(",")
                 for target, _ in (self._selector_alias(part),)
@@ -131,8 +130,7 @@ class RuntimeClient:
             dependent = {
                 role
                 for role, selector in selectors.items()
-                if isinstance(selector, str)
-                and any(
+                if any(
                     self._selector_alias(part)[0] in deferred
                     for part in selector.split(",")
                 )
@@ -182,15 +180,10 @@ class RuntimeClient:
         self, owner: str, role: str, title: str, *, input: tuple[str, ...] = ("text",)
     ) -> None:
         for name, value in (("owner", owner), ("role", role), ("title", title)):
-            if (
-                not isinstance(value, str)
-                or not value.strip()
-                or value != value.strip()
-            ):
+            if not value.strip() or value != value.strip():
                 raise ValueError(f"Role {name} must be a nonempty trimmed string")
         if (
-            not isinstance(input, tuple)
-            or not input
+            not input
             or any(value not in ("text", "image") for value in input)
             or len(set(input)) != len(input)
         ):
@@ -229,8 +222,7 @@ class RuntimeClient:
                     dependent = {
                         role
                         for role, selector in saved.items()
-                        if isinstance(selector, str)
-                        and any(
+                        if any(
                             self._selector_alias(part)[0] in affected
                             for part in selector.split(",")
                         )
@@ -465,8 +457,6 @@ class RuntimeClient:
         self._roles_ready.set()
 
     def stream(self, method: IpcMethod, *, on_sent=None, **params):
-        if not isinstance(method, IpcMethod):
-            raise TypeError("Runtime method must be an IpcMethod")
         with self._lock:
             if method in (IpcMethod.CANCEL, IpcMethod.CLOSE_SESSION, IpcMethod.MESSAGE):
                 if (
@@ -520,13 +510,6 @@ class RuntimeClient:
 
     def cancel(self, session_id: str):
         return self.call(IpcMethod.CANCEL, session_id=session_id)
-
-    def session_transcript(self, session_id: str) -> Path | None:
-        """Return the transcript path if the runtime can reopen the session."""
-
-        result = self.call(IpcMethod.SESSION_TRANSCRIPT, session_id=session_id)
-        path = result["path"]
-        return Path(path) if path is not None else None
 
     def close(self):
         with self._lock:

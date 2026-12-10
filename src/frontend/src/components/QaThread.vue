@@ -1,113 +1,106 @@
 <script setup lang="ts">
+import { ChevronDown, ChevronUp, Trash2 } from "@lucide/vue";
+import AppButton from "./AppButton.vue";
 import { computed, ref } from "vue";
 import MarkdownView from "./MarkdownView.vue";
+import { requestJson } from "../api/client";
 
-type Qa = {
-  id: string;
-  parent_qa_id?: string | null;
-  anchor_quote?: string;
-  question?: string;
-  answer?: string;
-  intensity?: string;
-  status?: string;
-  collapsed?: boolean;
-  activity?: Record<string, unknown>;
-};
+type Qa = import("../api/schemas").QaItem;
 const props = defineProps<{
   items: Qa[];
   path: string;
   classId: string;
   parentId?: string | null;
   depth?: number;
+  itemId?: string;
 }>();
 const emit = defineEmits<{ refresh: [] }>();
 const children = computed(() =>
-  props.items.filter((item) => (item.parent_qa_id ?? null) === (props.parentId ?? null)),
+  props.items.filter(
+    (item) =>
+      (item.parent_qa_id ?? null) === (props.parentId ?? null) &&
+      (!props.itemId || item.id === props.itemId),
+  ),
 );
 const busy = ref<string | null>(null);
+const statusLabels: Record<string, string> = {
+  pending: "正在回答",
+  done: "已回答",
+  error: "回答失败",
+};
+const error = ref("");
 
 async function action(id: string, type: "collapse" | "delete", collapsed?: boolean): Promise<void> {
   busy.value = id;
   try {
     const url = `/api/ask/${encodeURIComponent(props.classId)}/${encodeURIComponent(id)}`;
-    const response = await fetch(
+    await requestJson(
+      type === "delete" ? "DELETE" : "POST",
       type === "delete" ? url : `${url}/collapse`,
-      type === "delete"
-        ? { method: "DELETE" }
-        : {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ collapsed }),
-          },
+      type === "delete" ? undefined : { collapsed },
     );
-    if (!response.ok) throw new Error(await response.text());
     emit("refresh");
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
     busy.value = null;
   }
-}
-
-function selectedText(event: MouseEvent): string {
-  const selection = window.getSelection()?.toString().trim() ?? "";
-  const target = event.target;
-  return target instanceof Node &&
-    event.currentTarget instanceof HTMLElement &&
-    event.currentTarget.contains(target)
-    ? selection
-    : "";
-}
-
-async function followUp(event: MouseEvent, item: Qa): Promise<void> {
-  const selection = selectedText(event);
-  if (!selection || !item.id) return;
-  const question = window.prompt("针对选中的回答内容提问：")?.trim();
-  if (!question) return;
-  const response = await fetch(`/api/ask/${encodeURIComponent(props.classId)}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      question,
-      parent_qa_id: item.id,
-      target_path: props.path,
-      anchor_quote: selection,
-      intensity: "instant",
-    }),
-  });
-  if (!response.ok) throw new Error(await response.text());
-  emit("refresh");
 }
 </script>
 
 <template>
   <div class="qa-list" :style="{ '--qa-depth': depth ?? 0 }">
-    <article
-      v-for="item in children"
-      :key="item.id"
-      class="qa-card"
-      @mouseup="followUp($event, item)"
-    >
+    <p v-if="error" role="alert">{{ error }}</p>
+    <article v-for="item in children" :key="item.id" class="qa-card" :data-qa-id="item.id">
       <header>
-        <strong>提问 · {{ item.intensity === "research" ? "深度" : "快速" }}</strong
-        ><span>{{ item.status }}</span>
-        <button
+        <strong>{{ item.intensity === "research" ? "深度提问" : "快速提问" }}</strong
+        ><span>{{ statusLabels[item.status ?? ""] ?? item.status }}</span>
+        <AppButton
+          variant="text"
           type="button"
           :disabled="busy === item.id"
+          :icon="item.collapsed ? ChevronDown : ChevronUp"
+          icon-only
+          :aria-label="item.collapsed ? '展开回答' : '收起回答'"
+          :title="item.collapsed ? '展开回答' : '收起回答'"
           @click.stop="action(item.id, 'collapse', !item.collapsed)"
+        > </AppButton>
+        <AppButton
+          variant="text"
+          type="button"
+          :disabled="busy === item.id"
+          :icon="Trash2"
+          @click.stop="action(item.id, 'delete')"
         >
-          {{ item.collapsed ? "展开" : "折叠" }}
-        </button>
-        <button type="button" :disabled="busy === item.id" @click.stop="action(item.id, 'delete')">
           删除
-        </button>
+        </AppButton>
       </header>
       <blockquote v-if="item.anchor_quote">{{ item.anchor_quote }}</blockquote>
       <p class="question">{{ item.question }}</p>
-      <MarkdownView v-if="!item.collapsed && item.answer" :source="item.answer" />
+      <MarkdownView
+        v-if="!item.collapsed && item.answer"
+        :source="item.answer"
+        :anchors="items.filter((child) => child.parent_qa_id === item.id)"
+        :heading-prefix="`qa-${item.id}`"
+      >
+        <template #anchor="{ id }">
+          <QaThread
+            :items="items"
+            :path="path"
+            :class-id="classId"
+            :parent-id="item.id"
+            :item-id="id"
+            :depth="(depth ?? 0) + 1"
+            @refresh="emit('refresh')"
+          />
+        </template>
+      </MarkdownView>
       <p v-else-if="!item.collapsed && item.status === 'pending'">正在回答…</p>
       <p v-if="!item.collapsed && item.activity" class="activity">
         {{ String(item.activity.message ?? "") }}
       </p>
       <QaThread
+        v-if="!item.collapsed && !item.answer"
         :items="items"
         :path="path"
         :class-id="classId"
@@ -154,5 +147,8 @@ blockquote {
 }
 .activity {
   opacity: 0.75;
+}
+[role="alert"] {
+  color: var(--error);
 }
 </style>

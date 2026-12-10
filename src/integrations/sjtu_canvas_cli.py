@@ -23,8 +23,6 @@ from typing import Any
 
 from .sjtu_canvas import InputError, SJTUCatalog
 
-DEFAULT_OUTPUT = "~/sjtu-canvas"
-
 
 def _fmt_size(size: object) -> str:
     try:
@@ -68,7 +66,7 @@ def _course_label(course: dict[str, Any]) -> str:
     code = course.get("course_code") or ""
     term = course.get("term") or ""
     teacher = course.get("teacher") or ""
-    details = " · ".join(part for part in (code, term, teacher) if part)
+    details = "，".join(part for part in (code, term, teacher) if part)
     return f"[{course['id']}] {course['name']}" + (f" ({details})" if details else "")
 
 
@@ -137,7 +135,7 @@ def _output_root(args: argparse.Namespace) -> Path:
     env_dir = os.getenv("CANVAS_DATA_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    return Path(DEFAULT_OUTPUT).expanduser()
+    return Path("~/sjtu-canvas").expanduser()
 
 
 def _cmd_whoami(catalog: SJTUCatalog, args: argparse.Namespace) -> None:

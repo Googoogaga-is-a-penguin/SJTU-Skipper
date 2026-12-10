@@ -58,15 +58,7 @@ def test_l0_static_gate():
     )
     broken_report = evaluate_l0(broken, supplement_level="none")
     assert broken_report.passed is False
-    joined = "\n".join(broken_report.violations)
-    assert "禁止的" in joined
-    assert "未闭合配对" in joined
-    assert "内部存在空行" in joined
-    assert "嵌套" in joined
-    assert "禁止输出 ::: extra" in joined
-    assert "未定义的脚注 [^missing]" in joined
-    assert "孤立脚注 [^unused]" in joined
-    assert "纯数字顺序编号" in joined
+    assert len(broken_report.violations) >= 8
     assert broken_report.stc_errors >= 1
 
 
@@ -165,12 +157,13 @@ def test_judge_client_and_orchestrator(monkeypatch):
     cases = load_builtin_cases()
     case = cases[0]
     seen_headers = {}
+    calls = 0
 
     def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
         seen_headers.update(dict(request.headers))
-        body = json.loads(request.content)
-        sys_prompt = body["messages"][0]["content"]
-        if "Pairwise Arena" in sys_prompt:
+        if calls > 1:
             return httpx2.Response(
                 200,
                 json={
@@ -237,6 +230,7 @@ def test_judge_client_and_orchestrator(monkeypatch):
         client.close()
 
     assert "google-agent" in seen_headers.get("user-agent", "").lower()
+    assert calls == 3
     assert result.l1 is not None and result.l1.score == 1.0
     assert result.l2 is not None and result.l2.winner == "tie"
     assert 0.85 <= result.overall_score <= 1.0

@@ -1,26 +1,68 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { Save } from "@lucide/vue";
+import { computed, onMounted, reactive, ref, shallowRef } from "vue";
 import { requestJson } from "../../api/client";
-import type { SettingDefinition, SettingsGroup, SettingsResponse } from "../../api/schemas";
+import type {
+  JsonObject,
+  JsonPrimitive,
+  JsonValue,
+  SettingDefinition,
+  SettingsGroup,
+  SettingsResponse,
+} from "../../api/schemas";
+import { settingsSections } from "../../core/pluginRegistry";
+import AppButton from "../../components/AppButton.vue";
+import AppPanel from "../../components/AppPanel.vue";
+import AppSelect from "../../components/AppSelect.vue";
+import AppFormField from "../../components/AppFormField.vue";
 
-const schema = ref<SettingsGroup[]>([]);
-const values = reactive<Record<string, unknown>>({});
+const schema = shallowRef<SettingsGroup[]>([]);
+const values = reactive<JsonObject>({});
 const busy = ref(false);
 const error = ref("");
+const selectedCategory = ref("");
 const groups = computed(() =>
   schema.value
     .map((group) => ({
       name: group.name,
-      items: group.items.filter((item) => !item.hidden && isVisible(item)),
+      items: group.items.filter(
+        (item) => !item.hidden && item.type !== "action" && isVisible(item),
+      ),
     }))
     .filter((group) => group.items.length > 0),
 );
+const categories = computed(() =>
+  [
+    ...groups.value.map((group) => ({ id: `group:${group.name}`, title: group.name })),
+    ...settingsSections.map((section) => ({ id: `section:${section.id}`, title: section.title })),
+  ].sort((left, right) => (left.title < right.title ? -1 : left.title > right.title ? 1 : 0)),
+);
+const activeCategory = computed(() =>
+  categories.value.some((category) => category.id === selectedCategory.value)
+    ? selectedCategory.value
+    : categories.value[0]?.id,
+);
+const activeGroup = computed(() =>
+  groups.value.find((group) => `group:${group.name}` === activeCategory.value),
+);
+const activeSection = computed(() =>
+  settingsSections.find((section) => `section:${section.id}` === activeCategory.value),
+);
+const activeGroupSections = computed(() => {
+  const sections = new Map<string, SettingDefinition[]>();
+  for (const item of activeGroup.value?.items ?? []) {
+    const items = sections.get(item.section);
+    if (items) items.push(item);
+    else sections.set(item.section, [item]);
+  }
+  return Array.from(sections, ([name, items]) => ({ name, items }));
+});
 function isVisible(item: SettingDefinition): boolean {
   const condition = item.visible_when;
   if (!condition) return true;
-  return condition.values.includes(values[condition.key]);
+  return condition.values.includes(values[condition.key] ?? null);
 }
-function hasValue(value: unknown): boolean {
+function hasValue(value: JsonValue | undefined): boolean {
   return value !== null && value !== undefined;
 }
 function applySettings(response: SettingsResponse): void {
@@ -28,7 +70,10 @@ function applySettings(response: SettingsResponse): void {
   for (const key of Object.keys(values)) delete values[key];
   Object.assign(values, response.values);
   for (const group of response.groups)
-    for (const item of group.items) if (!(item.key in values)) values[item.key] = item.default;
+    for (const item of group.items) {
+      if (!(item.key in values)) values[item.key] = item.default;
+      if (item.type === "json") values[item.key] = JSON.stringify(values[item.key], null, 2);
+    }
 }
 async function load(): Promise<void> {
   applySettings(await requestJson<SettingsResponse>("GET", "/api/settings"));
@@ -37,9 +82,18 @@ async function save(): Promise<void> {
   busy.value = true;
   error.value = "";
   try {
-    applySettings(
-      await requestJson<SettingsResponse>("PUT", "/api/settings", { values: { ...values } }),
-    );
+    const payload = { ...values };
+    for (const group of schema.value)
+      for (const item of group.items) {
+        if (item.readonly || item.type === "action") {
+          delete payload[item.key];
+          continue;
+        }
+        if (item.type === "json")
+          payload[item.key] = JSON.parse(payload[item.key] as string) as JsonValue;
+        if (item.nullable && payload[item.key] === "") payload[item.key] = null;
+      }
+    applySettings(await requestJson<SettingsResponse>("PUT", "/api/settings", { values: payload }));
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
@@ -47,7 +101,7 @@ async function save(): Promise<void> {
   }
 }
 onMounted(() => {
-  void load().catch((cause: unknown) => {
+  void load().catch((cause: Error) => {
     error.value = cause instanceof Error ? cause.message : String(cause);
   });
 });
@@ -57,60 +111,105 @@ onMounted(() => {
   <main class="settings-page">
     <header>
       <h1>设置</h1>
-      <button type="button" :disabled="busy" @click="save">保存设置</button>
+      <AppButton :icon="Save" variant="primary" type="button" :disabled="busy" @click="save"
+        >保存设置</AppButton
+      >
     </header>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <section v-for="{ name, items } in groups" :key="name" class="group">
-      <h2>{{ name }}</h2>
-      <label v-for="item in items" :key="item.key" class="field">
-        <span class="label"
-          >{{ item.label }}<small v-if="item.description">{{ item.description }}</small></span
+    <div class="settings-layout">
+      <nav class="settings-categories" aria-label="设置类别">
+        <button
+          v-for="category in categories"
+          :key="category.id"
+          type="button"
+          :data-category="category.id"
+          :aria-current="category.id === activeCategory ? 'page' : undefined"
+          @click="selectedCategory = category.id"
         >
-        <input
-          v-if="item.type === 'bool'"
-          v-model="values[item.key]"
-          type="checkbox"
-          :disabled="item.readonly"
+          {{ category.title }}
+        </button>
+      </nav>
+      <div class="settings-content">
+        <AppPanel
+          v-if="activeGroup"
+          :key="activeGroup.name"
+          class="group"
+          :title="activeGroup.name"
         >
-        <select
-          v-else-if="item.type === 'select'"
-          v-model="values[item.key]"
-          :disabled="item.readonly"
-        >
-          <option v-for="option in item.options" :key="String(option.value)" :value="option.value">
-            {{ option.label }}
-          </option>
-        </select>
-        <textarea
-          v-else-if="item.type === 'text' || item.type === 'json'"
-          v-model="values[item.key]"
-          :placeholder="item.placeholder"
-          :readonly="item.readonly"
-        />
-        <input
-          v-else
-          v-model="values[item.key]"
-          :type="
-            item.secret
-              ? 'password'
-              : item.type === 'int' || item.type === 'float'
-                ? 'number'
-                : 'text'
-          "
-          :step="item.type === 'float' ? 'any' : undefined"
-          :placeholder="item.placeholder"
-          :readonly="item.readonly"
-        >
-        <small v-if="item.nullable && !hasValue(values[item.key])" class="nullable">未设置</small>
-      </label>
-    </section>
+          <section
+            v-for="section in activeGroupSections"
+            :key="section.name"
+            class="settings-section"
+            :data-settings-section="section.name"
+          >
+            <h3 v-if="section.name">{{ section.name }}</h3>
+            <AppFormField
+              v-for="item in section.items"
+              :key="item.key"
+              :id="`setting-${item.key}`"
+              :label="item.label"
+              :description="item.description"
+              :checkbox="item.type === 'bool'"
+              :compact="item.type === 'int' || item.type === 'float'"
+            >
+              <input
+                v-if="item.type === 'bool'"
+                v-model="values[item.key]"
+                :id="`setting-${item.key}`"
+                type="checkbox"
+                :aria-describedby="item.description ? `setting-${item.key}-hint` : undefined"
+                :disabled="item.readonly"
+              >
+              <AppSelect
+                v-else-if="item.type === 'select'"
+                :id="`setting-${item.key}`"
+                :aria-describedby="item.description ? `setting-${item.key}-hint` : undefined"
+                :model-value="values[item.key] as JsonPrimitive"
+                @update:model-value="values[item.key] = $event"
+                :options="item.options"
+                :disabled="item.readonly"
+                :aria-label="item.label"
+              />
+              <textarea
+                v-else-if="item.type === 'text' || item.type === 'json'"
+                :id="`setting-${item.key}`"
+                :aria-describedby="item.description ? `setting-${item.key}-hint` : undefined"
+                :value="String(values[item.key] ?? '')"
+                @input="values[item.key] = ($event.target as HTMLTextAreaElement).value"
+                :placeholder="item.placeholder"
+                :readonly="item.readonly"
+              />
+              <input
+                v-else
+                v-model="values[item.key]"
+                :id="`setting-${item.key}`"
+                :aria-describedby="item.description ? `setting-${item.key}-hint` : undefined"
+                :type="item.type === 'int' || item.type === 'float' ? 'number' : 'text'"
+                :step="item.type === 'float' ? 'any' : undefined"
+                :placeholder="item.placeholder"
+                :readonly="item.readonly"
+              >
+              <template #status>
+                <small v-if="item.nullable && !hasValue(values[item.key])" class="nullable"
+                  >未设置</small
+                >
+              </template>
+            </AppFormField>
+          </section>
+        </AppPanel>
+        <KeepAlive>
+          <component v-if="activeSection" :is="activeSection.component" :key="activeSection.id" />
+        </KeepAlive>
+      </div>
+    </div>
   </main>
 </template>
 
 <style scoped>
 .settings-page {
   padding: 1.25rem;
-  color: var(--color-text);
+  color: var(--fg);
+  min-width: 0;
 }
 header {
   display: flex;
@@ -118,36 +217,55 @@ header {
   justify-content: space-between;
 }
 h1 {
+  margin: 0;
   font-size: 1.35rem;
 }
-.group {
-  margin: 1.5rem 0;
-  padding: 1rem;
-  border: 1px solid var(--color-border);
-  border-radius: 0.5rem;
-}
-h2 {
-  margin-top: 0;
-  font-size: 1.05rem;
-}
-.field {
+.settings-layout {
   display: grid;
-  grid-template-columns: minmax(12rem, 1fr) minmax(14rem, 2fr);
-  gap: 0.75rem;
+  grid-template-columns: 168px minmax(0, 1fr);
   align-items: start;
-  padding: 0.65rem 0;
+  gap: 20px;
+  margin-top: 20px;
 }
-.label {
+.settings-categories {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.settings-categories button {
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+}
+.settings-categories button:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.settings-categories button[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--selected-text);
   font-weight: 600;
 }
-small {
-  display: block;
-  margin-top: 0.25rem;
-  color: var(--color-muted);
-  font-weight: 400;
+.settings-content {
+  min-width: 0;
+}
+.settings-section + .settings-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border-subtle);
+}
+.settings-section h3 {
+  margin: 0 0 16px;
+  font-size: 14px;
+  font-weight: 600;
 }
 input:not([type="checkbox"]),
-select,
 textarea {
   width: 100%;
   padding: 0.5rem;
@@ -157,11 +275,18 @@ textarea {
   resize: vertical;
 }
 .error {
-  color: var(--color-danger);
+  color: var(--error);
 }
 @media (max-width: 640px) {
-  .field {
-    grid-template-columns: 1fr;
+  .settings-page {
+    padding: 12px;
+  }
+  .settings-layout {
+    grid-template-columns: 104px minmax(0, 1fr);
+    gap: 12px;
+  }
+  .settings-categories button {
+    padding: 8px;
   }
 }
 </style>

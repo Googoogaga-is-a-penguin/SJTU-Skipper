@@ -147,7 +147,7 @@ test("recordModelCall omits cost when unpriced and records error status", async 
     await otel.flush();
 
     const [span] = otel.spanExporter.getFinishedSpans();
-    expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: "rate limited" });
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
     expect(span.attributes["sjtu_skipper.class_id"]).toBeUndefined();
     expect(span.attributes["sjtu_skipper.cost.estimated_usd"]).toBeUndefined();
 

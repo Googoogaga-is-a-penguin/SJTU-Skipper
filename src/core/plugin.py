@@ -36,8 +36,6 @@ class Plugin:
     requires: tuple[str, ...] = ()
     optional_requires: tuple[str, ...] = ()
     provides: tuple[str, ...] = ()
-    # UI action ids owned by other plugins that this plugin drives.
-    uses_actions: tuple[str, ...] = ()
 
     def setup(self, ctx: PluginContext) -> None:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -660,6 +658,7 @@ class PluginManager:
     def _cleanup_plugin(self, pid: str) -> None:
         if self._scheduler is not None:
             self._scheduler.unregister_pools(pid)
+            self._scheduler.unregister_phase_factories(pid)
         self._bus.remove_plugin(pid)
         self._meta.remove_plugin(pid)
         agent = self._services.get("agent")
@@ -689,23 +688,6 @@ class PluginManager:
             except Exception:
                 logging.getLogger("lecture_agent.plugins").exception(
                     "settings cleanup failed for plugin %s", pid
-                )
-        reader = self._services.get("reader")
-        drop_action = getattr(reader, "unregister_selection_action", None)
-        if callable(drop_action):
-            try:
-                drop_action(owner=pid)
-            except Exception:
-                logging.getLogger("lecture_agent.plugins").exception(
-                    "selection action cleanup failed for plugin %s", pid
-                )
-        drop_activity = getattr(reader, "unregister_activity_provider", None)
-        if callable(drop_activity):
-            try:
-                drop_activity(pid)
-            except Exception:
-                logging.getLogger("lecture_agent.plugins").exception(
-                    "activity provider cleanup failed for plugin %s", pid
                 )
 
     def teardown(self) -> None:

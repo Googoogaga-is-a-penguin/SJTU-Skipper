@@ -17,10 +17,6 @@ from core.settings_spec import SettingsSpec, SettingType
 from .checker import check_file
 from .prompts import CHUNK, COMMON, REVIEW, WRITER
 
-TOOL_NAME = "check_stc"
-ENABLED_KEY = "document_stc.enabled"
-AVOID_KEY = "document_stc.avoid"
-
 
 def check_document(context, *, settings):
     name = context["parameters"].get("path")
@@ -30,7 +26,9 @@ def check_document(context, *, settings):
     else:
         try:
             report = check_file(
-                Path(workspace[name]), name=name, avoid=settings.get(AVOID_KEY)
+                Path(workspace[name]),
+                name=name,
+                avoid=settings.get("document_stc.avoid"),
             )
         except (OSError, UnicodeError):
             report = {
@@ -49,7 +47,7 @@ def check_document(context, *, settings):
 def require_check(context):
     pending = set(context.get("review_targets", ()))
     for call in context["tool_calls"]:
-        if call.get("name") != TOOL_NAME:
+        if call.get("name") != "check_stc":
             continue
         result = call.get("result")
         if not isinstance(result, dict) or result.get("isError"):
@@ -75,7 +73,7 @@ class DocumentSTCPlugin(Plugin):
         self._enabled = False
         self.settings.register(
             SettingsSpec(
-                key=ENABLED_KEY,
+                key="document_stc.enabled",
                 label="启用 STC 文稿检查",
                 type=SettingType.BOOL,
                 default=True,
@@ -86,7 +84,7 @@ class DocumentSTCPlugin(Plugin):
         )
         self.settings.register(
             SettingsSpec(
-                key=AVOID_KEY,
+                key="document_stc.avoid",
                 label="STC avoid.json 词表",
                 type=SettingType.JSON,
                 default=json.loads(
@@ -102,12 +100,12 @@ class DocumentSTCPlugin(Plugin):
         self._sync_enabled()
 
     def _on_settings_changed(self, event: Event) -> None:
-        if event.get("key") == ENABLED_KEY:
+        if event.get("key") == "document_stc.enabled":
             self._sync_enabled()
 
     def _sync_enabled(self) -> None:
         with self._lock:
-            enabled = bool(self.settings.get(ENABLED_KEY))
+            enabled = bool(self.settings.get("document_stc.enabled"))
             if enabled == self._enabled:
                 return
             if enabled:
@@ -144,7 +142,7 @@ class DocumentSTCPlugin(Plugin):
                         prompt=REVIEW,
                         tools=(
                             AgentExtensionTool(
-                                name=TOOL_NAME,
+                                name="check_stc",
                                 label="STC 文稿检查",
                                 description="只读检查一个授权 Markdown 文件或 JSON 文稿中的文本值，返回含位置、规则和建议的 JSON 报告．",
                                 parameters={

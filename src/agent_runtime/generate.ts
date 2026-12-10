@@ -1,5 +1,4 @@
 import { streamSimple } from "@oh-my-pi/pi-ai";
-import { setTimeout as delay } from "node:timers/promises";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type {
   Model,
@@ -10,7 +9,7 @@ import type {
   SimpleStreamOptions,
   AssistantMessage,
 } from "@oh-my-pi/pi-ai";
-import { ReasoningMode, RuntimeEvent, type Emit, generateInputSchema, validate } from "./schemas";
+import { ReasoningMode, RuntimeEvent, type Emit, type GenerateInput } from "./schemas";
 
 enum AttemptOutcome {
   THINKING_LOOP = "thinking_loop",
@@ -26,12 +25,11 @@ enum GenerationErrorCode {
 export async function generate(
   model: Model<Api>,
   apiKey: SimpleStreamOptions["apiKey"],
-  params: unknown,
+  input: GenerateInput,
   emit: Emit,
   signal: AbortSignal,
   onAttempt?: (message: AssistantMessage, durationMs: number) => void,
 ) {
-  const input = validate(generateInputSchema, params, "generation input");
   const systemPrompts = input.system_prompt ? [input.system_prompt] : [];
   const messages: Message[] = [];
   for (const message of input.messages) {
@@ -94,33 +92,26 @@ export async function generate(
     (message) =>
       Array.isArray(message.content) && message.content.some((part) => part.type === "image"),
   );
-  let attempts = 0;
   let result: AssistantMessage;
   if (board) {
-    const maxAttempts = input.loop_max_attempts ?? 3;
-    for (;;) {
-      signal.throwIfAborted();
-      const started = Date.now();
-      const events = streamSimple(model, context, options);
-      for await (const _event of events) {
-      }
-      result = await events.result();
-      onAttempt?.(result, Date.now() - started);
-      ++attempts;
-      const loop =
-        result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop);
-      emit(RuntimeEvent.LLM_ATTEMPT, {
-        attempt: attempts,
-        outcome: loop
-          ? AttemptOutcome.THINKING_LOOP
-          : result.stopReason === "error" || result.stopReason === "aborted"
-            ? AttemptOutcome.ERROR
-            : AttemptOutcome.SUCCESS,
-        ...(result.errorMessage ? { error: result.errorMessage } : {}),
-      });
-      if (!loop || attempts >= maxAttempts) break;
-      await delay(Math.min(500 * 2 ** (attempts - 1), 8000), undefined, { signal });
+    signal.throwIfAborted();
+    const started = Date.now();
+    const events = streamSimple(model, context, options);
+    for await (const _event of events) {
     }
+    result = await events.result();
+    onAttempt?.(result, Date.now() - started);
+    const thinkingLoop =
+      result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop);
+    emit(RuntimeEvent.LLM_ATTEMPT, {
+      attempt: 1,
+      outcome: thinkingLoop
+        ? AttemptOutcome.THINKING_LOOP
+        : result.stopReason === "error" || result.stopReason === "aborted"
+          ? AttemptOutcome.ERROR
+          : AttemptOutcome.SUCCESS,
+      ...(result.errorMessage ? { error: result.errorMessage } : {}),
+    });
     signal.throwIfAborted();
     const errorId = result.stopReason === "error" ? AIError.classifyMessage(result) : 0;
     const loop = AIError.is(errorId, AIError.Flag.ThinkingLoop);
@@ -138,9 +129,8 @@ export async function generate(
         error: {
           code: loop ? GenerationErrorCode.THINKING_LOOP : GenerationErrorCode.TRANSIENT_PROVIDER,
           message: loop
-            ? `VLM transcription repeated after ${attempts} attempts`
+            ? "VLM transcription repeated after SDK recovery"
             : (result.errorMessage ?? "Board recognition service unavailable"),
-          attempts,
         },
       };
     }

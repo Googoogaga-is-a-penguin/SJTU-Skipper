@@ -19,7 +19,6 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from config import AppConfig
 from core.runtime import build_runtime
-from core.settings_spec import SECRET_MASK
 from plugins.llm_core.plugin import LLMPlugin
 from plugins.settings import SettingsPlugin
 from plugins.telemetry import (
@@ -81,9 +80,8 @@ def test_telemetry_scope_signals() -> None:
 
         with scope.span("custom.work", kind=SpanKind.CLIENT, attributes={"id": 1}):
             pass
-        with pytest.raises(RuntimeError, match="boom"):
-            with scope.span("custom.fail"):
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError), scope.span("custom.fail"):
+            raise RuntimeError("boom")
         scope.record_span(
             "custom.async",
             start_time_ns=1_000,
@@ -148,12 +146,15 @@ def test_plugin_settings_and_live_reconfigure(tmp_path: Path) -> None:
 
         assert telemetry.config().enabled is False
         spec = next(s for s in settings.specs() if s.key == "telemetry.headers")
-        assert spec.secret is True
+        assert spec.type.value == "string"
         assert spec.env == ()
 
         settings.set("telemetry.headers", "Authorization=Bearer secret")
         runtime.bus.flush()
-        assert spec.mask(settings.get("telemetry.headers")) == SECRET_MASK
+        assert (
+            settings.all(public=True)["telemetry.headers"]
+            == "Authorization=Bearer secret"
+        )
 
         settings.set("telemetry.service_name", "custom-skipper")
         runtime.bus.flush()

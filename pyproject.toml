@@ -45,7 +45,7 @@ where = ["src"]
 include = ["agent_runtime*", "core*", "plugins*", "ui*", "integrations*"]
 
 [tool.setuptools.package-data]
-ui = ["static/*", "static/vendor/**/*"]
+ui = ["static/*", "static/dist/**/*"]
 agent_runtime = ["*.ts", "prompts/*.md"]
 "plugins.document_stc" = ["avoid.json"]
 

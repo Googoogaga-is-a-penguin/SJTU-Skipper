@@ -125,14 +125,31 @@ class FakeSettings:
         return out
 
     def all(self, *, public: bool = False) -> dict[str, Any]:
-        out = {}
-        for key, value in self.values.items():
-            spec = self.specs_map.get(key)
-            if public and spec is not None and spec.secret:
-                out[key] = "******" if value else ""
-            else:
-                out[key] = value
-        return out
+        return dict(self.values)
 
     def specs(self) -> list[SettingsSpec]:
         return sorted(self.specs_map.values(), key=lambda s: (s.group, s.order, s.key))
+
+
+def plugin_context(tmp_path, plugin_id, *, services=None, llm=None):
+    import logging
+
+    from core.events import EventBus
+    from core.meta import MetaRegistry
+    from core.plugin import PluginContext
+    from core.scheduler import SchedulerEngine
+    from core.services import ServiceRegistry
+
+    registry = ServiceRegistry()
+    for name, service in (services or {}).items():
+        registry.register(name, service)
+    return PluginContext(
+        plugin_id=plugin_id,
+        data_dir=tmp_path,
+        events=EventBus(),
+        llm=llm or FakeLLM(),
+        services=registry,
+        meta=MetaRegistry(),
+        logger=logging.getLogger(f"test.{plugin_id}"),
+        scheduler=SchedulerEngine(tmp_path),
+    )

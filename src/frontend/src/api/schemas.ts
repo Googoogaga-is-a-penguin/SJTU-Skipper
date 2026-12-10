@@ -1,12 +1,27 @@
+import type { ModelsConfig } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
+export type TaskState = "pending" | "running" | "completed";
+export interface FileSpec {
+  phase: string;
+  path: string;
+}
+export type SettingType =
+  | "string"
+  | "text"
+  | "int"
+  | "float"
+  | "bool"
+  | "select"
+  | "json"
+  | "action";
 
 export interface CommandItem {
   id: string;
   title: string;
   description: string;
-  [key: string]: unknown;
 }
 
 export interface PoolInfo {
@@ -15,7 +30,6 @@ export interface PoolInfo {
   default_limit: number;
   limit: number;
   used: number;
-  [key: string]: unknown;
 }
 
 export type PoolStatus = PoolInfo;
@@ -23,101 +37,162 @@ export type PoolStatus = PoolInfo;
 export interface PhaseKey {
   class_id: string;
   phase: string;
-  [key: string]: unknown;
+}
+
+export interface ProgressValue {
+  completed: number;
+  total?: number | null;
+  unit?: string;
+}
+export interface StepMetadata {
+  start?: number;
+  end?: number | null;
+  progress?: ProgressValue;
+  agent?: boolean;
+  type?: string;
+  title?: string;
+}
+export interface PhaseMetadata {
+  title?: string;
+  mode?: "live" | "recording";
+  cancelled?: boolean;
+  initialization?: { state: TaskState; stage?: string; progress?: ProgressValue; error?: string };
+  progress?: { download?: ProgressValue };
 }
 
 export interface ClassSummary {
   class_id: string;
   title: string;
   state: string;
-  meta: Record<string, unknown>;
-  [key: string]: unknown;
+  meta: PhaseMetadata;
 }
 
 export interface StepDetail {
   id: string;
-  state: string;
+  state: TaskState;
   error: string | null;
   quota: Record<string, number>;
-  reads: unknown[];
+  reads: FileSpec[];
   writes: string[];
-  meta: Record<string, unknown>;
-  [key: string]: unknown;
+  meta: StepMetadata;
 }
 
 export interface StepGroupDetail {
   id: string;
-  state: string;
+  state: TaskState;
   depends_on: string[];
   steps: StepDetail[];
-  [key: string]: unknown;
 }
 
 export interface PhaseDetail {
   class_id: string;
   phase: string;
-  state: string;
+  state: TaskState;
   depends_on: string[];
   groups: StepGroupDetail[];
-  meta: Record<string, unknown>;
-  [key: string]: unknown;
+  meta: PhaseMetadata;
 }
 
 export interface SchedulerState {
   pools: PoolInfo[];
   phase_order: PhaseKey[];
   phases: PhaseDetail[];
-  [key: string]: unknown;
 }
 
 export interface BootstrapResponse {
-  plugins?: string[];
+  plugins: string[];
   commands: CommandItem[];
   pools: PoolInfo[];
   classes: ClassSummary[];
-  scheduler: SchedulerState | Record<string, unknown>;
-  settings: Record<string, unknown>;
-  [key: string]: unknown;
+  scheduler: SchedulerState;
+  settings: Record<string, JsonValue>;
 }
 
 export interface ReorderPhasesRequest {
   order: PhaseKey[];
-  [key: string]: unknown;
 }
 
+export interface ClassSource {
+  id: string;
+  kind: "live" | "recording";
+  course: string;
+  name: string;
+  label: string;
+  videos: string[];
+  live_id: string | null;
+}
+export interface CourseAction {
+  action: "input.open_class";
+  value: ClassSource;
+}
+export interface CourseClassNode {
+  id: string;
+  label: string;
+  subtitle: string;
+  action: CourseAction;
+  live: boolean;
+}
+export interface CourseNode {
+  id: string;
+  course_id: string;
+  loaded: boolean;
+  label: string;
+  children: CourseClassNode[];
+  subtitle?: string;
+  live?: boolean;
+}
 export interface CourseTreeResponse {
   classes: ClassSummary[];
-  tree: unknown;
-  [key: string]: unknown;
+  tree: CourseNode[];
+  errors: string[];
 }
 
 export interface StartClassRequest {
-  mode: "prepare" | "note" | "full";
-  [key: string]: unknown;
+  auto_note: boolean;
 }
 
 export interface ManualSourceRequest {
   title: string;
   source: string;
-  kind: string;
+  kind: "live" | "recording";
   auto_note: boolean;
-  [key: string]: unknown;
 }
 
+export interface DocumentVideoRange {
+  video_number: number;
+  start: number;
+  end: number;
+}
+
+export interface DocEntry {
+  key: string;
+  label: string;
+  title: string;
+  path: string;
+  phase: string;
+  source_kind: "published" | "chunk" | "draft";
+  step_id: string | null;
+  start: number | null;
+  end: number | null;
+  video_ranges: DocumentVideoRange[];
+}
+export interface TocItem {
+  id: string;
+  title: string;
+  level: number;
+}
 export interface ClassDocumentsResponse {
-  published: unknown[];
-  chunks: unknown[];
-  drafts: unknown[];
-  [key: string]: unknown;
+  published: DocEntry[];
+  chunks: DocEntry[];
+  drafts: DocEntry[];
 }
 
 export interface DocumentContentResponse {
   content: string;
   markdown: string;
-  toc: unknown[];
-  qa_items: unknown[];
+  toc: TocItem[];
+  qa_items: QaItem[];
   readonly: boolean;
-  [key: string]: unknown;
 }
 
 export interface QaItem {
@@ -129,16 +204,14 @@ export interface QaItem {
   after: string;
   question: string;
   answer: string;
-  intensity: string;
-  status: string;
+  intensity: "instant" | "research";
+  status: "pending" | "done" | "error";
   collapsed: boolean;
-  [key: string]: unknown;
+  activity?: { message?: string };
 }
 
 export interface NoteGenerateRequest {
   instruction?: string | null;
-  resume_session: boolean;
-  [key: string]: unknown;
 }
 
 export interface AskRequest {
@@ -148,46 +221,55 @@ export interface AskRequest {
   anchor_quote: string;
   before: string;
   after: string;
-  intensity: string;
-  [key: string]: unknown;
+  intensity: "instant" | "research";
 }
 
 export interface CollapseRequest {
   collapsed: boolean;
-  [key: string]: unknown;
 }
 
+export interface TranscriptSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+export interface BoardEntry extends TranscriptSegment {
+  image_path: string | null;
+  phase?: string;
+  step_id?: string;
+}
 export interface SttFeedResponse {
-  entries: unknown[];
-  [key: string]: unknown;
+  class_id: string;
+  entries: TranscriptSegment[];
+  items: TranscriptSegment[];
 }
 
 export interface VlmFeedResponse {
-  entries: unknown[];
-  [key: string]: unknown;
+  class_id: string;
+  entries: BoardEntry[];
+  items: BoardEntry[];
 }
 
 export interface SettingOption {
-  value: unknown;
+  value: JsonPrimitive;
   label: string;
 }
 
 export interface SettingDefinition {
   key: string;
   label: string;
-  type: string;
-  default: unknown;
+  type: SettingType;
+  default: JsonValue;
   nullable: boolean;
   group: string;
   section: string;
   description: string;
   options: SettingOption[];
   order: number;
-  secret: boolean;
   placeholder: string;
   hidden: boolean;
   readonly: boolean;
-  visible_when?: { key: string; values: unknown[] } | null;
+  visible_when?: { key: string; values: JsonValue[] } | null;
 }
 
 export interface SettingsGroup {
@@ -197,24 +279,55 @@ export interface SettingsGroup {
 
 export interface SettingsResponse {
   groups: SettingsGroup[];
-  values: Record<string, unknown>;
+  values: Record<string, JsonValue>;
 }
 
 export interface SettingsUpdateRequest {
-  values: Record<string, unknown>;
-  [key: string]: unknown;
+  values: Record<string, JsonValue>;
 }
 
-export interface ModelDef {
-  id: string;
-  name?: string;
-  contextWindow?: number;
-  maxTokens?: number;
-  input?: ("text" | "image")[];
-  reasoning?: boolean;
-  cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
-  [key: string]: unknown;
+export interface JsonSchema {
+  $ref?: string;
+  $defs?: Record<string, JsonSchema>;
+  definitions?: Record<string, JsonSchema>;
+  type?: string | string[] | undefined;
+  title?: string;
+  description?: string;
+  properties?: Record<string, JsonSchema>;
+  required?: string[] | undefined;
+  additionalProperties?: boolean | JsonSchema;
+  items?: JsonSchema;
+  anyOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  enum?: JsonPrimitive[];
+  const?: JsonPrimitive;
+  default?: JsonValue;
+  nullable?: boolean;
+  minimum?: number;
+  maximum?: number;
+  exclusiveMinimum?: number;
+  exclusiveMaximum?: number;
+  multipleOf?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  minItems?: number;
+  maxItems?: number;
+  format?: string;
 }
+
+type ProviderDefinition = NonNullable<ModelsConfig["providers"]>[string];
+export type LlmProviderDefinition = ProviderDefinition & { models: ModelDef[] };
+export type LlmModelsDefinition = Omit<ModelsConfig, "providers"> & {
+  providers: Record<string, LlmProviderDefinition>;
+};
+
+export interface LlmConfigurationRequest {
+  models: LlmModelsDefinition;
+  roles: Record<string, string>;
+}
+
+export type ModelDef = NonNullable<ProviderDefinition["models"]>[number];
 
 export interface LlmProvider {
   id: string;
@@ -252,6 +365,8 @@ export interface LlmCatalogResponse {
   selectors: Record<string, string>;
   roles: Record<string, { provider: string; model: string; thinkingLevel?: string }>;
   role_errors: Record<string, { selector: string; error: string }>;
+  definitions: LlmConfigurationRequest;
+  definition_schema: JsonSchema;
   login: LlmLoginState | null;
   login_status: string;
 }
@@ -268,7 +383,6 @@ export interface LearningUpsertRequest {
   topic: string;
   level: string;
   evidence: string;
-  [key: string]: unknown;
 }
 
 export type PreferenceScope = "ask" | "notes";
@@ -298,15 +412,48 @@ export interface PreferencesResponse {
   pending: PreferenceSuggestion[];
 }
 
+export interface ExecutionBlock {
+  id?: string;
+  kind: string;
+  status?: string;
+  text?: string;
+  content?: string;
+  tool_name?: string;
+  name?: string;
+  arguments?: JsonValue;
+  result?: JsonValue;
+  seconds?: number | null;
+  error?: string | null;
+  report?: JsonValue;
+}
+export interface ExecutionMetrics {
+  model?: string | null;
+  thinking?: string | null;
+  context_tokens?: number | null;
+  context_window?: number | null;
+  llm_seconds?: number | null;
+  tool_seconds?: number | null;
+  output_tokens?: number | null;
+  tokens_per_second?: number | null;
+}
+
+export interface ExecutionAgent {
+  id: string;
+  name: string;
+  role: string;
+  blocks: ExecutionBlock[];
+  metrics: ExecutionMetrics;
+}
 export interface AgentLogResponse {
-  blocks: unknown[];
-  entries: unknown[];
-  [key: string]: unknown;
+  step_id: string;
+  state: string;
+  agent_session_id: string | null;
+  can_message: boolean;
+  agents: Record<string, ExecutionAgent>;
 }
 
 export interface AgentMessageRequest {
   message: string;
-  [key: string]: unknown;
 }
 
 export type WsEventType =
@@ -318,8 +465,12 @@ export type WsEventType =
   | "settings.updated"
   | "toast";
 
-export interface WsEvent {
-  type: WsEventType;
-  payload: Record<string, unknown>;
-  [key: string]: unknown;
+interface ViewEventPayload {
+  class_id?: string;
+  phase?: string;
+  step_id?: string;
 }
+export type WsEvent =
+  | { type: "scheduler.updated"; payload: SchedulerState & ViewEventPayload }
+  | { type: "toast"; payload: ViewEventPayload & { message: string; level?: "info" | "error" } }
+  | { type: Exclude<WsEventType, "scheduler.updated" | "toast">; payload: ViewEventPayload };

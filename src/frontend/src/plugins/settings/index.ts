@@ -1,10 +1,25 @@
+import { Settings } from "@lucide/vue";
 import type { FrontendPlugin } from "../../core/pluginRegistry";
 import SettingsPage from "./SettingsPage.vue";
+import { appStore } from "../../stores/app";
 
 const plugin: FrontendPlugin = {
   id: "settings",
   setup(context) {
-    context.registerPage({ id: "settings", title: "设置", component: SettingsPage });
+    context.registerPage({
+      id: "settings",
+      title: "设置",
+      icon: Settings,
+      component: SettingsPage,
+      menu: "view",
+    });
+    context.registerCommand({
+      id: "settings.open",
+      title: "打开设置",
+      icon: Settings,
+      description: "配置媒体来源、模型和处理选项．",
+      run: () => appStore.openPage({ id: "settings", title: "设置", kind: "settings", props: {} }),
+    });
   },
 };
 export default plugin;

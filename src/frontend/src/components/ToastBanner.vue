@@ -1,11 +1,19 @@
 <script setup lang="ts">
+import { X } from "@lucide/vue";
 import { appStore } from "../stores/app";
 </script>
 
 <template>
   <div class="toasts" aria-live="polite">
     <div v-for="toast in appStore.state.toasts" :key="toast.id" class="toast" :class="toast.level">
-      {{ toast.message }}
+      <span>{{ toast.message }}</span
+      ><button
+        type="button"
+        aria-label="关闭通知"
+        @click="appStore.state.toasts.splice(appStore.state.toasts.indexOf(toast), 1)"
+      >
+        <X :size="16" :stroke-width="1.75" aria-hidden="true" />
+      </button>
     </div>
   </div>
 </template>
@@ -21,6 +29,10 @@ import { appStore } from "../stores/app";
   width: min(360px, calc(100vw - 32px));
 }
 .toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   padding: 10px 14px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -29,5 +41,15 @@ import { appStore } from "../stores/app";
 }
 .toast.error {
   border-color: var(--error);
+}
+button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 6px;
+  border-radius: 50%;
+}
+button:hover {
+  background: var(--hover);
 }
 </style>

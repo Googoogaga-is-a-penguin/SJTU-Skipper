@@ -123,7 +123,7 @@ class LearningStore:
             "SELECT * FROM assessments WHERE id = ?", (record_id,)
         ).fetchone()
         if row is None:
-            raise LearningError("学情记录已删除．请刷新列表．")
+            raise LearningError("学情记录已删除．")
         return row
 
     @staticmethod
@@ -192,7 +192,7 @@ class LearningStore:
             if not conn.execute(
                 "DELETE FROM assessments WHERE id = ?", (record_id,)
             ).rowcount:
-                raise LearningError("学情记录已删除．请刷新列表．")
+                raise LearningError("学情记录已删除．")
 
     def records(self) -> list[Record]:
         with self._lock:
@@ -215,7 +215,7 @@ class LearningStore:
 
     def _check_generation(self, generation: int) -> None:
         if generation != self._index_generation:
-            raise LearningError("搜索期间已重建索引．请重新搜索．")
+            raise LearningError("搜索期间已重建索引．")
 
     def all_records(self, generation: int) -> list[Record]:
         with self._lock:
