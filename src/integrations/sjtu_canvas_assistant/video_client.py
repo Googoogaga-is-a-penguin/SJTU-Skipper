@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import httpx2
@@ -112,7 +112,7 @@ class SJTUVideoClient:
         if self._owns_client:
             self._client.close()
 
-    def __enter__(self) -> SJTUVideoClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> None:

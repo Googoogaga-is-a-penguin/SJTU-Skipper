@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -107,5 +107,5 @@ class ServiceRegistry:
     def __contains__(self, name: object) -> bool:
         return isinstance(name, str) and self.get(name) is not None
 
-    def __iter__(self) -> Iterable[str]:  # pragma: no cover - convenience
+    def __iter__(self) -> Iterator[str]:  # pragma: no cover - convenience
         return iter(self.names())

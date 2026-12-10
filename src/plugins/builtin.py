@@ -17,7 +17,6 @@ def builtin_plugins(config: AppConfig) -> list[Plugin]:
 
     from .agent.plugin import AgentPlugin
     from .ask.plugin import AskPlugin
-    from .conversation.plugin import ConversationPlugin
     from .document_stc import DocumentSTCPlugin
     from .input.plugin import InputPlugin
     from .learning.plugin import LearningPlugin
@@ -27,7 +26,6 @@ def builtin_plugins(config: AppConfig) -> list[Plugin]:
     from .reader.plugin import ReaderPlugin
     from .settings.plugin import SettingsPlugin
     from .stt import STTPlugin
-    from .teaching.plugin import TeachingPlugin
     from .telemetry import TelemetryPlugin
     from .vlm.plugin import VLMPlugin
 
@@ -37,7 +35,6 @@ def builtin_plugins(config: AppConfig) -> list[Plugin]:
         LLMPlugin(),
         AgentPlugin(),
         ReaderPlugin(),
-        ConversationPlugin(),
         AskPlugin(),
     ]
     if config.enable_input:
@@ -50,6 +47,5 @@ def builtin_plugins(config: AppConfig) -> list[Plugin]:
         plugins.append(NotesPlugin())
     plugins.append(PreferencePlugin())
     plugins.append(LearningPlugin())
-    plugins.append(TeachingPlugin())
     plugins.append(DocumentSTCPlugin())
     return plugins

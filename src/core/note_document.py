@@ -12,8 +12,6 @@ import uuid
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .ui import BlockType
-
 
 class QaStatus(StrEnum):
     PENDING = "pending"
@@ -130,21 +128,6 @@ def parse_blocks(text: str) -> list[QABlock]:
             )
         )
     return blocks
-
-
-def segments(text: str) -> list[tuple[BlockType, object]]:
-    """Split *text* into ``("markdown", str)`` / ``("qa", QABlock)`` pieces."""
-
-    out: list[tuple[BlockType, object]] = []
-    cursor = 0
-    for block in parse_blocks(text):
-        if block.start > cursor:
-            out.append((BlockType.MARKDOWN, text[cursor : block.start]))
-        out.append((BlockType.QA, block))
-        cursor = block.end
-    if cursor < len(text):
-        out.append((BlockType.MARKDOWN, text[cursor:]))
-    return out
 
 
 def strip_blocks(text: str) -> str:

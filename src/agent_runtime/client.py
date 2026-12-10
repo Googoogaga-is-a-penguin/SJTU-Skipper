@@ -408,6 +408,7 @@ class RuntimeClient:
                 ensure_ascii=False,
             )
         except Exception as exc:
+            logger.exception("Agent callback %s failed", callback_id)
             response = json.dumps(
                 {"callback_id": callback_id, "error": str(exc) or type(exc).__name__}
             )
@@ -449,6 +450,7 @@ class RuntimeClient:
                 if target is not None:
                     target.put(message)
         except Exception as exc:
+            logger.exception("Agent runtime reader failed")
             reason = str(exc)
             if process.poll() is None:
                 process.kill()

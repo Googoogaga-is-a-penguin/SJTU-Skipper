@@ -16,12 +16,9 @@ class SettingType(StrEnum):
     FLOAT = "float"
     BOOL = "bool"
     SELECT = "select"
-    SECRET = "secret"
     JSON = "json"
     ACTION = "action"
 
-
-SECRET_MASK = "******"
 
 _TRUTHY = {"1", "true", "yes", "on", "y", "t"}
 _FALSY = {"0", "false", "no", "off", "n", "f", ""}
@@ -67,7 +64,7 @@ def _coerce_float(value: Any) -> float:
         except ValueError as exc:
             raise ValueError(f"需要数字，收到 {value!r}") from exc
     else:
-        raise ValueError(f"需要数字，收到 {value!r}")
+        raise TypeError(f"需要数字，收到 {value!r}")
     if not math.isfinite(number):
         raise ValueError(f"需要有限数字，收到 {value!r}")
     return number
@@ -134,11 +131,9 @@ class SettingsSpec:
 
     def __post_init__(self) -> None:
         if not isinstance(self.type, SettingType):
-            raise ValueError(f"unsupported setting type {self.type!r}")
+            raise TypeError(f"unsupported setting type {self.type!r}")
         if not self.key:
             raise ValueError("setting key is required")
-        if self.type == SettingType.SECRET and not self.secret:
-            object.__setattr__(self, "secret", True)
 
     def option_pairs(self) -> tuple[tuple[Any, str], ...]:
         """Return ``(value, label)`` pairs for ``select`` options.
@@ -168,7 +163,7 @@ class SettingsSpec:
             and value.strip().lower() in ("", "none", "null")
         ):
             return None
-        if self.type in (SettingType.STRING, SettingType.TEXT, SettingType.SECRET):
+        if self.type in (SettingType.STRING, SettingType.TEXT):
             if value is None:
                 return ""
             return value if isinstance(value, str) else str(value)
@@ -201,19 +196,5 @@ class SettingsSpec:
         allowed = ", ".join(repr(option) for option, _ in pairs)
         raise ValueError(f"取值必须是 {allowed} 之一，收到 {value!r}")
 
-    def mask(self, value: Any) -> Any:
-        """Return the public form of ``value`` (secrets are masked)."""
 
-        if not self.secret:
-            return value
-        if value is None or value == "":
-            return ""
-        return SECRET_MASK
-
-    def is_secret_value(self, value: Any) -> bool:
-        """True when ``value`` is empty or the mask (i.e. "keep current")."""
-
-        return self.secret and (value is None or value == "" or value == SECRET_MASK)
-
-
-__all__ = ["SECRET_MASK", "SettingType", "SettingsSpec"]
+__all__ = ["SettingType", "SettingsSpec"]

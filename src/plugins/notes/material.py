@@ -3,8 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 
-from core.streams import StreamKind
-
 
 def digest(records: list[dict]) -> str:
     return hashlib.sha256(
@@ -28,7 +26,7 @@ def chunk_material(records: list[dict], start: float, end: float, overlap: float
     previous_visual = [
         record
         for record in records
-        if record["stream"] == StreamKind.VISUAL
+        if record["stream"] == "visual"
         and record.get("start") is not None
         and float(record["start"]) < start
     ][-3:]

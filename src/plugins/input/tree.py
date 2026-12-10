@@ -26,7 +26,6 @@ class LiveState(StrEnum):
 class TreeBadge(StrEnum):
     LIVE = "live"
     UPCOMING = "upcoming"
-    PAUSED = "paused"
     ENDED = "ended"
 
 

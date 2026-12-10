@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from core.settings_spec import SECRET_MASK, SettingsSpec
+from core.settings_spec import SettingsSpec
 
 logger = logging.getLogger("lecture_agent.plugins.settings")
 
@@ -110,7 +110,7 @@ class SettingsStore:
             text = self.path.read_text(encoding="utf-8")
             data = json.loads(text) if text.strip() else {}
             if not isinstance(data, dict):
-                raise ValueError("settings.json must contain a JSON object")
+                raise TypeError("settings.json must contain a JSON object")
         except Exception as exc:  # noqa: BLE001 - any damage falls back
             backup = self._backup_corrupt()
             self.logger.warning(
@@ -201,6 +201,33 @@ class SettingsService:
     def specs(self) -> list[SettingsSpec]:
         with self._lock:
             return sorted(self._specs.values(), key=lambda s: (s.group, s.order, s.key))
+
+    def schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "type": spec.type.value,
+                "default": spec.default,
+                "nullable": spec.nullable,
+                "group": spec.group,
+                "section": spec.section,
+                "description": spec.description,
+                "options": [
+                    {"value": value, "label": label}
+                    for value, label in spec.option_pairs()
+                ],
+                "order": spec.order,
+                "secret": spec.secret,
+                "placeholder": spec.placeholder,
+                "hidden": spec.hidden,
+                "readonly": spec.readonly,
+            }
+            for spec in self.specs()
+        ]
+
+    def update_values(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        return self.set_many(values)
 
     def get_spec(self, key: str) -> SettingsSpec | None:
         with self._lock:
@@ -344,13 +371,7 @@ class SettingsService:
         return default
 
     def _public_value(self, key: str) -> Any:
-        """Return the value safe for the UI (secrets masked)."""
-
-        value = self.get(key)
-        spec = self.get_spec(key)
-        if spec is None:
-            return value
-        return spec.mask(value)
+        return self.get(key)
 
     def set(self, key: str, value: Any) -> Any:
         """Validate, persist and announce one value; returns the stored value."""
@@ -366,14 +387,8 @@ class SettingsService:
         self._notify(f"set:{key}")
         return coerced
 
-    def set_many(
-        self, values: Mapping[str, Any], *, clear_secrets: bool = False
-    ) -> dict[str, Any]:
-        """Validate every value, then persist all values in one write.
-
-        Skip blank or masked secrets. If clear_secrets is true, a None value
-        clears a nullable secret in the same write.
-        """
+    def set_many(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate every value, then persist all values in one write."""
 
         if not isinstance(values, Mapping):
             raise TypeError("set_many() expects a mapping")
@@ -383,19 +398,17 @@ class SettingsService:
             specs = dict(self._specs)
         for key, value in values.items():
             spec = specs.get(key)
-            if spec is not None and spec.is_secret_value(value):
-                if not (clear_secrets and value is None and spec.nullable):
-                    continue
-            coerced = (
+            if spec is not None and spec.secret and value in (None, ""):
+                continue
+            pending[key] = (
                 spec.coerce(value) if spec is not None else _ensure_jsonable(key, value)
             )
-            pending[key] = coerced
             old_values[key] = self.get(key)
         if not pending:
             return {}
         self._store.update(pending)
         for key, new in pending.items():
-            old = old_values.get(key)
+            old = old_values[key]
             if old != new:
                 self._emit_changed(key, old, new)
             self._notify(f"set:{key}")
@@ -419,27 +432,22 @@ class SettingsService:
         return out
 
     def describe(self) -> list[dict[str, Any]]:
-        """UI-friendly spec list including masked values and ``is_set``."""
-
-        out: list[dict[str, Any]] = []
-        for spec in self.specs():
-            value = self.get(spec.key)
-            out.append(
-                {
-                    "key": spec.key,
-                    "label": spec.label,
-                    "type": spec.type,
-                    "group": spec.group,
-                    "description": spec.description,
-                    "options": list(spec.options),
-                    "order": spec.order,
-                    "secret": spec.secret,
-                    "placeholder": spec.placeholder,
-                    "value": spec.mask(value),
-                    "is_set": value not in (None, ""),
-                }
-            )
-        return out
+        return [
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "type": spec.type.value,
+                "group": spec.group,
+                "description": spec.description,
+                "options": list(spec.options),
+                "order": spec.order,
+                "secret": spec.secret,
+                "placeholder": spec.placeholder,
+                "value": "" if spec.secret else self.get(spec.key),
+                "is_set": self.get(spec.key) not in (None, ""),
+            }
+            for spec in self.specs()
+        ]
 
 
 def _ensure_jsonable(key: str, value: Any) -> Any:
@@ -451,9 +459,4 @@ def _ensure_jsonable(key: str, value: Any) -> Any:
         raise ValueError(f"设置项 {key!r} 的值无法序列化为 JSON：{value!r}") from exc
 
 
-__all__ = [
-    "CHANGED_EVENT",
-    "SECRET_MASK",
-    "SettingsService",
-    "SettingsStore",
-]
+__all__ = ["SettingsService", "SettingsStore"]

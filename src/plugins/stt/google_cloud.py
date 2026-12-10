@@ -29,7 +29,7 @@ import wave
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import httpx2
 
@@ -124,7 +124,7 @@ class GoogleSpeechClient:
         self.cancel()
         self._client.close()
 
-    def __enter__(self) -> GoogleSpeechClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object) -> None:

@@ -12,7 +12,6 @@ from uuid import uuid4
 class Scope(StrEnum):
     ASK = "ask"
     NOTES = "notes"
-    TEACHING = "teaching"
 
 
 class Operation(StrEnum):

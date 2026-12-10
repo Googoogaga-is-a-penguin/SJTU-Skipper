@@ -156,9 +156,7 @@ class AgentExtensionRegistry:
                     tool.name for tool in other.tools
                 )
                 if duplicate_tools:
-                    raise ValueError(
-                        f"Duplicate tool name: {sorted(duplicate_tools)[0]}"
-                    )
+                    raise ValueError(f"Duplicate tool name: {min(duplicate_tools)}")
                 if owner == other_owner and set(hooks).intersection(
                     hook.id for hook in other.completion_hooks
                 ):

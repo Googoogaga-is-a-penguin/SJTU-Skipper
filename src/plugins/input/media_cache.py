@@ -217,6 +217,7 @@ class MediaCache:
                 finally:
                     self.downloader.release_connection()
         except Exception as exc:
+            logging.getLogger(__name__).exception("Media range worker failed")
             if not self.done.is_set():
                 self.fail(exc)
         finally:
@@ -227,26 +228,29 @@ class MediaCache:
         try:
             self.downloader.acquire_connection(self, False)
             acquired = True
-            with self.downloader._make_client() as client:
-                with client.stream("GET", self.url) as response:
-                    response.raise_for_status()
-                    validator = response.headers.get("etag") or response.headers.get(
-                        "last-modified"
-                    )
-                    if self.validator and validator != self.validator:
-                        raise OSError("Source resource changed")
-                    for data in response.iter_bytes(IO_SIZE):
-                        self.check()
-                        os.pwrite(self.fd, data, self.sequential_end)
-                        with self.condition:
-                            self.sequential_end += len(data)
-                            self.condition.notify_all()
-                        self.progress.add(len(data))
+            with (
+                self.downloader._make_client() as client,
+                client.stream("GET", self.url) as response,
+            ):
+                response.raise_for_status()
+                validator = response.headers.get("etag") or response.headers.get(
+                    "last-modified"
+                )
+                if self.validator and validator != self.validator:
+                    raise OSError("Source resource changed")
+                for data in response.iter_bytes(IO_SIZE):
+                    self.check()
+                    os.pwrite(self.fd, data, self.sequential_end)
+                    with self.condition:
+                        self.sequential_end += len(data)
+                        self.condition.notify_all()
+                    self.progress.add(len(data))
             if self.total and self.sequential_end != self.total:
                 raise OSError("Truncated media response")
             self.total = self.sequential_end
             self.finish()
         except Exception as exc:
+            logging.getLogger(__name__).exception("Media stream worker failed")
             self.fail(exc)
         finally:
             if acquired:

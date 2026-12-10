@@ -50,9 +50,7 @@ class CounterHandle(_MetricHandle):
             else None
         )
 
-    def add(
-        self, amount: int | float, attributes: Mapping[str, Any] | None = None
-    ) -> None:
+    def add(self, amount: float, attributes: Mapping[str, Any] | None = None) -> None:
         with self._scope._service._lock:
             if self._instrument is not None:
                 self._instrument.add(amount, attributes)
@@ -82,7 +80,7 @@ class HistogramHandle(_MetricHandle):
         )
 
     def record(
-        self, amount: int | float, attributes: Mapping[str, Any] | None = None
+        self, amount: float, attributes: Mapping[str, Any] | None = None
     ) -> None:
         with self._scope._service._lock:
             if self._instrument is not None:

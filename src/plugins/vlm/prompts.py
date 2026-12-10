@@ -141,6 +141,4 @@ def is_trivial_board_text(text: str) -> bool:
     if _TRIVIAL_PLACEHOLDER_RE.match(stripped):
         return True
     non_placeholder = _TRIVIAL_PLACEHOLDER_RE.sub("", stripped).strip()
-    if not non_placeholder:
-        return True
-    return False
+    return not non_placeholder

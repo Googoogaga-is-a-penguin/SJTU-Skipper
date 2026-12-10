@@ -12,17 +12,21 @@ from __future__ import annotations
 import io as _io
 import logging
 from collections.abc import Sequence
+from typing import Protocol
 
 import numpy as np
 from PIL import Image
-
-from core.streams import VideoFrame
 
 logger = logging.getLogger("lecture_agent.plugin.vlm.fusion")
 
 GRID_ROWS = 3
 GRID_COLS = 4
 ORIENTATION_BINS = 8
+
+
+class VideoFrame(Protocol):
+    @property
+    def data(self) -> bytes: ...
 
 
 def fuse_frames(
@@ -177,7 +181,7 @@ def extract_chalk_grid_features(
     # Downsample mask to bounded working resolution for fast vectorized HOG
     target_w = min(w, 320)
     if w > target_w:
-        target_h = max(4, int(round(h * (target_w / w))))
+        target_h = max(4, round(h * (target_w / w)))
         mask_f = (
             np.asarray(
                 Image.fromarray(mask.astype(np.uint8) * 255).resize(
@@ -207,11 +211,11 @@ def extract_chalk_grid_features(
 
     idx = 0
     for r in range(grid_rows):
-        y0 = max(0, int(round(r * cell_h - margin_y)))
-        y1 = min(mh, int(round((r + 1) * cell_h + margin_y)))
+        y0 = max(0, round(r * cell_h - margin_y))
+        y1 = min(mh, round((r + 1) * cell_h + margin_y))
         for c in range(grid_cols):
-            x0 = max(0, int(round(c * cell_w - margin_x)))
-            x1 = min(mw, int(round((c + 1) * cell_w + margin_x)))
+            x0 = max(0, round(c * cell_w - margin_x))
+            x1 = min(mw, round((c + 1) * cell_w + margin_x))
             patch_mask = mask_f[y0:y1, x0:x1]
             patch_mag = mag[y0:y1, x0:x1]
             patch_bin = bin_idx[y0:y1, x0:x1]
@@ -286,10 +290,10 @@ def _decode_jpeg(data: bytes) -> np.ndarray:
 def _apply_crop(arr: np.ndarray, crop: tuple[float, float, float, float]) -> np.ndarray:
     x0, y0, x1, y1 = crop
     h, w = arr.shape
-    cx0 = max(0, int(round(x0 * w)))
-    cy0 = max(0, int(round(y0 * h)))
-    cx1 = min(w, int(round(x1 * w)))
-    cy1 = min(h, int(round(y1 * h)))
+    cx0 = max(0, round(x0 * w))
+    cy0 = max(0, round(y0 * h))
+    cx1 = min(w, round(x1 * w))
+    cy1 = min(h, round(y1 * h))
     if cx0 >= cx1 or cy0 >= cy1:
         return arr  # Keep the full frame for a degenerate crop.
     return arr[cy0:cy1, cx0:cx1]
@@ -302,7 +306,7 @@ def _resize_width(arr: np.ndarray, max_width: int) -> np.ndarray:
     if w <= max_width:
         return arr
     ratio = max_width / w
-    new_h = max(1, int(round(arr.shape[0] * ratio)))
+    new_h = max(1, round(arr.shape[0] * ratio))
     img = Image.fromarray(arr)
     img = img.resize((max_width, new_h), Image.LANCZOS)
     return np.asarray(img, dtype=np.uint8)
@@ -329,8 +333,8 @@ def _fft_align(frames: np.ndarray, *, estimate_width: int = 640) -> np.ndarray:
         r = np.fft.ifft2(cp).real
         r = np.fft.fftshift(r)
         py, px = np.unravel_index(np.argmax(r), r.shape)
-        dy = int(round((py - ah // 2) * (bh / ah)))
-        dx = int(round((px - aw // 2) * (bw / aw)))
+        dy = round((py - ah // 2) * (bh / ah))
+        dx = round((px - aw // 2) * (bw / aw))
         aligned[i] = np.roll(frames[i], shift=(dy, dx), axis=(0, 1))
 
     return aligned

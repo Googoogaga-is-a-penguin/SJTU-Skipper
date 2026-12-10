@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -294,9 +295,10 @@ class AgentService:
             if not isinstance(result, dict) or not isinstance(
                 result.get("accepted"), bool
             ):
-                raise RuntimeError("Agent runtime returned no message admission result")
+                raise TypeError("Agent runtime returned no message admission result")
             return result
         except Exception as exc:
+            logging.getLogger(__name__).exception("Agent message admission failed")
             return {"accepted": False, "reason": str(exc)}
 
     def can_resume(self, session_id: str) -> tuple[bool, str]:
@@ -482,17 +484,18 @@ class AgentService:
                             )
                         session.workspace.write(logical, str(data["content"]))
                 self._emit(name, session, step, on_event, **data)
-                if name == AgentEventType.FILE:
-                    self._ctx.ui.refresh(f"agent.file:{data.get('path', '')}")
             if not completed:
                 raise RuntimeError("Agent runtime ended without a result")
             if session.cancelled.is_set():
                 result.error = "Agent run cancelled"
         except Exception as exc:
+            logging.getLogger(__name__).exception("Agent run failed for %s", session_id)
             try:
                 self._runtime.cancel(session_id)
             except Exception:
-                pass  # Preserve the run failure if cancellation also fails.
+                logging.getLogger(__name__).exception(
+                    "Agent cancellation failed for %s", session_id
+                )
             session.runtime_ready = False
             result.error = str(exc)
         finally:
@@ -547,7 +550,6 @@ class AgentPlugin(Plugin):
         self.ctx = ctx
         self.service = AgentService(ctx)
         ctx.register_service("agent", self.service)
-        ctx.ui.register_action("agent.message", self._message, plugin_id=self.id)
 
         ctx.meta.register(
             "agent",
@@ -571,23 +573,8 @@ class AgentPlugin(Plugin):
         ]:
             ctx.events.define(evt_name, evt_desc)
 
-        ctx.logger.info("agent plugin ready; %s sessions", 0)
-
-    def _message(self, payload):
-        result = self.service.message(
-            str(payload.get("agent_session_id") or ""),
-            str(payload.get("message") or ""),
-        )
-        return {
-            "ok": result["accepted"],
-            "message": result.get("reason", ""),
-            "refresh": False,
-        }
-
     def teardown(self) -> None:
         ctx = self.ctx
-        if ctx is not None:
-            ctx.ui.unregister_action("agent.message")
         if self.service is not None:
             for item in self.service.list_sessions():
                 try:
@@ -598,3 +585,4 @@ class AgentPlugin(Plugin):
                             "Failed to close agent session %s", item["id"]
                         )
         self.service = None
+        self.ctx = None

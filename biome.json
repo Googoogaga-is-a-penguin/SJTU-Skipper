@@ -13,6 +13,7 @@
       "**/*.scss",
       "**/*.html",
       "**/*.htm",
+      "**/*.vue",
       "**/*.json",
       "**/*.jsonc",
       "**/*.md",
@@ -22,6 +23,7 @@
       "!!data",
       "!!node_modules",
       "!!src/ui/static/vendor",
+      "!!src/ui/static/dist",
       "!**/*.min.js",
       "!**/*.min.css"
     ]
@@ -37,7 +39,7 @@
   },
   "linter": {
     "enabled": true,
-    "includes": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"],
+    "includes": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.vue"],
     "rules": {
       "preset": "recommended",
       "suspicious": {
@@ -48,7 +50,7 @@
   },
   "assist": {
     "enabled": true,
-    "includes": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"],
+    "includes": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.vue"],
     "actions": {
       "preset": "recommended"
     }

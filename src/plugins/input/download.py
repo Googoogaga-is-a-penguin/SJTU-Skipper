@@ -163,7 +163,7 @@ class MediaDownloader:
                 on_progress=on_progress,
                 progress_interval=progress_interval,
             )
-        except Exception as exc:
+        except (httpx2.HTTPError, OSError, RuntimeError) as exc:
             return DownloadResult(None, 0, False, str(exc))
         try:
             return handle.wait()

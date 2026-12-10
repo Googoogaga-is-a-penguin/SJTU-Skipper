@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 from threading import RLock
@@ -10,8 +10,7 @@ import httpx2
 import numpy as np
 from numpy.typing import NDArray
 
-from core.settings_spec import SECRET_MASK, SettingsSpec, SettingType
-from core.ui import BlockType, FormInputType
+from core.settings_spec import SettingsSpec, SettingType
 
 if TYPE_CHECKING:
     from core.plugin import PluginContext
@@ -21,7 +20,6 @@ if TYPE_CHECKING:
 BASE_URL = "learning.embedding_base_url"
 MODEL = "learning.embedding_model"
 API_KEY = "learning.embedding_api_key"
-SAVE_ACTION = "learning.save_embedding_settings"
 _KEY_ENDPOINT = "learning.embedding_key_endpoint"
 
 _SPECS = (
@@ -38,8 +36,8 @@ _SPECS = (
     SettingsSpec(
         key=API_KEY,
         label="API 密钥（可选）",
-        type=SettingType.SECRET,
-        default="",
+        type=SettingType.STRING,
+        secret=True,
         hidden=True,
         nullable=True,
         readonly=True,
@@ -77,7 +75,6 @@ class EmbeddingSettings:
             ),
             plugin_id=ctx.plugin_id,
         )
-        ctx.ui.register_action(SAVE_ACTION, self._save)
 
     def optional_snapshot(self) -> EmbeddingConfig | None:
         with self._lock:
@@ -92,36 +89,6 @@ class EmbeddingSettings:
             raise EmbeddingError("请在设置的学情分区填写向量端点地址和模型 ID．")
         return config
 
-    def render(self) -> dict[str, Any]:
-        with self._lock:
-            config = self._read()
-        fields = []
-        for spec, value in zip(
-            _SPECS, (config.base_url, config.model, ""), strict=True
-        ):
-            fields.append(
-                {
-                    "name": spec.key,
-                    "label": spec.label,
-                    "type": spec.type,
-                    "input": FormInputType.PASSWORD
-                    if spec.secret
-                    else FormInputType.TEXT,
-                    "value": value,
-                    "placeholder": spec.placeholder,
-                    "description": spec.description,
-                    "secret": spec.secret,
-                    "is_set": bool(config.api_key) if spec.secret else bool(value),
-                    "secret_length": len(config.api_key) if spec.secret else 0,
-                }
-            )
-        return {
-            "type": BlockType.FORM,
-            "title": "向量模型",
-            "fields": fields,
-            "submit": {"label": "保存", "action": SAVE_ACTION},
-        }
-
     def _read(self) -> EmbeddingConfig:
         base_url = self._service.get(BASE_URL)
         key = (
@@ -130,40 +97,6 @@ class EmbeddingSettings:
             else ""
         )
         return EmbeddingConfig(base_url, self._service.get(MODEL), key or "")
-
-    def _save(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        nested = payload.get("values")
-        values = nested if isinstance(nested, Mapping) else payload
-        with self._lock:
-            old = self._read()
-            try:
-                base_url = _normalize_base_url(values.get(BASE_URL, old.base_url))
-                model = values.get(MODEL, old.model)
-                if not isinstance(model, str):
-                    raise EmbeddingError("请输入文本格式的模型 ID．")
-                key = values.get(API_KEY)
-                if key is None:
-                    key = ""
-                if not isinstance(key, str):
-                    raise EmbeddingError("请输入文本格式的 API 密钥．")
-                key = key.strip()
-                if key == SECRET_MASK:
-                    key = ""
-                if key and not base_url:
-                    raise EmbeddingError("保存 API 密钥前，请填写向量端点地址．")
-                if key and not (key.isascii() and key.isprintable() and " " not in key):
-                    raise EmbeddingError("API 密钥含空格或无效字符．请重新输入．")
-            except EmbeddingError as error:
-                return {"ok": False, "message": str(error)}
-            pending: dict[str, str | None] = {BASE_URL: base_url, MODEL: model.strip()}
-            if key:
-                pending[API_KEY] = key
-                pending[_KEY_ENDPOINT] = base_url
-            elif base_url != old.base_url:
-                pending[API_KEY] = None
-                pending[_KEY_ENDPOINT] = ""
-            self._service.set_many(pending, clear_secrets=True)
-        return {"ok": True, "message": "已保存向量模型设置．", "refresh": True}
 
 
 def _normalize_base_url(value: Any) -> str:
@@ -231,7 +164,7 @@ class EmbeddingClient:
             )
         try:
             return _decode_batch(response.json(), len(texts))
-        except (ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError):
             raise EmbeddingError(
                 "向量端点返回的数据不符合 OpenAI 兼容接口．请检查端点和模型 ID．"
             ) from None
@@ -239,7 +172,7 @@ class EmbeddingClient:
 
 def _decode_batch(payload: Any, size: int) -> EmbeddingBatch:
     if not isinstance(payload, dict):
-        raise ValueError
+        raise TypeError
     model = payload.get("model")
     data = payload.get("data")
     if (
@@ -253,7 +186,7 @@ def _decode_batch(payload: Any, size: int) -> EmbeddingBatch:
     vectors = None
     for item in data:
         if not isinstance(item, dict):
-            raise ValueError
+            raise TypeError
         index, values = item.get("index"), item.get("embedding")
         if type(index) is not int or not 0 <= index < size or index in seen:
             raise ValueError

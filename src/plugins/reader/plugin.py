@@ -1,38 +1,24 @@
-"""Reader plugin: display markdown documents (lecture notes) in reader pages.
-
-The notes plugin owns its files and gives the reader a list of
-``{key, label, path}`` documents. Each lecture has its own reader pages.
-The reader owns the selection menu. Plugins register actions for selected text.
-
-Q&A pairs written by such a menu item live *inside* the note file as
-``qa`` blocks (see :mod:`core.note_document`); the reader renders them with its
-own collapsible component and offers one-click deletion.
-"""
+"""Reader services for Markdown documents, selection actions, and Q&A."""
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 from core import note_document as qa
 from core.file_access import path_lock, publication_lock
 from core.navigation import current_navigation
 from core.plugin import Plugin, PluginContext
-from core.ui import BlockType, Side, render_markdown, render_toc
+from core.scheduler.workspace import normalize_rel_path
 
 from .types import SelectionKind
 
 PAGE_ID = "reader:main"
 PAGE_PREFIX = "reader:notes:"
-OPEN_ACTION = "reader.open"
-DELETE_QA_ACTION = "reader.qa_delete"
-COLLAPSE_QA_ACTION = "reader.qa_collapse"
 
 TocProvider = Callable[[str], tuple[str, list[dict[str, str]]]]
 
@@ -48,6 +34,22 @@ class ReaderService:
 
     def __init__(self, plugin: ReaderPlugin) -> None:
         self._plugin = plugin
+
+    def list_documents(self, class_id: str) -> dict[str, list[dict[str, Any]]]:
+        return self._plugin.list_documents(class_id)
+
+    def get_content(
+        self,
+        class_id: str,
+        source_kind: str,
+        phase: str,
+        path: str,
+        *,
+        step_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._plugin.get_content(
+            class_id, source_kind, phase, path, step_id=step_id
+        )
 
     def show(
         self,
@@ -181,52 +183,13 @@ class ReaderPlugin(Plugin):
 
         ctx.register_service("reader", ReaderService(self))
 
-        ctx.ui.add_page(
-            PAGE_ID,
-            "阅读",
-            render=lambda: self._render_page(PAGE_ID),
-            order=5,
-            plugin_id=self.id,
-        )
-        ctx.ui.add_tab(Side.RIGHT, "reader-toc", "目录", order=15, plugin_id=self.id)
-        ctx.ui.add_toolbox_item(
-            "reader-toc",
-            "reader.toc",
-            "",
-            render=self._render_toc,
-            order=0,
-            plugin_id=self.id,
-        )
-        ctx.ui.register_action(OPEN_ACTION, self._act_open, plugin_id=self.id)
-        ctx.ui.register_action(DELETE_QA_ACTION, self._act_delete_qa, plugin_id=self.id)
-        ctx.ui.register_action(
-            COLLAPSE_QA_ACTION, self._act_collapse_qa, plugin_id=self.id
-        )
-
     def teardown(self) -> None:
-
-        ctx = getattr(self, "ctx", None)
-        if ctx is None:
-            return
-        for action_id in (OPEN_ACTION, DELETE_QA_ACTION, COLLAPSE_QA_ACTION):
-            try:
-                ctx.ui.unregister_action(action_id)
-            except Exception:  # noqa: BLE001 - shutdown is best effort
-                pass
         with self._lock:
-            page_ids = list(self._states)
             self._states.clear()
             self._selection.clear()
             self._global_selection.clear()
-        for page_id in [PAGE_ID, *page_ids]:
-            try:
-                ctx.ui.remove_page(page_id)
-            except Exception:  # noqa: BLE001 - shutdown is best effort
-                pass
-        try:
-            ctx.ui.remove_tab("reader-toc")
-        except Exception:  # noqa: BLE001 - shutdown is best effort
-            pass
+            self._activity_providers.clear()
+            self._toc_provider = None
 
     def show(
         self,
@@ -267,18 +230,6 @@ class ReaderPlugin(Plugin):
             state["docs"] = cleaned
             state["owner"] = str(owner or "")
 
-        if not self.ctx.ui.has_page(page_id):
-            self.ctx.ui.add_page(
-                page_id,
-                str(title or "阅读"),
-                render=lambda pid=page_id: self._render_page(pid),
-                order=5,
-                plugin_id=self.id,
-            )
-        else:
-            self.ctx.ui.set_page_title(page_id, str(title or "阅读"))
-
-        self.ctx.ui.refresh("reader.show")
         if open_page:
             navigation = current_navigation()
             keys = {doc["key"] for doc in cleaned}
@@ -288,7 +239,8 @@ class ReaderPlugin(Plugin):
             navigation.doc = (
                 requested if requested in keys else cleaned[0]["key"] if cleaned else ""
             )
-            self.ctx.ui.open_page(page_id)
+            navigation.page = page_id
+        self.ctx.events.emit("reader.updated", page_id=page_id)
         return page_id
 
     def clear(self, page_key: str = "") -> None:
@@ -303,6 +255,135 @@ class ReaderPlugin(Plugin):
 
     def _page_id(self, page_key: str) -> str:
         return self.page_id_for(str(page_key or ""))
+
+    def list_documents(self, class_id: str) -> dict[str, list[dict[str, Any]]]:
+        class_id = normalize_rel_path(class_id)
+        result: dict[str, list[dict[str, Any]]] = {
+            "published": [],
+            "chunks": [],
+            "drafts": [],
+        }
+        root = self.ctx.data_dir / "classes" / class_id / "phases"
+        for phase_root in sorted(root.iterdir()) if root.is_dir() else []:
+            if not phase_root.is_dir():
+                continue
+            for path in sorted(phase_root.rglob("*.md")):
+                relative = path.relative_to(phase_root).as_posix()
+                kind = "chunk" if "chunk" in path.stem else "published"
+                result["chunks" if kind == "chunk" else "published"].append(
+                    self._document_item(relative, phase_root.name, kind)
+                )
+        drafts = self.ctx.data_dir / "tmp" / class_id
+        for phase_root in sorted(drafts.iterdir()) if drafts.is_dir() else []:
+            if not phase_root.is_dir():
+                continue
+            for step_root in sorted(phase_root.iterdir()):
+                if not step_root.is_dir():
+                    continue
+                for path in sorted(step_root.rglob("*.md")):
+                    relative = path.relative_to(step_root).as_posix()
+                    if relative.startswith("_deps/"):
+                        continue
+                    item = self._document_item(relative, phase_root.name, "draft")
+                    item["step_id"] = step_root.name.rsplit("-", 1)[0]
+                    item["path"] = f"{step_root.name}/{relative}"
+                    item["key"] = f"{phase_root.name}:{item['path']}"
+                    result["drafts"].append(item)
+        with self._lock:
+            states = [
+                dict(state)
+                for page_id, state in self._states.items()
+                if page_id == self._page_id(class_id)
+                or page_id.startswith(f"{self._page_id(class_id)}:")
+            ]
+        known = {
+            str((root / item["phase"] / item["path"]).resolve())
+            for group in ("published", "chunks")
+            for item in result[group]
+        }
+        for state in states:
+            for doc in state.get("docs", []):
+                if str(Path(doc["path"]).resolve()) in known:
+                    continue
+                item = dict(doc)
+                item.update(title=doc["label"], source_kind="published", phase="")
+                result["published"].append(item)
+        return result
+
+    @staticmethod
+    def _document_item(path: str, phase: str, kind: str) -> dict[str, Any]:
+        title = Path(path).stem
+        return {
+            "key": f"{phase}:{path}",
+            "label": title,
+            "title": title,
+            "path": path,
+            "phase": phase,
+            "source_kind": kind,
+        }
+
+    def get_content(
+        self,
+        class_id: str,
+        source_kind: str,
+        phase: str,
+        path: str,
+        *,
+        step_id: str | None = None,
+    ) -> dict[str, Any]:
+        class_id = normalize_rel_path(class_id)
+        documents = self.list_documents(class_id)
+        document = next(
+            (
+                item
+                for group in documents.values()
+                for item in group
+                if item["path"] == path
+                and item["phase"] == phase
+                and item["source_kind"] == source_kind
+                and item.get("step_id") == step_id
+            ),
+            None,
+        )
+        if document is None:
+            raise ValueError("Unknown reader document")
+        if not phase:
+            resolved = Path(path)
+        elif source_kind == "draft":
+            resolved = self.ctx.data_dir / "tmp" / class_id / phase / path
+        else:
+            resolved = (
+                self.ctx.data_dir / "classes" / class_id / "phases" / phase / path
+            )
+        with publication_lock(resolved.parent), path_lock(resolved):
+            content = resolved.read_text("utf-8")
+        qa_path = (
+            self.ctx.data_dir / "classes" / class_id / "phases" / "ask" / "qa.json"
+        )
+        qa_items = []
+        if qa_path.is_file():
+            with path_lock(qa_path):
+                stored = json.loads(qa_path.read_text("utf-8"))
+            items = stored if isinstance(stored, list) else stored.get("items", [])
+            qa_items = [item for item in items if item.get("target_path") == path]
+        qa_items.extend(
+            {
+                "id": block.id,
+                "question": block.question,
+                "answer": block.answer,
+                "intensity": block.intensity,
+                "status": block.status,
+                "collapsed": block.collapsed,
+            }
+            for block in qa.parse_blocks(content)
+        )
+        return {
+            "content": content,
+            "markdown": qa.strip_blocks(content),
+            "toc": [],
+            "qa_items": qa_items,
+            "readonly": source_kind == "draft",
+        }
 
     def register_selection_action(
         self,
@@ -345,7 +426,7 @@ class ReaderPlugin(Plugin):
                 page_id = self._as_page_id(text)
                 per_owner = self._selection.setdefault(page_id, {})
                 per_owner.setdefault(spec["owner"], {})[item_id] = spec
-        self.ctx.ui.refresh(f"reader.selection:{text or '*'}")
+        self.ctx.events.emit("reader.updated", page_id=text)
         return dict(spec)
 
     def unregister_selection_action(
@@ -378,7 +459,7 @@ class ReaderPlugin(Plugin):
             for key, spec in list(self._global_selection.items()):
                 if spec.get("owner") == owner:
                     self._global_selection.pop(key, None)
-        self.ctx.ui.refresh(f"reader.selection:purge:{owner}")
+        self.ctx.events.emit("reader.updated", owner=owner)
 
     def selection_actions(self, page: str, owner: str = "") -> list[dict[str, Any]]:
         """Return the menu items offered on *page* for a document of *owner*."""
@@ -554,48 +635,6 @@ class ReaderPlugin(Plugin):
             resolved.write_text(updated, "utf-8")
         return info
 
-    def _act_open(self, payload: dict[str, Any]) -> dict[str, Any]:
-        docs = payload.get("docs")
-        if not isinstance(docs, list) or not docs:
-            return {"ok": False, "message": "没有可显示的文稿"}
-        page_key = str(payload.get("page_key", "") or payload.get("session_id", ""))
-        page_id = self.show(
-            title=str(payload.get("title", "") or ""),
-            docs=[dict(doc) for doc in docs if isinstance(doc, dict)],
-            active=str(payload.get("active", "") or ""),
-            page_key=page_key,
-            owner=str(payload.get("owner", "") or ""),
-        )
-        return {"ok": True, "open_page": page_id}
-
-    def _act_delete_qa(self, payload: dict[str, Any]) -> dict[str, Any]:
-        path = str(payload.get("path", "") or "")
-        qa_id = str(payload.get("id", "") or "")
-        if not path or not qa_id:
-            return {"ok": False, "message": "缺少要删除的问答"}
-        resolved = self._known_path(path)
-        if resolved is None:
-            return {"ok": False, "message": "未知的文稿路径"}
-        try:
-            with publication_lock(resolved.parent), path_lock(resolved):
-                text = resolved.read_text("utf-8")
-                updated = qa.remove_block(text, qa_id)
-                if updated is None:
-                    return {"ok": False, "message": "未找到这条问答"}
-                resolved.write_text(updated, "utf-8")
-        except OSError as exc:
-            return {"ok": False, "message": f"写入失败：{exc}"}
-        return {"ok": True, "message": "已删除这条问答"}
-
-    def _act_collapse_qa(self, payload: dict[str, Any]) -> dict[str, Any]:
-        path = str(payload.get("path", "") or "")
-        qa_id = str(payload.get("id", "") or "")
-        collapsed = bool(payload.get("collapsed"))
-        if not path or not qa_id:
-            return {"ok": False, "message": "缺少要折叠的问答"}
-        self.qa_set_collapsed(path, qa_id, collapsed)
-        return {"ok": True}
-
     def _known_path(self, path: str | Path) -> Path | None:
         """Only documents the reader is actually displaying may be edited."""
 
@@ -613,169 +652,3 @@ class ReaderPlugin(Plugin):
                 except OSError:
                     continue
         return None
-
-    def _render_toc(self) -> list[dict[str, Any]]:
-        navigation = current_navigation()
-        with self._lock:
-            docs = self._states.get(navigation.page, {}).get("docs", [])
-            provider = self._toc_provider
-        if docs:
-            doc = next(
-                (item for item in docs if item["key"] == navigation.doc), docs[0]
-            )
-            docs = [doc]
-            page = ""
-        elif provider is not None and navigation.class_id:
-            page_key, docs = provider(navigation.class_id)
-            page = self.page_id_for(page_key)
-        else:
-            return []
-
-        blocks = []
-        for doc in docs:
-            path = Path(doc["path"])
-            with publication_lock(path.parent):
-                try:
-                    text = path.read_text("utf-8")
-                except FileNotFoundError:
-                    continue
-                except (OSError, UnicodeError):
-                    return [{"type": BlockType.TEXT, "text": "无法读取笔记目录．"}]
-            source, _, _ = _document_source(text)
-            href_prefix = (
-                f"?{urlencode({'page': page, 'doc': doc['key']})}" if page else ""
-            )
-            if html := render_toc(
-                source, document_id=doc["path"], href_prefix=href_prefix
-            ):
-                blocks.append({"type": BlockType.HTML, "html": html})
-        return blocks
-
-    def _render_page(self, page_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            state = dict(self._states.get(page_id) or {})
-            docs = [dict(doc) for doc in state.get("docs") or []]
-        if not docs:
-            return [{"type": BlockType.TEXT, "text": "没有可显示的文稿"}]
-
-        navigation = current_navigation()
-        active = navigation.doc if navigation.page == page_id else ""
-        if active not in {doc["key"] for doc in docs}:
-            active = docs[0]["key"]
-
-        tabs: list[dict[str, Any]] = []
-        with ExitStack() as stack:
-            for directory in sorted(
-                {Path(doc["path"]).resolve().parent for doc in docs}
-            ):
-                stack.enter_context(publication_lock(directory))
-            texts = {doc["path"]: _read_text(doc["path"]) for doc in docs}
-        for doc in docs:
-            text = texts[doc["path"]]
-            owner = str(doc.get("owner", "") or state.get("owner") or "")
-            blocks = _document_blocks(text, doc["path"])
-            with self._lock:
-                providers = tuple(self._activity_providers.values())
-            for block in blocks:
-                if (
-                    block.get("type") == BlockType.QA
-                    and block.get("status") == qa.QaStatus.PENDING
-                ):
-                    for provider in providers:
-                        activity = provider(doc["path"], block["id"])
-                        if activity is not None:
-                            block["activity"] = activity
-                            break
-            tabs.append(
-                {
-                    "title": doc["label"],
-                    "active": doc["key"] == active,
-                    "meta": {
-                        "doc_key": doc["key"],
-                        "path": doc["path"],
-                        "owner": owner,
-                        "page_id": page_id,
-                        "selection_actions": self.selection_actions(page_id, owner),
-                    },
-                    "blocks": blocks,
-                }
-            )
-
-        return [
-            {
-                "type": BlockType.TABS,
-                "id": page_id,
-                "tabs": tabs,
-            },
-        ]
-
-
-def _document_source(text: str) -> tuple[str, list[tuple[BlockType, object]], str]:
-    segments = qa.segments(text)
-    if all(kind != BlockType.QA for kind, _ in segments):
-        return text, segments, ""
-    prefix = f"<!--reader-qa-{sha256(text.encode()).hexdigest()}-"
-    # Keep footnote definitions in the same parse as references across Q&A blocks.
-    source = "\n\n".join(
-        str(payload) if kind == BlockType.MARKDOWN else f"{prefix}{index}-->"
-        for index, (kind, payload) in enumerate(segments)
-    )
-    return source, segments, prefix
-
-
-def _document_blocks(text: str, path: str) -> list[dict[str, Any]]:
-    if not text.strip():
-        return [{"type": BlockType.TEXT, "text": "（暂无内容）"}]
-
-    source, segments, prefix = _document_source(text)
-    remaining_html = render_markdown(source, document_id=path)
-    blocks: list[dict[str, Any]] = []
-    markdown_text = ""
-    for index, (kind, payload) in enumerate(segments):
-        if kind == BlockType.MARKDOWN:
-            markdown_text += str(payload)
-            continue
-        html, _, remaining_html = remaining_html.partition(f"{prefix}{index}-->")
-        if html.strip():
-            blocks.append(
-                {"type": BlockType.MARKDOWN, "text": markdown_text, "html": html}
-            )
-        markdown_text = ""
-        block = payload
-        assert isinstance(block, qa.QABlock)
-        blocks.append(
-            {
-                "type": BlockType.QA,
-                "id": block.id,
-                "path": path,
-                "ts": block.ts,
-                "status": block.status,
-                "intensity": block.intensity,
-                "collapsed": block.collapsed,
-                "question": block.question,
-                "answer": block.answer,
-                "answer_html": (
-                    render_markdown(
-                        block.answer,
-                        document_id=f"{path}:{block.id}:answer",
-                        heading_prefix=f"qa:{block.id}:",
-                    )
-                    if block.answer
-                    else ""
-                ),
-                "delete_action": DELETE_QA_ACTION,
-                "collapse_action": COLLAPSE_QA_ACTION,
-            }
-        )
-    if remaining_html.strip():
-        blocks.append(
-            {"type": BlockType.MARKDOWN, "text": markdown_text, "html": remaining_html}
-        )
-    return blocks or [{"type": BlockType.TEXT, "text": "（暂无内容）"}]
-
-
-def _read_text(path: str) -> str:
-    try:
-        return Path(path).read_text("utf-8")
-    except OSError:
-        return ""

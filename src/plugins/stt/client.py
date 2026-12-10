@@ -283,7 +283,7 @@ class STTClient:
         try:
             result = response.json()
             if not isinstance(result, dict) or not isinstance(result["segments"], list):
-                raise ValueError
+                raise TypeError
             return result
         except (ValueError, KeyError, TypeError) as exc:
             raise SttError(

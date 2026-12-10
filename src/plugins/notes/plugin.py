@@ -1,60 +1,35 @@
 from core.plugin import Plugin
+from core.scheduler import TaskState
 
 from .pipeline import NotesPipeline
-from .types import GenerationState, NoteKind, NotePublication
-from .view import NotesView
+from .types import NotePublication
 
 
 class NotesService:
-    def __init__(self, pipeline, view):
+    def __init__(self, pipeline):
         self.pipeline = pipeline
-        self.view = view
-
-    def set_gap_filler(self, handler):
-        self.view.gap_filler = handler
 
     @property
     def busy(self):
-        return self.pipeline.status()["generation_state"] == GenerationState.GENERATING
+        return any(
+            p.phase == "note" and p.state != TaskState.COMPLETED
+            for p in self.pipeline.ctx.scheduler.snapshot().phases
+        )
 
-    def start(self, session_id=None):
-        return self.pipeline.start(session_id)
+    def generate(self, class_id, instruction=None, resume_session=False):
+        return self.pipeline.generate(class_id, instruction, resume_session)
 
-    def finalize(self, session_id=None):
-        return self.pipeline.finalize(session_id)
+    def status(self, class_id=None):
+        return self.pipeline.status(class_id)
 
-    def status(self, session_id=None):
-        return self.pipeline.status(session_id)
+    def stop(self, class_id):
+        return self.pipeline.stop(class_id)
 
-    def stop(self, session_id=None):
-        return self.pipeline.stop(session_id)
-
-    def reset(self, session_id=None):
-        return self.pipeline.reset(session_id)
-
-    def delete(self, session_id=None):
-        return self.pipeline.delete(session_id)
-
-    def draft_paths(self, session_id=None):
-        return self.pipeline.draft_paths(session_id)
-
-    def source_path(self, session_id=None):
-        return self.pipeline.source_path(session_id)
+    def source_path(self, class_id):
+        return self.pipeline.source_path(class_id)
 
     def note_files(self, kind=NotePublication.FINAL):
         return self.pipeline.note_files(kind)
-
-    def running_tasks(self):
-        return self.pipeline.running_tasks()
-
-    def open_notes(self, session_id, doc=NoteKind.KNOWLEDGE):
-        return self.view.open_notes(session_id, doc)
-
-    def open_logs(self, session_id):
-        return self.view.open_logs(session_id)
-
-    def open_chunk_notes(self, session_id, doc=NoteKind.KNOWLEDGE):
-        return self.view.open_chunk_notes(session_id, doc)
 
 
 class NotesPlugin(Plugin):
@@ -67,20 +42,14 @@ class NotesPlugin(Plugin):
         self.telemetry = ctx.service("telemetry")
         scope = (
             self.telemetry.scope("sjtu_skipper.notes", owner=self.id)
-            if self.telemetry is not None
+            if self.telemetry
             else None
         )
         self.pipeline = NotesPipeline()
         self.pipeline.setup(ctx, telemetry_scope=scope)
-        self.view = NotesView()
-        self.view.setup(ctx, self.pipeline)
-        self.reader = ctx.require("reader")
-        self.reader.set_toc_provider(self.view.toc_documents)
-        ctx.register_service(self.id, NotesService(self.pipeline, self.view))
+        ctx.register_service(self.id, NotesService(self.pipeline))
 
     def teardown(self):
-        self.reader.set_toc_provider(None)
-        self.view.teardown()
         self.pipeline.teardown()
         if self.telemetry is not None:
             self.telemetry.unregister_owner(self.id)

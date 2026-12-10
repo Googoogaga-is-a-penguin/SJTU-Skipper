@@ -65,7 +65,7 @@ def require_check(context):
 class DocumentSTCPlugin(Plugin):
     id = "document_stc"
     requires = ("settings", "agent")
-    optional_requires = ("notes", "teaching")
+    optional_requires = ("notes",)
 
     def setup(self, ctx: PluginContext) -> None:
         self.ctx = ctx
@@ -113,14 +113,10 @@ class DocumentSTCPlugin(Plugin):
             if enabled:
                 registered = {role["id"] for role in self.agent.list_roles()}
                 writers = tuple(
-                    role
-                    for role in ("note_chunk", "note_writer", "teaching_plan")
-                    if role in registered
+                    role for role in ("note_chunk", "note_writer") if role in registered
                 )
                 reviewers = tuple(
-                    role
-                    for role in ("note_review", "teaching_review")
-                    if role in registered
+                    role for role in ("note_review",) if role in registered
                 )
                 if writers or reviewers:
                     self.agent.register_extension(

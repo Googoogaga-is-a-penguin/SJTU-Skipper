@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import (
     Any,
-    Optional,
+    Self,
     TypeVar,
 )
 from urllib.parse import urlparse
@@ -32,7 +32,7 @@ from .models import (
     User,
 )
 
-ParamInput = Optional[Mapping[str, Any] | Sequence[tuple[str, Any]]]
+ParamInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 T = TypeVar("T")
 
 
@@ -67,7 +67,7 @@ class CanvasClient:
         if self._owns_client:
             self._client.close()
 
-    def __enter__(self) -> CanvasClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> None:

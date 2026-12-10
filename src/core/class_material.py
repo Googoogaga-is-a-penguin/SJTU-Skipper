@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
-from collections import Counter
 from pathlib import Path
 
-from core.coverage import CoverageStore
-from core.media import MediaKind
-from core.streams import StreamKind
+from core.scheduler import PhaseWorkspace
 
 logger = logging.getLogger(__name__)
 
@@ -39,51 +36,21 @@ def read_log(path: Path) -> list[dict]:
 
 
 def collect_material(ctx, session_id: str) -> list[dict]:
+    workspace = PhaseWorkspace(ctx.data_dir, session_id, "prepare")
     result = []
-    session = ctx.streams.get_session(session_id)
-    video_coverage = None
     for stream, filename in (
-        (StreamKind.TRANSCRIPT, "transcript.jsonl"),
-        (StreamKind.VISUAL, "visual.jsonl"),
+        ("transcript", "transcript.jsonl"),
+        ("visual", "visual.jsonl"),
     ):
-        records = read_log(ctx.data_dir / "sessions" / session_id / filename)
-        if session is not None:
-
-            def identity(record):
-                return (
-                    round(float(record["start"]), 3)
-                    if record.get("start") is not None
-                    else None,
-                    round(float(record["end"]), 3)
-                    if record.get("end") is not None
-                    else None,
-                    record.get("text"),
-                )
-
-            known = Counter(identity(record) for record in records)
-            for item in getattr(session, stream).items_since(0):
-                record = {"text": item.text, "start": item.start, "end": item.end}
-                key = identity(record)
-                if known[key]:
-                    known[key] -= 1
-                else:
-                    records.append(record)
-        for record in records:
-            if stream == StreamKind.VISUAL and record.get("error"):
-                if video_coverage is None:
-                    video_coverage = CoverageStore(ctx.data_dir, session_id)
-                if video_coverage.covers(
-                    MediaKind.VIDEO, record["start"], record["end"]
-                ):
-                    continue
+        for record in read_log(workspace.resolve(filename)):
+            if record.get("error") and not record.get("text"):
                 error = record["error"]
-                record = {
-                    **record,
-                    "text": (
-                        f"该时间段未取得板书：{error['message']} "
-                        f"({error['code']}, attempts={error['attempts']})"
-                    ),
-                }
+                message = (
+                    error.get("message", str(error))
+                    if isinstance(error, dict)
+                    else str(error)
+                )
+                record = {**record, "text": message}
             if str(record.get("text", "")).strip():
                 result.append({**record, "stream": stream, "origin": session_id})
     result.sort(
@@ -103,7 +70,7 @@ def render(records: list[dict]) -> str:
         stamp = "manual" if start is None else f"{float(start):.3f}s"
         label = (
             ("板书识别缺口" if record.get("error") else "板书增量")
-            if record["stream"] == StreamKind.VISUAL
+            if record["stream"] == "visual"
             else "讲授"
         )
         if record.get("error") and record.get("end") is not None:

@@ -68,6 +68,7 @@
             "*.scss"
             "*.html"
             "*.htm"
+            "*.vue"
             "*.json"
             "*.jsonc"
             "*.md"

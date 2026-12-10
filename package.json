@@ -3,9 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "bun run check:types && bun run check:lint",
+    "check": "bun run check:types && bun run check:ui && bun run check:lint",
     "check:types": "tsc --project tsconfig.json",
-    "check:lint": "biome lint --error-on-warnings ."
+    "check:ui": "tsc --project src/frontend/tsconfig.json",
+    "check:lint": "biome lint --error-on-warnings .",
+    "build:ui": "bun run src/frontend/build.ts"
   },
   "engines": {
     "bun": ">=1.4.4"
@@ -23,9 +25,16 @@
     "@opentelemetry/resources": "3.1.1",
     "@opentelemetry/sdk-logs": "3.1.1",
     "@opentelemetry/sdk-metrics": "3.1.1",
-    "@opentelemetry/sdk-trace": "3.1.1"
+    "@opentelemetry/sdk-trace": "3.1.1",
+    "hls.js": "1.6.15",
+    "katex": "0.16.27",
+    "modern-normalize": "3.0.1",
+    "mpegts.js": "1.8.0",
+    "vue": "3.5.25"
   },
   "devDependencies": {
-    "@types/bun": "1.4.5"
+    "@types/bun": "1.4.5",
+    "@types/katex": "0.16.7",
+    "@vue/compiler-sfc": "3.5.25"
   }
 }

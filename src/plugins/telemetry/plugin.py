@@ -38,7 +38,7 @@ _SETTINGS = (
     SettingsSpec(
         "telemetry.headers",
         "OTLP 请求头",
-        SettingType.SECRET,
+        SettingType.STRING,
         default="",
         description="JSON 对象或逗号分隔的 Key=Value",
         group="OpenTelemetry",

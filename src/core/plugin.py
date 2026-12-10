@@ -16,8 +16,6 @@ from typing import Any
 from .events import EventBus
 from .meta import MetaRegistry
 from .services import ServiceRegistry
-from .streams import StreamHub
-from .ui import Side, UIManager
 
 
 class PluginError(RuntimeError):
@@ -49,139 +47,6 @@ class Plugin:
 
 
 # Scoped registries share manager state and attach plugin ownership for teardown.
-
-
-class _ScopedUI(UIManager):
-    __slots__ = ("_scope_plugin_id",)
-
-    def __init__(self, target: UIManager, plugin_id: str) -> None:
-        self.__dict__ = target.__dict__
-        self._scope_plugin_id = plugin_id
-
-    def add_tab(
-        self,
-        side: Side,
-        id: str,
-        title: str,
-        *,
-        icon: str | None = None,
-        order: float = 0,
-        plugin_id: str = "",
-    ) -> Any:
-        return super().add_tab(
-            side,
-            id,
-            title,
-            icon=icon,
-            order=order,
-            plugin_id=plugin_id or self._scope_plugin_id,
-        )
-
-    def add_toolbox_item(
-        self,
-        tab_id: str,
-        id: str,
-        title: str,
-        *,
-        description: str = "",
-        order: float = 0,
-        render: Any = None,
-        plugin_id: str = "",
-        page_id: str | None = None,
-    ) -> Any:
-        return super().add_toolbox_item(
-            tab_id,
-            id,
-            title,
-            description=description,
-            order=order,
-            render=render,
-            plugin_id=plugin_id or self._scope_plugin_id,
-            page_id=page_id,
-        )
-
-    def add_page(
-        self,
-        id: str,
-        title: str,
-        *,
-        render: Any = None,
-        icon: str | None = None,
-        order: float = 0,
-        closable: bool = True,
-        plugin_id: str = "",
-    ) -> Any:
-        return super().add_page(
-            id,
-            title,
-            render=render,
-            icon=icon,
-            order=order,
-            closable=closable,
-            plugin_id=plugin_id or self._scope_plugin_id,
-        )
-
-    def register_action(
-        self, action_id: str, handler: Any, *, plugin_id: str = ""
-    ) -> None:
-        owner = self._scope_plugin_id
-        if plugin_id and plugin_id != owner:
-            raise PluginError(
-                f"Plugin '{owner}' cannot register UI actions for '{plugin_id}'"
-            )
-        if not action_id.startswith(f"{owner}."):
-            raise PluginError(
-                f"Plugin '{owner}' must register UI actions under "
-                f"'{owner}.*', not {action_id!r}"
-            )
-        super().register_action(action_id, handler, plugin_id=owner)
-
-    def unregister_action(
-        self, action_id: str, *, plugin_id: str | None = None
-    ) -> None:
-        owner = self._scope_plugin_id
-        if plugin_id and plugin_id != owner:
-            raise PluginError(
-                f"Plugin '{owner}' cannot unregister UI actions for '{plugin_id}'"
-            )
-        super().unregister_action(action_id, plugin_id=owner)
-
-    def register_command(
-        self,
-        command_id: str,
-        title: str,
-        *,
-        icon: str = "",
-        description: str = "",
-        category: str = "",
-        order: float = 0,
-        page_id: str | None = None,
-        action: str | None = None,
-        keywords: str = "",
-        plugin_id: str = "",
-    ) -> None:
-        super().register_command(
-            command_id,
-            title,
-            icon=icon,
-            description=description,
-            category=category,
-            order=order,
-            page_id=page_id,
-            action=action,
-            keywords=keywords,
-            plugin_id=plugin_id or self._scope_plugin_id,
-        )
-
-    def register_task_provider(self, provider: Any, *, plugin_id: str = "") -> None:
-        super().register_task_provider(
-            provider, plugin_id=plugin_id or self._scope_plugin_id
-        )
-
-    def set_status_provider(self, provider: Any, *, plugin_id: str = "") -> None:
-        super().set_status_provider(
-            provider, plugin_id=plugin_id or self._scope_plugin_id
-        )
 
 
 class _ScopedEvents(EventBus):
@@ -250,14 +115,6 @@ class _ScopedServices(ServiceRegistry):
         super().register(name, obj, plugin_id=plugin_id)
 
 
-def _scoped_ui(ui: Any, plugin_id: str) -> Any:
-    if not plugin_id or ui is None or isinstance(ui, _ScopedUI):
-        return ui
-    if isinstance(ui, UIManager):
-        return _ScopedUI(ui, plugin_id)
-    return ui
-
-
 def _scoped_events(bus: Any, plugin_id: str) -> Any:
     if not plugin_id or bus is None or isinstance(bus, _ScopedEvents):
         return bus
@@ -279,19 +136,16 @@ class PluginContext:
     plugin_id: str
     data_dir: Path
     events: EventBus
-    streams: StreamHub
     llm: Any
-    ui: Any
     services: ServiceRegistry
     meta: MetaRegistry
     logger: logging.Logger
-    # Filled in by the manager from the plugin declaration.  ``None`` disables
-    # the DAG boundary check (used by unit tests that build a context by hand).
+    scheduler: Any = None
+    # None disables dependency checks for manually created contexts.
     allowed_dependencies: set[str] | None = None
     declared_provides: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
-        self.ui = _scoped_ui(self.ui, self.plugin_id)
         self.events = _scoped_events(self.events, self.plugin_id)
         self.meta = _scoped_meta(self.meta, self.plugin_id)
         if (
@@ -341,9 +195,13 @@ class PluginContext:
         extra = " ".join(f"{k}={v!r}" for k, v in fields.items())
         self.logger.log(level, f"{message} {extra}".rstrip())
 
-    def session_dir(self, session_id: str | None = None) -> Path:
-        sid = session_id or self.streams.current.session_id
-        path = self.data_dir / "sessions" / sid
+    def class_dir(self, class_id: str) -> Path:
+        path = self.data_dir / "classes" / class_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def phase_dir(self, class_id: str, phase: str) -> Path:
+        path = self.class_dir(class_id) / "phases" / phase
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -474,15 +332,13 @@ class PluginManager:
         services: ServiceRegistry,
         meta: MetaRegistry,
         context_factory: ContextFactory,
-        ui: UIManager | None = None,
-        streams: StreamHub | None = None,
+        scheduler: Any = None,
     ) -> None:
         self._bus = bus
         self._services = services
         self._meta = meta
         self._context_factory = context_factory
-        self._ui = ui
-        self._streams = streams
+        self._scheduler = scheduler
         self._plugins: dict[str, Plugin] = {}
         self._origins: dict[str, str] = {}
         self._order: list[str] = []
@@ -533,22 +389,6 @@ class PluginManager:
             if dep in plugins and dep not in deps and dep != plugin.id:
                 deps.append(dep)
         return deps
-
-    def _check_action_usage(self, plugin: Plugin, loaded: set[str]) -> None:
-        """Every declared UI action must exist and belong to a loaded plugin."""
-
-        for action_id in plugin.uses_actions:
-            owner = self._ui.action_owner(action_id) if self._ui is not None else None
-            if owner is None:
-                raise PluginError(
-                    f"plugin {plugin.id!r} declares uses_actions={action_id!r} but "
-                    "no plugin registered that UI action"
-                )
-            if owner not in loaded:
-                raise PluginError(
-                    f"plugin {plugin.id!r} uses UI action {action_id!r} owned by "
-                    f"unloaded plugin {owner!r}"
-                )
 
     def _sort(self) -> list[str]:
         plugins = self._plugins
@@ -648,14 +488,6 @@ class PluginManager:
                 raise PluginError(f"plugin {pid!r} setup failed: {exc}") from exc
             with self._lock:
                 self._loaded.append(pid)
-        with self._lock:
-            loaded = set(self._loaded)
-        for pid in order:
-            try:
-                self._check_action_usage(self._plugins[pid], loaded)
-            except PluginError:
-                self.teardown()
-                raise
         return order
 
     def load_plugin(self, plugin_or_spec: Plugin | type[Plugin] | str) -> Plugin:
@@ -720,27 +552,16 @@ class PluginManager:
         if unregistered:
             try:
                 plugin.teardown()
-            except Exception:  # noqa: BLE001 - best effort
-                pass
+            except Exception:
+                logging.getLogger("lecture_agent.plugins").exception(
+                    "plugin %s teardown after service validation failed", pid
+                )
             self._cleanup_plugin(pid)
             _rollback()
             raise PluginError(
                 f"plugin {pid!r} declared provides={plugin.provides!r} but never "
                 f"registered {unregistered!r}"
             )
-
-        with self._lock:
-            loaded = set(self._loaded) | {pid}
-        try:
-            self._check_action_usage(plugin, loaded)
-        except PluginError:
-            try:
-                plugin.teardown()
-            except Exception:  # noqa: BLE001 - best effort
-                pass
-            self._cleanup_plugin(pid)
-            _rollback()
-            raise
 
         with self._lock:
             if pid not in self._loaded:
@@ -837,6 +658,8 @@ class PluginManager:
         return loaded
 
     def _cleanup_plugin(self, pid: str) -> None:
+        if self._scheduler is not None:
+            self._scheduler.unregister_pools(pid)
         self._bus.remove_plugin(pid)
         self._meta.remove_plugin(pid)
         agent = self._services.get("agent")
@@ -850,7 +673,7 @@ class PluginManager:
                 )
         llm = self._services.get("llm")
         drop_roles = getattr(llm, "unregister_roles", None)
-        if callable(drop_roles):
+        if callable(drop_roles) and self._services.owner("llm") != pid:
             try:
                 drop_roles(pid)
             except Exception:
@@ -858,10 +681,6 @@ class PluginManager:
                     "role cleanup failed for plugin %s", pid
                 )
         self._services.remove_plugin(pid)
-        if self._ui is not None:
-            self._ui.remove_plugin(pid)
-        if self._streams is not None:
-            self._streams.remove_plugin(pid)
         settings = self._services.get("settings")
         unregister = getattr(settings, "unregister", None)
         if callable(unregister):

@@ -1,16 +1,10 @@
-"""Manage LLM configuration, endpoint discovery, and device login.
-
-The client owns settings navigation. SettingsView builds the pages, and runtime
-methods write the configuration.
-"""
+"""Provide LLM catalog, configuration, credentials, and device login services."""
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
-import webbrowser
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -19,39 +13,13 @@ from typing import Any
 from agent_runtime.client import RuntimeClient
 from core.agent_types import IpcMethod
 from core.plugin import Plugin, PluginContext
-from core.ui import BlockType
 from integrations.opencode_go import (
     OpenCodeGoError,
     poll_device_token,
     start_device_flow,
 )
 
-from .settings_view import (
-    PAGE_ID,
-    PRESETS,
-    SettingsView,
-    providers,
-    role_titles,
-    roles_using,
-)
-
 logger = logging.getLogger("lecture_agent.plugin.llm")
-
-_ACTIONS = (
-    "llm.configure",
-    "llm.credentials",
-    "llm.logout",
-    "llm.opencode_login",
-    "llm.opencode_cancel",
-    "llm.provider.save",
-    "llm.provider.remove",
-    "llm.check",
-    "llm.model.add",
-    "llm.model.add_all",
-    "llm.definition.save",
-    "llm.model.remove",
-    "llm.role.save",
-)
 
 
 class ProviderAuth(StrEnum):
@@ -70,11 +38,6 @@ class ProviderSource(StrEnum):
     PROJECT = "project"
 
 
-def _values(payload: Mapping[str, Any]) -> Mapping[str, Any]:
-    nested = payload.get("values")
-    return nested if isinstance(nested, Mapping) else payload
-
-
 @dataclass
 class LoginFlow:
     """One OpenCode device authorization in flight."""
@@ -84,6 +47,77 @@ class LoginFlow:
     cancel: threading.Event
     expires_at: float
     thread: threading.Thread | None = None
+
+
+class LLMService:
+    def __init__(self, plugin: LLMPlugin) -> None:
+        self._plugin = plugin
+
+    def _runtime(self) -> RuntimeClient:
+        runtime = self._plugin._runtime
+        if runtime is None:
+            raise RuntimeError("The LLM runtime is unavailable")
+        return runtime
+
+    def call(self, method: IpcMethod, **params: Any) -> dict[str, Any]:
+        return self._plugin._call(method, **params)
+
+    def stream(self, method: IpcMethod, **params: Any):
+        return self._runtime().stream(method, **params)
+
+    def register_role(self, owner, role, title, *, input=("text",)):
+        self._runtime().register_role(owner, role, title, input=input)
+
+    def unregister_roles(self, owner):
+        self._runtime().unregister_roles(owner)
+
+    def list_roles(self):
+        return self._runtime().list_roles()
+
+    def set_callback_handler(self, handler):
+        self._runtime().set_callback_handler(handler)
+
+    def session_transcript(self, session_id):
+        return self._runtime().session_transcript(session_id)
+
+    def cancel(self, session_id):
+        return self._runtime().cancel(session_id)
+
+    def close(self):
+        self._runtime().close()
+
+    def catalog(self):
+        return self._plugin.catalog()
+
+    def discover(self, provider):
+        return self._plugin.discover(provider)
+
+    def named_provider(self, provider):
+        return self._plugin.named_provider(provider)
+
+    def set_provider(self, provider, **definition):
+        return self._plugin.set_provider(provider, **definition)
+
+    def remove_provider(self, provider):
+        return self._plugin.remove_provider(provider)
+
+    def set_models(self, provider, models):
+        return self._plugin.set_models(provider, models)
+
+    def set_role(self, role, selector):
+        return self._plugin.set_role(role, selector)
+
+    def set_credentials(self, provider, key):
+        return self._plugin.set_credentials(provider, key)
+
+    def delete_credentials(self, provider):
+        return self._plugin.delete_credentials(provider)
+
+    def opencode_login(self, provider, *, force=False):
+        return self._plugin.opencode_login(provider, force=force)
+
+    def opencode_cancel(self):
+        return self._plugin.opencode_cancel()
 
 
 class LLMPlugin(Plugin):
@@ -97,46 +131,86 @@ class LLMPlugin(Plugin):
         self._runtime: RuntimeClient | None = None
         self._telemetry: Any = None
         self._unsubscribe_telemetry = None
-        self._ctx: PluginContext | None = None
         self._login_lock = threading.RLock()
         self._login: LoginFlow | None = None
         self._login_status = ""
-        # Last endpoint check per provider: {"models": [...], "error": str}.
-        self._checks: dict[str, dict[str, Any]] = {}
 
     def setup(self, ctx: PluginContext) -> None:
-        self._ctx = ctx
         self._settings = ctx.require("settings")
-        telemetry = ctx.service("telemetry")
-        self._telemetry = telemetry
+        self._telemetry = ctx.service("telemetry")
         runtime = RuntimeClient(
-            ctx.data_dir, settings=self._settings, telemetry=telemetry
+            ctx.data_dir, settings=self._settings, telemetry=self._telemetry
         )
         self._runtime = runtime
-        if telemetry is not None:
-            self._unsubscribe_telemetry = telemetry.on_config_change(
+        if self._telemetry is not None:
+            self._unsubscribe_telemetry = self._telemetry.on_config_change(
                 lambda cfg: runtime.configure_telemetry(cfg.to_runtime_dict()),
                 owner=self.id,
             )
-        ctx.register_service("llm", runtime)
-        handlers = (
-            self._handle_configure,
-            self._handle_credentials,
-            self._handle_logout,
-            self._handle_opencode_login,
-            self._handle_opencode_cancel,
-            self._handle_provider_save,
-            self._handle_provider_remove,
-            self._handle_check,
-            self._handle_model_add,
-            self._handle_model_add_all,
-            self._handle_definition_save,
-            self._handle_model_remove,
-            self._handle_role_save,
+        ctx.register_service("llm", LLMService(self))
+
+    def catalog(self) -> dict[str, Any]:
+        result = self._call(IpcMethod.CATALOG)
+        with self._login_lock:
+            result["login"] = self._login_state()
+            result["login_status"] = self._login_status
+        return result
+
+    def discover(self, provider: str) -> dict[str, Any]:
+        return self._call(IpcMethod.DISCOVER, provider=provider)
+
+    def named_provider(self, provider: str) -> dict[str, Any]:
+        return next(
+            item
+            for item in self.catalog().get("providers", [])
+            if item["id"] == provider
         )
-        for action, handler in zip(_ACTIONS, handlers):
-            ctx.ui.register_action(action, handler, plugin_id=self.id)
-        self._settings.register_section("llm", "LLM", self._render_settings)
+
+    def set_provider(self, provider: str, **definition: Any) -> dict[str, Any]:
+        models = definition.pop("models", None)
+        if models is not None:
+            catalog = self._call(IpcMethod.CATALOG)
+            current = catalog["definitions"]["models"]["providers"].get(provider, {})
+            updated = {**current, **definition, "models": models}
+            if "base_url" in updated:
+                updated["baseUrl"] = updated.pop("base_url").strip().rstrip("/")
+            return self._call(IpcMethod.PROVIDER_SET, id=provider, definition=updated)
+        return self._call(IpcMethod.PROVIDER_SET, id=provider, **definition)
+
+    def remove_provider(self, provider: str) -> dict[str, Any]:
+        return self._call(IpcMethod.PROVIDER_REMOVE, provider=provider)
+
+    def set_models(
+        self, provider: str, models: list[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        return self._call(IpcMethod.MODELS_SET, provider=provider, models=models)
+
+    def set_role(self, role: str, selector: str) -> dict[str, Any]:
+        return self._call(IpcMethod.ROLE_SET, role=role, selector=selector)
+
+    def set_credentials(self, provider: str, key: str) -> dict[str, Any]:
+        return self._call(IpcMethod.CREDENTIALS, provider=provider, key=key)
+
+    def delete_credentials(self, provider: str) -> dict[str, Any]:
+        return self._call(IpcMethod.LOGOUT, provider=provider)
+
+    def opencode_login(self, provider: str, *, force: bool = False) -> dict[str, Any]:
+        result = self._start_login(provider, force=force)
+        with self._login_lock:
+            result["login"] = self._login_state()
+            result["login_status"] = self._login_status
+        return result
+
+    def opencode_cancel(self) -> dict[str, Any]:
+        self._cancel_login()
+        with self._login_lock:
+            self._login_status = "已取消授权．"
+        return {
+            "ok": True,
+            "message": "已取消授权．",
+            "login": None,
+            "login_status": "已取消授权．",
+        }
 
     def teardown(self) -> None:
         if self._unsubscribe_telemetry is not None:
@@ -145,18 +219,9 @@ class LLMPlugin(Plugin):
             self._telemetry.unregister_owner(self.id)
         self._telemetry = None
         self._cancel_login()
-        if self._settings is not None:
-            self._settings.unregister_section("llm")
-        if self._ctx is not None:
-            for action in _ACTIONS:
-                self._ctx.ui.unregister_action(action)
         if self._runtime is not None:
             self._runtime.close()
         self._runtime = None
-
-    def _refresh(self) -> None:
-        if self._ctx is not None:
-            self._ctx.ui.refresh(PAGE_ID)
 
     def _call(self, method: IpcMethod, **params: Any) -> dict[str, Any]:
         if self._runtime is None:
@@ -171,392 +236,6 @@ class LLMPlugin(Plugin):
                 if provider.get("source"):
                     provider["source"] = ProviderSource(provider["source"])
         return result
-
-    def _catalog(self) -> dict[str, Any]:
-        return self._call(IpcMethod.CATALOG)
-
-    # ------------------------------------------------------------------ view
-
-    def _render_settings(self) -> list[dict[str, Any]]:
-        try:
-            catalog = self._catalog()
-        except Exception as exc:
-            logger.exception("failed to read the LLM catalog")
-            return [
-                {"type": BlockType.HTML, "html": '<h3 class="ui-title mb-0">LLM</h3>'},
-                {
-                    "type": BlockType.TEXT,
-                    "text": f"运行时不可用：{exc}．修改配置前请先解决启动问题．",
-                },
-            ]
-        view = SettingsView(
-            catalog,
-            self._checks,
-            login=self._login_state(),
-            status=self._login_status,
-        )
-        return [
-            {
-                "type": BlockType.TABS,
-                "id": PAGE_ID,
-                "layout": "settings-pages",
-                "tabs": view.blocks(),
-            }
-        ]
-
-    # --------------------------------------------------------------- helpers
-
-    def _models_for(
-        self, catalog: Mapping[str, Any], provider: str
-    ) -> list[dict[str, Any]]:
-        definitions = catalog.get("definitions", {}).get("models", {})
-        return [
-            dict(model)
-            for model in definitions.get("providers", {})
-            .get(provider, {})
-            .get("models", [])
-        ]
-
-    @staticmethod
-    def _model_payload(models: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        """Preserve complete model definitions for the runtime."""
-        return [dict(model) for model in models]
-
-    def _write_models(
-        self, provider: str, models: list[Mapping[str, Any]]
-    ) -> dict[str, Any]:
-        return self._call(
-            IpcMethod.MODELS_SET,
-            provider=provider,
-            models=self._model_payload(models),
-        )
-
-    # -------------------------------------------------------- provider actions
-
-    def _handle_provider_save(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        preset = str(values.get("preset") or "")
-        defaults = PRESETS.get(preset, {})
-        provider = str(values.get("provider") or "").strip()
-        if not provider and preset and preset != "custom":
-            provider = preset
-        if not provider:
-            return {"ok": False, "message": "请填写提供方标识．", "refresh": False}
-        base_url = str(values.get("base_url") or "").strip() or defaults.get(
-            "base_url", ""
-        )
-        api = str(values.get("api") or "").strip() or defaults.get(
-            "api", "openai-completions"
-        )
-        auth = str(values.get("auth") or "").strip() or defaults.get("auth", "apiKey")
-        key = values.get("key")
-        known = {item["id"] for item in providers(self._catalog())}
-        try:
-            if isinstance(key, str) and key.strip():
-                self._call(IpcMethod.CREDENTIALS, provider=provider, key=key)
-            self._call(
-                IpcMethod.PROVIDER_SET,
-                id=provider,
-                base_url=base_url,
-                api=api,
-                auth=auth,
-            )
-        except Exception as exc:  # noqa: BLE001 - shown as a toast
-            return {
-                "ok": False,
-                "message": f"保存提供方失败：{exc}．",
-                "refresh": False,
-            }
-        self._checks.pop(provider, None)
-        self._refresh()
-        if provider in known:
-            return {
-                "ok": True,
-                "message": f"已保存 {provider}；需要时在「模型」页检查端点．",
-                "refresh": True,
-            }
-        return {
-            "ok": True,
-            "message": f"已接入 {provider}，模型取自端点．",
-            "refresh": True,
-        }
-
-    def _handle_provider_remove(self, payload: dict[str, Any]) -> dict[str, Any]:
-        provider = str(_values(payload).get("provider") or "")
-        if not provider:
-            return {"ok": False, "message": "请选择提供方．", "refresh": False}
-        try:
-            self._call(IpcMethod.PROVIDER_REMOVE, provider=provider)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "message": f"删除失败：{exc}．", "refresh": False}
-        self._checks.pop(provider, None)
-        self._refresh()
-        return {"ok": True, "message": f"已删除 {provider}．", "refresh": True}
-
-    def _handle_check(self, payload: dict[str, Any]) -> dict[str, Any]:
-        provider = str(_values(payload).get("provider") or "")
-        if not provider:
-            return {"ok": False, "message": "请选择提供方．", "refresh": False}
-        try:
-            found = self._call(IpcMethod.DISCOVER, provider=provider)
-        except Exception as exc:  # noqa: BLE001 - shown inline and as a toast
-            self._checks[provider] = {"models": [], "error": str(exc)}
-            self._refresh()
-            return {"ok": False, "message": f"检查端点失败：{exc}．", "refresh": True}
-        models = list(found.get("models", []))
-        self._checks[provider] = {"models": models, "error": ""}
-        self._refresh()
-        return {
-            "ok": True,
-            "message": f"端点返回 {len(models)} 个模型．",
-            "refresh": True,
-        }
-
-    # ----------------------------------------------------------- model actions
-
-    def _handle_model_add(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        provider = str(values.get("provider") or "")
-        model_id = str(values.get("model") or "")
-        found = {
-            item["id"]: item
-            for item in self._checks.get(provider, {}).get("models", [])
-        }
-        if model_id not in found:
-            return {
-                "ok": False,
-                "message": "先检查端点，再从列表中挑选模型．",
-                "refresh": False,
-            }
-        return self._append_models(provider, [found[model_id]])
-
-    def _handle_model_add_all(self, payload: dict[str, Any]) -> dict[str, Any]:
-        provider = str(_values(payload).get("provider") or "")
-        known = {model["id"] for model in self._models_for(self._catalog(), provider)}
-        found = [
-            item
-            for item in self._checks.get(provider, {}).get("models", [])
-            if item["id"] not in known
-        ]
-        if not found:
-            return {
-                "ok": False,
-                "message": "没有可添加的模型，请先检查端点．",
-                "refresh": False,
-            }
-        return self._append_models(provider, found)
-
-    def _append_models(
-        self, provider: str, discovered: list[Mapping[str, Any]]
-    ) -> dict[str, Any]:
-        current = self._models_for(self._catalog(), provider)
-        if not current:
-            return {
-                "ok": False,
-                "message": "提供方不存在或尚无模型，请重新检查端点．",
-                "refresh": False,
-            }
-        merged = current + [
-            {
-                "id": str(item["id"]),
-                "contextWindow": item.get("contextWindow"),
-                "maxTokens": item.get("maxTokens"),
-                "input": list(item.get("input", [])),
-                "reasoning": bool(item.get("reasoning")),
-            }
-            for item in discovered
-        ]
-        try:
-            self._write_models(provider, merged)
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "message": f"添加模型失败：{exc}．",
-                "refresh": False,
-            }
-        self._refresh()
-        return {
-            "ok": True,
-            "message": f"已添加 {len(discovered)} 个模型．",
-            "refresh": True,
-        }
-
-    def _handle_definition_save(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        try:
-            definitions = self._catalog()["definitions"]
-            scope = values.get("scope")
-            definition = dict(values["definition"])
-            provider = str(values.get("provider") or "")
-            if scope == "provider":
-                if not provider:
-                    provider = str(definition.pop("_provider_id", "")).strip()
-                if not provider:
-                    raise ValueError("Provider ID is required")
-                self._call(IpcMethod.PROVIDER_SET, id=provider, definition=definition)
-                self._checks.pop(provider, None)
-            elif scope == "model":
-                rows = definitions["models"]["providers"][provider]["models"]
-                index = int(values["index"])
-                if index == -1:
-                    rows.append(definition)
-                elif 0 <= index < len(rows):
-                    rows[index] = definition
-                else:
-                    raise ValueError("Model index is invalid")
-                self._write_models(provider, rows)
-            elif scope == "overrides":
-                provider_definition = definitions["models"]["providers"][provider]
-                provider_definition["modelOverrides"] = definition
-                self._call(
-                    IpcMethod.PROVIDER_SET, id=provider, definition=provider_definition
-                )
-            elif scope == "models_extensions":
-                models = {**definition, "providers": definitions["models"]["providers"]}
-                self._call(
-                    IpcMethod.CONFIGURE, models=models, roles=definitions["roles"]
-                )
-            else:
-                raise ValueError("Definition scope is invalid")
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "message": str(exc), "refresh": False}
-        self._refresh()
-        return {"ok": True, "message": "", "refresh": True}
-
-    def _handle_model_remove(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        provider = str(values.get("provider") or "")
-        model_id = str(values.get("model") or "")
-        catalog = self._catalog()
-        models = self._models_for(catalog, provider)
-        remaining = [model for model in models if model["id"] != model_id]
-        if len(remaining) == len(models):
-            return {"ok": False, "message": "模型不存在．", "refresh": True}
-        roles = roles_using(catalog, provider, model_id)
-        if roles:
-            return {
-                "ok": False,
-                "message": (
-                    f"`{provider}/{model_id}` 仍被角色 "
-                    f"{role_titles(roles, catalog)} 使用．"
-                    "请先在「角色」页切换．"
-                ),
-                "refresh": False,
-            }
-        if not remaining:
-            return {
-                "ok": False,
-                "message": "提供方至少需要一个模型；如需停用请删除整个提供方．",
-                "refresh": True,
-            }
-        try:
-            self._write_models(provider, remaining)
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "message": f"删除模型失败：{exc}．",
-                "refresh": False,
-            }
-        self._refresh()
-        return {
-            "ok": True,
-            "message": f"已删除 {provider}/{model_id}．",
-            "refresh": True,
-        }
-
-    # ------------------------------------------------------------ role action
-
-    def _handle_role_save(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        role = str(values.get("role") or "")
-        model = str(values.get("model") or "")
-        level = str(values.get("level") or "")
-        if not role or not model:
-            return {"ok": False, "message": "请选择角色与模型．", "refresh": False}
-        selector = f"{model}:{level}" if level else model
-        try:
-            self._call(IpcMethod.ROLE_SET, role=role, selector=selector)
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "message": f"保存角色失败：{exc}．",
-                "refresh": False,
-            }
-        self._refresh()
-        return {"ok": True, "message": f"已设置 {role}．", "refresh": True}
-
-    # ------------------------------------------------------------ raw config
-
-    def _handle_configure(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        models = values.get("models_json")
-        roles = values.get("roles_json")
-        if not isinstance(models, str) or not isinstance(roles, str):
-            return {
-                "ok": False,
-                "message": "请填写两份 JSON 配置后保存．",
-                "refresh": False,
-            }
-        try:
-            self._call(
-                IpcMethod.CONFIGURE, models=json.loads(models), roles=json.loads(roles)
-            )
-        except json.JSONDecodeError as exc:
-            return {"ok": False, "message": f"JSON 格式无效：{exc}", "refresh": False}
-        except Exception as exc:  # noqa: BLE001 - the runtime owns validation
-            return {
-                "ok": False,
-                "message": f"保存失败：{exc}．修改配置后重试．",
-                "refresh": False,
-            }
-        self._checks.clear()
-        self._refresh()
-        return {
-            "ok": True,
-            "message": "已保存配置，新会话使用新配置．",
-            "refresh": True,
-        }
-
-    # ------------------------------------------------------------ credentials
-
-    def _handle_credentials(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        provider = str(values.get("provider") or "")
-        key = values.get("key")
-        if not provider or not isinstance(key, str) or not key.strip():
-            return {
-                "ok": False,
-                "message": "请选择提供方并填写密钥．",
-                "refresh": False,
-            }
-        try:
-            self._call(IpcMethod.CREDENTIALS, provider=provider, key=key)
-        except Exception:
-            # Provider errors can contain request data. Never echo credential values.
-            logger.error("failed to save provider credentials")
-            return {
-                "ok": False,
-                "message": "密钥保存失败．检查提供方配置后重试．",
-                "refresh": False,
-            }
-        self._refresh()
-        return {"ok": True, "message": "已保存密钥．", "refresh": True}
-
-    def _handle_logout(self, payload: dict[str, Any]) -> dict[str, Any]:
-        provider = str(_values(payload).get("provider") or "")
-        if not provider:
-            return {"ok": False, "message": "请选择提供方．", "refresh": False}
-        try:
-            with self._login_lock:
-                login = self._login
-            if login is not None and login.provider == provider:
-                self._cancel_login()
-                self._login_status = ""
-            self._call(IpcMethod.LOGOUT, provider=provider)
-        except Exception:
-            return {"ok": False, "message": "凭据删除失败．请重试．", "refresh": False}
-        self._refresh()
-        return {"ok": True, "message": "已删除凭据．", "refresh": True}
 
     # --------------------------------------------------------- opencode login
 
@@ -574,7 +253,7 @@ class LLMPlugin(Plugin):
                 "provider": login.provider,
                 "uri": login.flow.verification_uri_complete,
                 "code": login.flow.user_code,
-                "valid_for": float(login.flow.expires_in),
+                "valid_for": remaining,
             }
 
     def _cancel_login(self) -> None:
@@ -584,10 +263,7 @@ class LLMPlugin(Plugin):
         if login is not None:
             login.cancel.set()
 
-    def _handle_opencode_login(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values = _values(payload)
-        provider = str(values.get("provider") or "")
-        force = bool(values.get("force"))
+    def _start_login(self, provider: str, *, force: bool) -> dict[str, Any]:
         try:
             providers_by_id = {
                 item["id"]: item
@@ -614,19 +290,15 @@ class LLMPlugin(Plugin):
                     and login.expires_at > time.monotonic()
                 )
                 if active and login is not None and login.provider == provider:
-                    # The link lives on the settings page, not in this toast.
                     return {
                         "ok": True,
-                        "message": "授权仍在进行．授权链接与验证码见「提供方」页顶部．",
+                        "message": "授权仍在进行．请打开授权链接并输入验证码．",
                         "refresh": True,
                     }
                 if active and login is not None:
                     return {
                         "ok": True,
-                        "message": (
-                            f"`{login.provider}` 的授权仍在进行，见「提供方」页顶部．"
-                            f"如需改为授权 `{provider}`，请先点「取消授权」．"
-                        ),
+                        "message": f"{login.provider} 的授权仍在进行．请先取消授权．",
                         "refresh": True,
                     }
                 if login is not None:
@@ -657,31 +329,11 @@ class LLMPlugin(Plugin):
                 "message": "无法启动 OpenCode 授权．检查网络后重试．",
                 "refresh": True,
             }
-        # Best effort only: the server usually has no browser, so the page link
-        # is the real path to the authorization.
-        try:
-            webbrowser.open(flow.verification_uri_complete)
-        except Exception:  # noqa: BLE001 - an unavailable browser is expected
-            logger.debug("no browser available to open the OpenCode authorization")
-        self._refresh()
         return {
             "ok": True,
-            "message": "已生成授权链接．若浏览器没有打开新标签页，请用「提供方」页顶部的链接．",
+            "message": "请打开授权链接并输入验证码．",
             "refresh": True,
-            # The browser tries a new tab; the page keeps the link as a fallback
-            # because popup blockers and remote servers both happen.
-            "open_url": flow.verification_uri_complete,
         }
-
-    def _handle_opencode_cancel(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._login_lock:
-            login = self._login
-        if login is None:
-            return {"ok": True, "message": "当前没有进行中的授权．", "refresh": True}
-        self._cancel_login()
-        self._login_status = "已取消授权．"
-        self._refresh()
-        return {"ok": True, "message": "已取消授权．", "refresh": True}
 
     def _poll_login(self, login: LoginFlow) -> None:
         flow = login.flow
@@ -717,4 +369,3 @@ class LLMPlugin(Plugin):
             with self._login_lock:
                 if self._login is login:
                     self._login = None
-            self._refresh()

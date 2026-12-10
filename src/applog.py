@@ -37,8 +37,10 @@ def setup_logging(level: LogLevel = LogLevel.INFO) -> None:
     # SIGUSR1 dumps all thread stacks for blocked-worker diagnosis.
     try:
         faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
-    except Exception:  # noqa: BLE001 - not supported on every platform
-        pass
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        logging.getLogger("lecture_agent").debug(
+            "Cannot register the thread dump signal", exc_info=True
+        )
     root = logging.getLogger("lecture_agent")
     root.setLevel(level.value)
     if _CONFIGURED:

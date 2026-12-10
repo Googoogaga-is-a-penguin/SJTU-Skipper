@@ -1,249 +1,72 @@
-# 课堂处理架构
+# SJTU-Skipper Architecture
 
-## 分层与插件
+## System Overview
 
-Python 管理课堂输入、识别、笔记任务和 Web 服务．Bun 子进程执行 OMP SDK 模型会话．
+SJTU-Skipper separates a Python FastAPI backend from a Vue 3 TypeScript frontend.
+The backend owns media ingestion, speech-to-text (STT), vision-language recognition (VLM), note generation, question answering, and task scheduling.
+The frontend renders the workspace in the browser and communicates with the backend through JSON REST endpoints, binary media/file streams, and a WebSocket event stream.
 
-```text
-Canvas / SJTU 视频门户 / 本地文件 / 手动 URL
-                    |
-             input / ffmpeg
-                    |
-        AudioStream + VideoStream
-             |             |
-            stt           vlm
-             |             |
-        transcript       visual
-                    |
-             notes-pipeline
-                    |
-      summarize / instant-summarize
-                    |
-              reader / ask
-                    |
-           UIManager / Web UI
-
-agent / llm -> JSON Lines IPC -> Bun / OMP SDK
+```
+Vue 3 + TypeScript Frontend (src/frontend/ -> src/ui/static/dist/)
+    |  JSON REST + WebSocket (/ws) + Binary Streams (/api/media, /api/files)
+    v
+FastAPI Server (src/ui/server.py, src/ui/schemas.py)
+    |
+    v
+Runtime + PluginManager + ServiceRegistry + EventBus + SchedulerEngine (src/core/)
+    |
+    v
+Builtin and External Plugins (src/plugins/)
 ```
 
-- `PluginManager` 按依赖拓扑顺序调用 `setup`，逆序调用 `teardown`．缺失必需依赖或循环依赖会阻止加载．
-- `requires` 指定必需插件．`optional_requires` 在插件存在时约束加载顺序．
-- `PluginContext` 提供事件、流、LLM、UI、服务、元信息和日志接口．插件通过服务注册与调用公开能力．
-- `settings`、`llm`、`agent`、`reader` 和 `ask` 由内置插件组合加载．输入、识别和笔记插件由应用配置控制．
-- `notes` 依赖 `settings`、`agent`、`reader`，可选依赖 `stt`、`vlm`．
+## Core Scheduler Engine
 
-## 流与事件
+`SchedulerEngine` (`src/core/scheduler/engine.py`) executes all asynchronous work as a persisted directed acyclic graph (DAG).
 
-每个 `StreamSet` 包含音频、视频、转写和板书流．时间单位为秒，媒体时间从会话起点计算．消费者各自维护读取位置．
+### Hierarchy
 
-| 流            | 数据与读取契约                                                                               |
-| ------------- | -------------------------------------------------------------------------------------------- |
-| `AudioStream` | PCM 字节；`read(start, end)` 返回保留区间的音频；`buffered_ranges` 返回有真实 PCM 的连续区间 |
-| `VideoStream` | JPEG 帧；`read_frames` 返回含时间范围的帧；`read` 返回帧字节拼接                             |
-| `TextStream`  | 不可变 `TextItem` 序列；包含文本、时间、来源和元信息；按索引增量读取                         |
+1. **Phase**: Identified by `(class_id, phase)` where `phase` is `prepare`, `note`, or `ask`.
+   A Phase can declare `depends_on` predecessor phases for the same `class_id`.
+2. **StepGroup**: A DAG node inside a Phase. All `StepGroup` and `Step` items are created together when the Phase is created. Dynamic append during execution is not permitted.
+   A `StepGroup` starts only when all predecessor `StepGroup` items are `COMPLETED` and the sum of its member `Step` quotas fits all registered `Pool` limits.
+3. **Step**: An atomic unit of work inside a `StepGroup` with declared `reads`, `writes`, `quota_fn`, and `runner`.
 
-媒体流的 `duration` 是累计时间，`len()` 返回整秒．文字流的 `len()` 返回条目数．媒体追加不覆盖已有时间区间，但允许时间空洞．`trim(before)` 释放已消费媒体，累计时间保持不变．流不保证保留完整媒体供历史回放．
+### Strict Phase Ordering
 
-`StreamHub` 管理会话生命周期和媒体消费者登记．输入通过消费者接口取得读取限额与完成状态，不导入 STT/VLM 实现．`MediaBufferLimiter` 限制待处理媒体量．
+`phase_order` stores the strict sequence of active Phases.
+If Phase A precedes Phase B in `phase_order`, the scheduler fills available pool quotas with runnable `StepGroup` items from Phase A before examining Phase B.
+Users can reorder active Phases via `POST /api/scheduler/phases/reorder`.
 
-- `session.started`、`session.stopped` 报告会话生命周期．
-- `stream.appended` 报告追加．音频默认每 0.5 秒合并通知，视频默认每 1 秒合并通知，文字逐条通知．
-- `stream.sealed` 报告转写或板书的完成位置、终止状态、启用状态与错误．笔记任务据此判断材料是否完整．
-- `clock.tick` 提供周期通知．插件还可定义业务事件．
+### Coupled Real-Time Tasks
 
-事件总线在 dispatcher 线程内顺序分发事件．处理器按优先级降序执行，同优先级按注册顺序执行．处理器失败会记录日志并产生 `event.error`，其余处理器继续执行．
+Coupled streaming tasks (such as `[live_input, live_stt, live_vlm]`) belong to one `StepGroup` and start together.
+They exchange bounded messages through `GroupChannel` (`src/core/scheduler/channel.py`), which provides `BoundedChannel.put`, `BoundedChannel.get`, `close`, and `close_all`.
 
-## 输入与识别
+### Two-Layer Workspaces
 
-### 输入
+- **PhaseWorkspace** (`data_dir/classes/<class_id>/phases/<phase>/`): Permanent shared output directory for a `(class_id, phase)` pair.
+- **StepWorkspace** (`data_dir/tmp/<class_id>/<phase>/<step_id>-<uuid>/`): Temporary per-step directory created when a `Step` starts.
+  - Declared `reads` are cloned into the temporary directory via Linux `FICLONE` reflink (`0x40049409`) when supported, or copied otherwise.
+  - Read-only cross-phase inputs use `0o444` permissions.
+  - Declared `writes` are atomically moved back into `PhaseWorkspace` on completion.
+  - The temporary directory is deleted when the `Step` exits.
+  - While `RUNNING`, `read_draft` exposes in-progress files for live preview.
 
-输入插件提供 Canvas 课程、SJTU 录播与直播目录，也接受本地文件和手动 URL．选择课次只加载地址，处理 action 才启动摄取．课次任务进入输入队列．
+### Cancel, Recovery, and Output Cleanup
 
-每个课次有独立标签．切换标签不改变正在处理的课次．服务器重启后不自动恢复媒体或笔记任务．
+- Starting or restarting a Phase does not clear `PhaseWorkspace`.
+- Clearing outputs is an explicit operation (`DELETE /api/scheduler/classes/{class_id}/phases/{phase}/output`) that cascades to downstream dependent Phases and returns `409` if any target or downstream Phase is active.
+- `cancel_phase(class_id, phase)` triggers cancellation events, closes `GroupChannel`, terminates child processes, deletes temporary workspaces, and marks the Phase `COMPLETED` while preserving committed outputs.
+- On startup, `SchedulerEngine.start()` resets leftover `RUNNING` tasks in `scheduler_state.json` to `PENDING`, removes `data_dir/tmp/`, and resumes scheduling.
 
-`FFmpegSource` 分别启动音频和视频 ffmpeg 进程．录播全速解码，直播按直播源摄取．音频转换为单声道 PCM，视频输出 JPEG 帧．两个 reader 均结束后才报告该段输入结束．
+## Recording DAG Construction
 
-远端录播通过可寻址的本地缓存供 ffmpeg 读取，下载与处理可以重叠．下载失败报告输入错误并停止源．连续节次通过 `next_source` 连接，预取后续录像，并将媒体时间接到同一会话．续节保留 STT 已协商的音频容量和处理位置，不结束连续识别．最后一段结束后，输入等待消费者完成，再结束会话．
+For recorded classes, the `prepare` Phase partitions `[0, T)` by independent stage widths (`prepare.download_chunk_seconds=120`, `stt.chunk_seconds=30`, `vlm.chunk_seconds=60`, `notes.chunk_seconds=600`, `notes.overlap_seconds=60`).
+Dependencies between `download_<i>`, `stt_<j>`, `vlm_<m>`, and `chunk_note_<k>` follow exact half-open interval intersection:
+`a.start < b.end and b.start < a.end`.
 
-下载进度汇总课次内各节的字节数．处理进度使用课次的媒体总时长，并跟随已启用消费者的处理位置．本地录像按 `input.keep_recordings` 保留，笔记独立保存．
+## Frontend Architecture
 
-「补录缺失内容」供结束的直播和中断的录播共用．直播按课次时间查找录播，录播按原节序复用录像．转写和板书识别分别跳过已保存的覆盖范围．
-
-直播进度以本次会话开始后的经过时间为分母，显示处理比例和落后时长．STT 显示进度可使用临时文字的音频结束时间，不推进正式覆盖记录．来源缺口和笔记错误统一显示在课次进度下方的限高滚动框，Agent 日志仅显示执行活动．
-
-### 语音识别
-
-`stt` 流水线包含 worker、覆盖记录、音频缓冲限制、转写持久化、UI 和 `stt` 服务．提供方差异由适配器翻译成统一接口：批量适配器实现 `transcribe`，流式适配器额外实现 `stream`．`stt.provider` 选择提供方，缺省 `compatible`．缺少凭据或地址时 worker 停泊，不消费音频，状态页说明原因．
-
-`compatible` 使用配置的兼容服务．自动转写通过 WebSocket `/v1/stream`，录播使用 `offline`，直播使用 `live`．手动范围转写使用 HTTP．声学切分、上下文和文本合并由服务端负责．
-
-- 每次发送最多 200 ms PCM，接收线程独立处理事件．
-- `partial` 更新临时文字，`final` 写入永久转写．
-- `accepted` 推进发送额度；成功结果才更新覆盖记录并释放音频．发送位置、接收位置和成功处理位置分别记录．
-- 服务在 `ready.max_audio_ms` 公布识别窗口上限．客户端据此调整未处理音频的容量上限，防止录播尚未到切分点就暂停读取．
-- 直播持续更新临时文字，定稿重新识别完整窗口，可修正临时文字中的误识别．
-- 断线重传未提交范围．重试耗尽的范围保留为覆盖缺口并报告错误．
-- 输入失败后仍完成已接收音频的尾段转写；失败状态不因此改为成功．服务端等待尾段结果时继续响应 WebSocket Ping．
-- 禁用 STT 时只推进逻辑音频时间，不保留 PCM 或插入静音．
-
-`google` 使用 Google Cloud Speech-to-Text v2 REST `recognize`，只做批量窗口，没有临时文字．窗口取 `stt.window_seconds` 并受服务商上限约束（v2 为 55 秒），按 `stt.concurrency`（默认 16）并行发送批量窗口并按时间水位线顺序封口，输入结束后处理尾段；模型与区域不匹配时先尝试区域端点，再降级到 `long` 模型．OAuth 凭据支持服务账号 JSON、authorized_user JSON 与 ADC．
-
-`stt.server_url` 默认 `http://127.0.0.1:8766`，可由 `STT_SERVER_URL` 初始化．语言通过 `stt.language` 配置．直播与离线转写均使用当前会话的课程名，生成一句课程说明．课程名为空或超过 80 个字符时不发送提示．Google 相关设置位于 `stt.google.*`，凭据文件可用 `GOOGLE_APPLICATION_CREDENTIALS` 初始化．
-
-### 板书识别
-
-`vlm` 采用解耦帧收割与全并行识别架构：收割器按采样窗口切片并执行多帧配准融合，提取 4×3 重叠网格的光照无关粉笔骨架方向梯度特征后立即释放视频帧缓冲，使 `FFmpegSource` 不受视觉模型网络延迟阻塞；识别请求在 `vlm.concurrency`（默认 8）线程池内并行执行，完成结果经水位线封口器严格按时间顺序写入 `visual.jsonl` 与文字流．
-
-每个会话维护线程安全的 `BoardStore` 黑板记忆库．每次窗口启动时按粉笔骨架图形局部匹配、时间近邻与非阻塞前文转写提示执行三路混合 RRF 召回（`vlm.board_recall_top_k`，默认 8 窗口），将已记录板书注入提示词引导增量输出（无新增时复用 `【黑板暂无板书】`），并在封口阶段按归一化公式与 `vlm.history_windows`（默认 8 窗口）二次去重．前文转写最多取采样前 60 秒内的 500 个字符辅助辨认符号，绝不等待 STT．
-
-板书识别服务临时故障时，应用记录未识别区间并继续处理．已覆盖的录播尾段不再识别．补录成功后，完整笔记不再将该区间视为缺口．
-
-## OMP SDK 运行时
-
-### 进程与会话
-
-应用管理一个常驻 Bun 子进程，多个 SDK 会话在进程内异步执行．依赖由项目 `package.json` 与 `bun.lock` 固定，运行环境要求 Bun >=1.4.4．
-
-Python 与 Bun 使用带请求 ID 的 JSON Lines 通信．stdout 传 IPC 消息，stderr 传日志．IPC 提供会话创建、恢复、执行、消息中断、关闭、取消及单次生成．
-
-`createAgentSession()` 管理模型历史、文件工具、会话存储和上下文压缩．Python 管理应用任务、授权文件和 UI 事件．同一会话禁止并发运行．取消会终止对应模型流与工具执行．运行时退出使受影响请求失败．
-
-`message` 只向已接纳消息的活动 run 提交输入．run 在同一所有者内中断 SDK prompt，等待工具安全退出，再提交按发送顺序合并的消息．`agent.run.ready` 表示运行时已建立消息接纳状态．完成验证后，运行时同步关闭消息接纳；关闭目标拒绝消息，不创建替代会话．
-
-### 配置与授权
-
-运行时导入 SDK 前清除继承的 `PI_*`、`OMP_*` 环境变量，并设置项目 agent 目录．会话使用 `Settings.isolated()` 和显式工具名单．配置禁用扩展发现、MCP、LSP、IRC 及外部上下文发现．课堂提示模板来自 `src/agent_runtime/prompts/classroom.md`．
-
-`FileWorkspace` 将逻辑文件名映射到授权路径，并声明只读文件．OMP 原生 `read`、`grep`、`glob`、`edit`、`write` 执行文件操作．工作区检查调用涉及的路径和写入目标，限制访问与遍历范围．只读会话仅注册读取工具．工具错误作为调用结果返回模型．
-
-每个会话保留独立工具状态．编辑默认使用 hashline，`tools.format=auto` 由 SDK 选择工具协议．同轮只读调用按 shared 规则并行执行，写入按 exclusive 规则保持顺序．写入完成后，运行时发送文件变更事件供应用更新预览．
-
-设置页按概览、提供方、模型、角色和原始配置组织任务．提供方、模型与角色共用表格下方编辑器和选中行高亮逻辑．模型页按提供方使用标签切换，单个提供方隐藏标签栏．导航和未提交表单由客户端保留．
-
-提供方与模型表单使用 SDK 的字段约束，保留缺省、显式值和协议扩展字段．可先保存提供方或模型，再为需要其他输入格式的角色分配模型．未配置的角色在设置中显示原因，不能发起请求．原始 JSON 编辑器仍要求完整配置通过校验．已创建的 Agent 会话保留创建时的配置．
-
-- `discover` 读取提供方已存凭据（`AuthStorage.keys`），请求 `${baseUrl}/models` 并归一化结果：OpenCode 的 `limit`、`modalities`、`capabilities` 与 OpenAI 兼容端的 `context_length`、`architecture` 都映射到 `contextWindow`、`maxTokens`、`input`、`reasoning`；缺失字段用默认值补齐．新提供方没有模型时由同一条路径取回，避免保存无模型的提供方．
-- 设置页缓存端点发现结果，列出本地尚无的模型，供用户逐个或全部添加．已有模型的能力值保持不变．端点错误显示在该提供方下方．
-- `llm.models` 使用 OMP `providers` 结构．仅显式配置的模型可被调用．对象编辑提交完整定义，保留未修改字段．
-- 核心注册 `default` 和 `compaction`，业务插件通过 `register_role` 注册角色、显示名称和模型输入要求．`llm.roles` 按注册表保存选择器：缺失条目补为 `@default`，未注册条目静默删除．继承使用 `@default` 或其他已注册角色引用．
-- `vlm` 注册 `board_recognition`；`notes` 注册 `note_chunk`、`note_writer` 和 `note_review`；`ask` 注册 `ask_instant` 和 `ask_research`．插件卸载时清理其角色．
-- 提供方和模型变更不自动改绑角色．角色引用不得指向未知角色，也不得形成循环．
-
-提供方凭据保存在 `auth.json` 的 `llm` 字段，运行时载入临时 `AuthStorage`．设置页支持 API Key 和 OpenCode 设备登录．OAuth 刷新与登出即时保存．
-
-### OpenTelemetry 可观测性
-
-`telemetry` 插件（`plugins/telemetry/`）提供独立的 OpenTelemetry 服务，所有导出参数统一在设置页的「OpenTelemetry」分组中配置（`telemetry.enabled`、`telemetry.endpoint`、`telemetry.service_name`、`telemetry.headers` 及 Traces/Metrics/Logs 开关与导出间隔），不使用 `OTEL_*` 环境变量．未启用时保持零开销空实现；修改设置后自动热重载并同步下发至 Bun 模型运行时（`IpcMethod.TELEMETRY_CONFIGURE`）．
-
-其他插件通过可选依赖 `ctx.service("telemetry")` 创建独立作用域（`scope(name, owner=self.id)`），自由定义计数器、直方图、可观测仪表盘、Span 和日志：
-
-- `llm` / `agent_runtime`：导出 GenAI 会话与单次生成/压缩的 Span、词元直方图（`gen_ai.client.token.usage`）、耗时直方图（`gen_ai.client.operation.duration`）和费用估算计数（`sjtu_skipper.gen_ai.cost`），附带 `sjtu_skipper.role` 与 `sjtu_skipper.class_id`．
-- `stt`：`sjtu_skipper.stt.segments`、`sjtu_skipper.stt.errors`、`sjtu_skipper.stt.request.duration`．
-- `vlm`：`sjtu_skipper.vlm.windows`、`sjtu_skipper.vlm.gaps`、`sjtu_skipper.vlm.window.duration` 与 `vlm.process_window` Span．
-- `input`：`sjtu_skipper.input.queue.length`（ObservableGauge）、`sjtu_skipper.input.download.size`．
-- `notes`：`sjtu_skipper.notes.chunks`、`sjtu_skipper.notes.review.rounds`．
-
-### 笔记执行与审阅
-
-`notes-pipeline` 按 `notes.chunk_seconds` 划分核心区间，并使用 `notes.overlap_seconds` 提供左侧上下文．所有启用来源完成区间后，任务冻结来源并生成分段笔记．`notes.concurrency` 限制笔记 agent 并发数．
-
-分段笔记任务保存只读来源、上下文、板书历史和 3 份底稿．成功写入更新预览，连续完成的分段笔记可合并发布．失败时记录范围错误，完整来源仍交给笔记写作角色．
-
-分段笔记写作可参考前面已完成的分段底稿．完整笔记写作可参考同一课程较早课次的已发布笔记．底稿和往期笔记不作为本课次来源．
-
-来源终止后，笔记写作角色读取完整来源和成功底稿．写作与修订共用 SDK 会话．启用笔记审阅时，笔记写作角色通过 `request_review` 调用独立只读的笔记审阅角色．笔记审阅角色读取来源和 3 份文稿的冻结副本，返回 `correct` 布尔值、findings、explanation 和 confidence．
-
-「默认」保留来源中的全部推导和知识细节．「概要」保留核心结论、适用条件和证明思路，可略去非关键步骤．两种模式都可按知识关系重排，写作和审阅使用同一内容范围．
-
-笔记在正文中补齐可验证的课堂内容．补充内容可用 `{+…+}` 或 `::: fill` 标记，依据和来源缺口仍用脚注说明．「课外补充范围」只控制完整笔记中的延伸内容，使用 `::: extra` 标记．写作和审阅读取同一设置．
-
-笔记生成失败或取消后，选择「补充笔记」可重试并保留已成功的分段．补录由课次处理控制；补充笔记不会启动媒体任务．
-
-补录改变来源后，可选择「更新完整笔记」．更新完成前保留已发布的文稿；发布时保留已有问答．
-
-`review_passed` 记录文稿是否通过审阅．未启用审阅时自动通过．启用审阅时，文稿必须通过审阅才能发布．通过结果绑定文稿摘要，聊天消息不撤销通过．
-
-审阅 operation 独立于工具等待；异步报告只交付 1 次．报告与冻结文稿摘要绑定，文稿改变后旧报告不能批准新内容．停止父任务时取消并回收审阅子会话．
-
-已发布写作通过保存的 writer 描述恢复 SDK transcript．用户消息以原文传入，运行中使用 SDK 原生 steering．恢复任务进入 notes-pipeline 队列，并保留用户问答．启动和最终发布清理期间拒绝消息．
-
-发布锁保护文稿与来源快照．发布时保留用户问答块及顺序．任务状态与底稿保存在 `note_work/`．
-
-`summarize` 管理笔记页面和课后策略：`direct` 请求生成，`fill` 请求录播补录，`skip` 不自动生成．手动生成等待来源终止．`instant-summarize` 管理片段预览与开关，关闭预览不停止来源日志保存．
-
-## 交互式教学
-
-交互式教学执行严格的三级前置门禁，不做原始转写回退：必须先有已发布的完整知识笔记 `note_knowledge.md` 才能生成教案；必须先有经 `teaching_review` 审阅通过的结构化教案 `plan.json`（同步渲染可读 `plan.md`）才能进入教学对话与探索．
-
-教案提取本课次的全部核心定义、引理与定理，按先修依赖组织为统一的纯苏格拉底三阶段自主探索单元：
-
-1. `motivation`（动机探索）：给出具体问题情景或朴素方法失效反例，引导学生自己发现问题症结并提出需要怎样的新概念或新条件；
-2. `formulation`（命题猜想与表述）：在隐藏标准命题的前提下引导学生用数学语言自主猜想并补全全部必要前提；
-3. `proof`（自主推导与证明）：引导学生分步完成核心证明．
-
-学生作答先由零工具隔离的 `teaching_assess` 输出结构化 JSON 评阅结论；导师 `teaching` 在物理隔离未达阶段答案与标准证明的前提下，仅用极小反例、退化边界或聚焦反问启发学生，并在单元完成或前置检查后通过 `LearningService` 自动直写更新学情．自由问答模式同样支持调用 `learning_search` 与 `record_learning`．
-
-## UI 与文稿阅读
-
-`UIManager` 管理侧边栏、工具箱、页面、声明式 block 和 action．前端渲染 block 并回传 action．后台任务通过刷新事件和通知更新页面．笔记执行视图显示写作者、审阅者、模型输出与工具执行记录．
-
-界面使用应用自带的 CSS 与原生 DOM 交互．侧栏和命令面板使用 HTML `dialog`，菜单与选区操作由前端管理．按钮排布、文内提问、队列和 Agent 草稿按同一份业务状态渲染．
-
-查看状态只由浏览器保存，业务状态只由后端保存．前端展示的业务数据是只读响应，不作为独立业务状态修改．
-
-| 状态                                       | 唯一来源       |
-| ------------------------------------------ | -------------- |
-| 所选课程、页面、文稿、打开的页面           | 浏览器 URL     |
-| 侧栏宽度、侧栏标签、课程树展开、播放器位置 | 浏览器本地状态 |
-| 未发送消息、光标、选区、编辑器滚动位置     | 浏览器草稿     |
-| 处理队列、媒体解析、任务进度、识别结果     | 后端业务对象   |
-| 已保存文稿、问答与折叠状态、设置           | 后端持久化文件 |
-
-每次 UI 请求携带 URL 导航．后端用 `navigation_scope` 为请求提供临时上下文，响应结束后不保留选择．后台任务必须显式接收课程与文稿目标，不读取浏览器选择．不同浏览器标签页互不修改查看状态．轮询只更新展示，不改写 URL．
-
-`agent_activity` 通过 `send_action`、`send_values` 和各记录的 `session_id` 指定消息目标．共享编辑器按目标保存草稿、光标、选区和滚动位置．日志更新不替换输入节点；问答完成时，存在草稿或待响应提交的编辑器保留在最终答案旁．
-
-UI action 按插件命名空间注册，注册与注销都校验所有者；驱动其他插件的 action 需用 `uses_actions` 声明，加载时校验目标存在且属于已加载插件．拥有者缺席时，发送方省略 `send_action`，前端隐藏编辑器只保留日志．
-
-`reader.show` 接受文档列表，为每个笔记会话建立独立页面．reader 先解析整份 Markdown，再分离内联问答组件，保留跨段脚注引用．服务端使用 `markdown-it-py` 渲染，前端用 KaTeX 渲染数学公式．
-
-`ask` 注册全局选中菜单．快速问答不注册文件工具；研究问答允许 `read`、`grep`、`glob` 读取授权材料．两种问答均包含选区上下文与历史问答．问答保存在笔记内的 `qa` 注释块中，reader 负责定位、写入、折叠和删除．`qa.live` 通知在浏览器原地更新问答内容．
-
-Web 服务由 FastAPI 提供：
-
-- `/api/ui/state`、`/api/ui/navigate` 和 `/api/ui/action` 提供 UI 状态、导航与操作．
-- `/api/artifacts/{session_id}/{subpath}` 提供会话产物，路径限制在会话目录内．
-- `/api/media` 转发允许的 SJTU 媒体 URL，并支持范围请求．
-- `/ws` 推送刷新与业务通知．
-
-Web 服务默认监听 `127.0.0.1`．HTTP 和 WebSocket 无需登录．
-
-## 持久化与退出
-
-| 路径（相对 `data_dir`）                                          | 内容                                   |
-| ---------------------------------------------------------------- | -------------------------------------- |
-| `settings.json`                                                  | 插件设置、模型配置和角色选择器         |
-| `auth.json`                                                      | 模型提供方凭据                         |
-| `sessions/<sid>/meta.json`                                       | 会话元信息                             |
-| `sessions/<sid>/coverage.json`                                   | 音频与视频处理覆盖区间                 |
-| `sessions/<sid>/transcript.jsonl`、`visual.jsonl`                | 转写与板书记录                         |
-| `sessions/<sid>/media/`、`vlm/`                                  | 本地录像与融合图                       |
-| `sessions/<sid>/note_work/`                                      | 片段底稿、笔记工作区与任务状态         |
-| `sessions/<sid>/lecture_source.md`                               | 发布使用的完整来源                     |
-| `sessions/<sid>/notes/note_{knowledge,gossip,notice}.md`         | 知识、闲话与通知笔记                   |
-| `sessions/<sid>/notes/instant_note_{knowledge,gossip,notice}.md` | 片段预览                               |
-| `conversations/<id>/`                                            | 教学对话、消息和已发布的教案           |
-| `preference/preferences.sqlite3`                                 | 偏好与待确认建议                       |
-| `learning/assessments.sqlite3`                                   | 直接生效的学情记录与可选重建的向量索引 |
-
-媒体流保存在内存，文本日志与覆盖记录供补录和笔记生成使用．退出时先停止输入，再取消分析和笔记任务，关闭 SDK 会话与 Bun 子进程，最后停止时钟和事件总线．
-
-同一数据目录的登录账号共用偏好和学情．`learning_search` 采用可选向量相似度与调用方自拟中英文关键词直接子串模糊匹配（无分词器）的混合检索，未配置向量端点时独立工作．`record_learning` 与教学状态机直接写入合并学情，无需手动审批，用户可在独立的 `learning:main` 学情档案页随时新增、编辑或删除．`note_writer` 与 `note_review` 配对接入 `learning_search`，自动从简略写 `proficient` 常规前置推导并在审阅中予以豁免．
-
-## 笔记质量评测（Skipper-NoteBench）
-
-`benchmarks/notebench/` 提供三层解耦的笔记水平评测基准：
-
-- `L0` 确定性静态门禁：联合 `document_stc` 词表规则、LaTeX 定界符配对、`{+…+}` 与 `::: fill` / `::: extra` 非嵌套校验、课外补充范围限制与脚注双射检查；
-- `L1` 原子知识点（AKU）核查裁判：逐项核验核心命题覆盖率、必要前提完整度、ASR/板书纠错率、反向零幻觉忠实度、通知路由准确度及学情自适应详略；
-- `L2` 正反换位对抗裁判：对候选笔记与基线执行 `(A, B)` 与 `(B, A)` 双次换位盲评以消除位置偏置，比较逻辑重组度、跨段符号一致性与表达精炼度．
+- Source lives in `src/frontend/` and builds via `bun run build:ui` (`@vue/compiler-sfc` + `Bun.build`) into `src/ui/static/dist/`.
+- Styling uses `modern-normalize` and semantic scoped component CSS with `light-dark(...)` tokens in `src/frontend/src/styles/tokens.css`.
+- `src/frontend/src/core/pluginRegistry.ts` mounts frontend plugin modules 1:1 with the `plugins` list returned by `GET /api/bootstrap`.

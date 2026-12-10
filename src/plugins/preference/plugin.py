@@ -1,40 +1,94 @@
 from __future__ import annotations
 
 import json
-from functools import partial
-from typing import Any
+from typing import Any, TypedDict
 
 from core.agent_extensions import AgentExtension, AgentExtensionTool
 from core.plugin import Plugin, PluginContext
-from core.ui import BlockType, FormInputType, Side
 
 from .store import Operation, Preference, PreferenceStore, Scope
 
-SCOPE_LABELS = {Scope.ASK: "问答", Scope.NOTES: "笔记", Scope.TEACHING: "教学"}
 ROLE_SCOPES = {
     "ask_instant": Scope.ASK,
     "ask_research": Scope.ASK,
     "note_chunk": Scope.NOTES,
     "note_writer": Scope.NOTES,
     "note_review": Scope.NOTES,
-    "teaching": Scope.TEACHING,
-    "teaching_plan": Scope.TEACHING,
-    "teaching_review": Scope.TEACHING,
 }
-PROPOSAL_ROLES = ("ask_instant", "ask_research", "teaching")
+PROPOSAL_ROLES = ("ask_instant", "ask_research")
+
+
+class PreferenceValue(TypedDict):
+    text: str
+    scopes: list[str]
+
+
+class PreferenceItem(PreferenceValue):
+    id: str
+
+
+class PreferenceSuggestion(TypedDict):
+    id: str
+    before: PreferenceValue | None
+    after: PreferenceValue | None
+
+
+class PreferenceList(TypedDict):
+    confirmed: list[PreferenceItem]
+    pending: list[PreferenceSuggestion]
+
+
+class PreferenceService:
+    def __init__(self, store: PreferenceStore) -> None:
+        self._store = store
+
+    def list_all(self) -> PreferenceList:
+        def value(item: Preference | None) -> PreferenceValue | None:
+            return (
+                {"text": item.text, "scopes": sorted(item.scopes)}
+                if item is not None
+                else None
+            )
+
+        return {
+            "confirmed": [
+                {"id": key, "text": item.text, "scopes": sorted(item.scopes)}
+                for key, item in self._store.items()
+            ],
+            "pending": [
+                {
+                    "id": item.id,
+                    "before": value(item.before),
+                    "after": value(item.after),
+                }
+                for item in self._store.suggestions()
+            ],
+        }
+
+    def create(self, *, text: str, scope: str) -> dict[str, bool]:
+        self._store.save(Preference(text, frozenset({Scope(scope)})))
+        return {"ok": True}
+
+    def resolve(self, pref_id: str, accept: bool) -> dict[str, bool]:
+        self._store.resolve(pref_id, accept=accept)
+        return {"ok": True}
+
+    def delete(self, pref_id: str) -> dict[str, bool]:
+        self._store.remove(pref_id)
+        return {"ok": True}
 
 
 class PreferencePlugin(Plugin):
     id = "preference"
-    action_namespace = id
     requires = ("agent",)
-    optional_requires = ("ask", "notes", "teaching")
+    optional_requires = ("ask", "notes")
+    provides = ("preference",)
 
     def setup(self, ctx: PluginContext) -> None:
         self.store = PreferenceStore(
             ctx.data_dir / "preference" / "preferences.sqlite3"
         )
-        self.ui = ctx.ui
+        ctx.register_service("preference", PreferenceService(self.store))
         agent = ctx.require("agent")
         registered = {item["id"] for item in agent.list_roles()}
         context_roles = tuple(role for role in ROLE_SCOPES if role in registered)
@@ -53,15 +107,6 @@ class PreferencePlugin(Plugin):
                     id="suggest", roles=proposal_roles, tools=(self._tool(),)
                 ),
             )
-        for name, action in (
-            ("remove", self.store.remove),
-            ("accept", partial(self.store.resolve, accept=True)),
-            ("reject", partial(self.store.resolve, accept=False)),
-        ):
-            self.ui.register_action(f"preference.{name}", partial(self._apply, action))
-        self.ui.register_action("preference.save", self._save)
-        self.ui.add_tab(Side.RIGHT, self.id, "偏好", order=16)
-        self.ui.add_toolbox_item(self.id, "preference.panel", "", render=self._render)
 
     def _context(self, role: str) -> str:
         scope = ROLE_SCOPES[role]
@@ -97,7 +142,7 @@ class PreferencePlugin(Plugin):
             label="建议修改偏好",
             description=(
                 "用户明确表达长期偏好时，可提出新增、替换或删除建议．"
-                "新增和替换必须给出完整正文和全部适用范围：ask 为问答，notes 为笔记，teaching 为教学．"
+                "新增和替换必须给出完整正文和全部适用范围：ask 为问答，notes 为笔记．"
                 "替换和删除必须引用已确认偏好中的 ID．"
                 "建议在用户接受后生效．"
             ),
@@ -134,129 +179,7 @@ class PreferencePlugin(Plugin):
                 "details": {},
                 "isError": True,
             }
-        self.ui.refresh("preference")
         return {
             "content": [{"type": "text", "text": "已提交偏好建议，等待确认．"}],
             "details": {"id": suggestion},
         }
-
-    def _save(self, payload):
-        def save(key):
-            text = payload.get("text")
-            scopes = frozenset(scope for scope in Scope if payload.get(scope) is True)
-            self.store.save(
-                Preference(text if isinstance(text, str) else "", scopes), key
-            )
-
-        return self._apply(save, payload)
-
-    def _apply(self, action, payload):
-        try:
-            action(str(payload.get("id") or ""))
-        except ValueError as exc:
-            return {"ok": False, "message": str(exc), "refresh": False}
-        return {"ok": True}
-
-    @staticmethod
-    def _form(key: str, value: Preference | None) -> dict:
-        return {
-            "type": BlockType.FORM,
-            "id": f"preference.edit:{key}",
-            "fields": [
-                {"name": "id", "value": key, "hidden": True},
-                {
-                    "name": "text",
-                    "label": "偏好正文",
-                    "input": FormInputType.TEXTAREA,
-                    "value": value.text if value else "",
-                },
-                *(
-                    {
-                        "name": scope,
-                        "label": label,
-                        "input": FormInputType.CHECKBOX,
-                        "section": "适用范围",
-                        "value": value is not None and scope in value.scopes,
-                    }
-                    for scope, label in SCOPE_LABELS.items()
-                ),
-            ],
-            "submit": {
-                "label": "保存偏好" if key else "添加偏好",
-                "action": "preference.save",
-                "class": "btn-solid theme-primary btn-sm"
-                if key
-                else "btn-solid theme-primary",
-            },
-        }
-
-    @staticmethod
-    def _summary(value: Preference) -> str:
-        labels = "、".join(
-            label for scope, label in SCOPE_LABELS.items() if scope in value.scopes
-        )
-        return f"{labels}：{value.text}"
-
-    def _render(self) -> list[dict]:
-        blocks = []
-        for suggestion in self.store.suggestions():
-            key = suggestion.id
-            before, after = suggestion.before, suggestion.after
-            if before:
-                blocks.append(
-                    {
-                        "type": BlockType.TEXT,
-                        "id": f"before:{key}",
-                        "text": f"原偏好：{self._summary(before)}",
-                    }
-                )
-            if after:
-                blocks.append(
-                    {
-                        "type": BlockType.TEXT,
-                        "id": f"after:{key}",
-                        "text": f"建议偏好：{self._summary(after)}",
-                    }
-                )
-            blocks.append(
-                {
-                    "type": BlockType.BUTTONS,
-                    "id": f"suggestion:{key}",
-                    "buttons": [
-                        {
-                            "label": "接受建议" if after else "确认删除",
-                            "action": "preference.accept",
-                            "value": {"id": key},
-                            "class": "btn-solid theme-primary btn-sm"
-                            if after
-                            else "btn-solid theme-danger btn-sm",
-                        },
-                        {
-                            "label": "拒绝建议",
-                            "action": "preference.reject",
-                            "value": {"id": key},
-                            "class": "btn-solid theme-secondary btn-sm",
-                        },
-                    ],
-                }
-            )
-        blocks.append(self._form("", None))
-        for key, value in self.store.items():
-            blocks.extend(
-                [
-                    self._form(key, value),
-                    {
-                        "type": BlockType.BUTTONS,
-                        "id": f"remove:{key}",
-                        "buttons": [
-                            {
-                                "label": "删除偏好",
-                                "action": "preference.remove",
-                                "value": {"id": key},
-                                "class": "btn-solid theme-danger btn-sm",
-                            }
-                        ],
-                    },
-                ]
-            )
-        return blocks

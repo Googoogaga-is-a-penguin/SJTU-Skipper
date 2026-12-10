@@ -14,7 +14,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from .sjtu_canvas_assistant.canvas_client import CanvasClient
 from .sjtu_canvas_assistant.config import _clean_base_url
@@ -164,8 +164,8 @@ class SJTUCatalog:
         if old is not None:
             try:
                 old.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                _log.exception("Cannot close the previous video client for %s", cid)
         return self._video_client_for(cid)
 
     def list_courses(self, active_only: bool = True) -> list[dict[str, Any]]:
@@ -735,7 +735,7 @@ class SJTUCatalog:
                 vc2.resolve_course_video_auth(cid_int)
                 info2 = vc2.get_video_info(cid_int, video_id)
                 url = info2.get_stream_url() or ""
-            except Exception as exc:
+            except (VideoIntegrationError, VideoNetworkError) as exc:
                 raise InputError(f"重试获取视频 URL 失败：{exc}")
         if not url:
             raise InputError(
@@ -804,7 +804,7 @@ class SJTUCatalog:
         client = self._canvas_client()
         try:
             courses = client.list_courses(active_only=True)
-        except Exception as exc:
+        except AssistantError as exc:
             raise InputError(f"无法获取课程列表以获取直播令牌：{exc}")
         if not courses:
             raise InputError("没有活跃的 Canvas 课程，无法获取视频访问令牌。")
@@ -818,7 +818,7 @@ class SJTUCatalog:
                 token = vc.video_token
                 if token:
                     return token, self._live_headers(token)
-            except Exception as exc:
+            except (AssistantError, ValueError) as exc:
                 _log.debug(
                     "Live token: course %s (%s) auth failed: %s",
                     cid,
@@ -884,7 +884,7 @@ class SJTUCatalog:
 
         try:
             payload = resp.json()
-        except Exception:
+        except ValueError:
             raise InputError("直播列表返回了非 JSON 响应。")
 
         data = payload.get("data") if isinstance(payload, dict) else payload
@@ -935,7 +935,7 @@ class SJTUCatalog:
 
         try:
             payload = resp.json()
-        except Exception:
+        except ValueError:
             raise InputError("直播设备列表返回了非 JSON 响应。")
 
         data = payload.get("data") if isinstance(payload, dict) else payload
@@ -966,15 +966,15 @@ class SJTUCatalog:
         if canvas is not None:
             try:
                 canvas.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                _log.exception("Cannot close the Canvas client")
         for vc in clients:
             try:
                 vc.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                _log.exception("Cannot close a video client")
 
-    def __enter__(self) -> SJTUCatalog:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> None:
