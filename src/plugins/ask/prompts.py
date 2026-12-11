@@ -22,36 +22,3 @@ RESEARCH_SYSTEM_PROMPT = r"""你是课程笔记的只读答疑助手．
 解释原因，按问题给出例子或推导．
 程序会把回答插入笔记，不得输出文件操作说明．
 """
-
-
-ASK_PROMPT_TEMPLATE = """## 课程
-
-- 课程：{course_name}
-- 笔记文件：`{file_label}`（`{file_name}`）
-
-## 用户选中的片段
-
-{selection}
-
-## 选中位置前后的笔记内容
-
-【前文（最多 {before_chars} 个字符）】
-
-{before}
-
-【后文（最多 {after_chars} 个字符）】
-
-{after}
-
-## 此前的问答记录（同一份笔记，问答正文共最多 {history_chars} 个字符）
-
-{history}
-
-## 用户的问题
-
-{question}
-
-{instructions}
-
-直接给出 Markdown 回答．程序会把回答插入选中片段下方．
-"""
