@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import io
 import json
-import threading
 from itertools import count
 from types import SimpleNamespace
 
@@ -43,111 +42,40 @@ def context(workspace):
     )
 
 
-@pytest.mark.parametrize("quota", [2, 8])
-def test_recording_uses_reserved_requests_and_commits_in_time_order(
-    tmp_path, monkeypatch, quota
-):
-    barrier = threading.Barrier(quota)
-    later = threading.Event()
-    lock = threading.Lock()
-    requests = []
-    payloads = []
-    active = maximum = 0
-
-    class LLM:
-        def register_role(self, *args, **kwargs):
-            pass
-
-        def call(self, method, **params):
-            nonlocal active, maximum
-            start = int(params["session_id"].rsplit("-", 1)[1]) // 1_000_000_000
-            with lock:
-                requests.append(params["session_id"])
-                payloads.append(
-                    {"id": params["session_id"], "method": method, "params": params}
-                )
-                active += 1
-                maximum = max(maximum, active)
-            try:
-                barrier.wait(timeout=3)
-                if start == 0:
-                    assert later.wait(3)
-                else:
-                    later.set()
-                return {"content": f"Theorem {start}", "finish_reason": "stop"}
-            finally:
-                with lock:
-                    active -= 1
-
-        def cancel(self, request):
-            pass
-
-    llm = LLM()
+def test_recording_step_makes_one_request(tmp_path, monkeypatch):
+    llm = FakeLLM([{"content": "Theorem", "finish_reason": "stop"}])
     plugin = VLMPlugin()
-    ctx = plugin_context(
-        tmp_path,
-        "vlm",
-        services={"settings": FakeSettings(), "llm": llm},
+    plugin.setup(
+        plugin_context(
+            tmp_path,
+            "vlm",
+            services={"settings": FakeSettings({"vlm.fusion": False}), "llm": llm},
+        )
     )
-    plugin.setup(ctx)
-    jpeg = image_bytes()
-
-    def prepare(ctx, frames, name):
-        target = ctx.workspace.path(name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(jpeg)
-        return jpeg, np.zeros((3, 4, 8), dtype=np.float32), name
-
-    monkeypatch.setattr(plugin, "_prepare", prepare)
-
-    def read_video(*args, **kwargs):
-        for second in range(8):
-            yield VideoFrame(np.zeros((12, 16), dtype=np.uint8), second)
-
-    monkeypatch.setattr("plugins.input.sources.read_video", read_video)
+    monkeypatch.setattr(
+        plugin,
+        "_frames",
+        lambda *args: [VideoFrame(np.zeros((12, 16), dtype=np.uint8), 0)],
+    )
     progress = []
     try:
         with StepWorkspace(tmp_path, "lecture", "prepare", "vlm_0000") as workspace:
-            workspace.path("media.json").write_text(
-                json.dumps(
-                    {
-                        "parts": [
-                            {
-                                "path": "video.mkv",
-                                "start": 0,
-                                "end": 8,
-                                "media_start": 0,
-                            }
-                        ],
-                        "window_seconds": 1,
-                    }
-                )
-            )
-            step_ctx = context(workspace)
-            plugin.prepare_vlm_chunk(step_ctx, 0, 8)
-            step_ctx = context(workspace)
-            step_ctx.quota = {"llm": quota}
-            step_ctx.progress_reporter = progress.append
-            plugin.run_vlm_chunk(step_ctx, 0, 8)
+            workspace.path("media.json").write_text('{"parts": []}')
+            ctx = context(workspace)
+            plugin.prepare_vlm_chunk(ctx, 0, 20)
+            ctx.progress_reporter = progress.append
+            plugin.run_vlm_chunk(ctx, 0, 20)
             records = [
                 json.loads(line)
                 for line in workspace.path("vlm/vlm_0000.jsonl")
                 .read_text()
                 .splitlines()
             ]
-        assert maximum == quota
-        assert len(set(requests)) == 8
-        for payload in payloads:
-            assert payload["method"] == "generate"
-            assert payload["id"] == payload["params"]["session_id"]
-            assert payload["params"]["role"] == "board_recognition"
-            assert payload["params"]["class_id"] == "lecture"
-            assert payload["params"]["temperature"] == 0.1
-        assert [row["start"] for row in records] == list(range(8))
-        assert [row["text"] for row in records] == [f"Theorem {i}" for i in range(8)]
+        assert len(llm.calls) == 1
+        assert [(row["start"], row["end"]) for row in records] == [(0, 20)]
         assert plugin._requests == set()
         assert progress == [
-            {"completed": value, "total": 8, "unit": "seconds"} for value in range(9)
+            {"completed": n, "total": 20, "unit": "seconds"} for n in (0, 20)
         ]
     finally:
         plugin.teardown()
@@ -298,11 +226,9 @@ def test_recording_empty_windows_advance_processed_time(tmp_path, monkeypatch, b
     )
     image = np.zeros((12, 16), dtype=np.uint8)
 
-    def windows(*args):
-        for start, end in ((10, 11), (11, 11.5)):
-            yield start, end, [VideoFrame(image, start)] if blank else []
-
-    monkeypatch.setattr(plugin, "_windows", windows)
+    monkeypatch.setattr(
+        plugin, "_frames", lambda *args: [VideoFrame(image, 10)] if blank else []
+    )
     requested = []
     request = plugin._request
 
@@ -314,34 +240,40 @@ def test_recording_empty_windows_advance_processed_time(tmp_path, monkeypatch, b
     progress = []
     try:
         with StepWorkspace(tmp_path, "lecture", "prepare", "vlm_0000") as workspace:
-            workspace.path("media.json").write_text('{"window_seconds": 1}')
+            workspace.path("media.json").write_text('{"parts": []}')
             ctx = context(workspace)
             plugin.prepare_vlm_chunk(ctx, 10, 11.5)
             ctx = context(workspace)
             ctx.progress_reporter = progress.append
             plugin.run_vlm_chunk(ctx, 10, 11.5)
             assert workspace.path("vlm/vlm_0000.jsonl").read_text() == ""
-        assert requested == ([(10, 11), (11, 11.5)] if blank else [])
+        assert requested == ([(10, 11.5)] if blank else [])
         assert progress == [
-            {"completed": value, "total": 1.5, "unit": "seconds"}
-            for value in (0, 1, 1.5)
+            {"completed": value, "total": 1.5, "unit": "seconds"} for value in (0, 1.5)
         ]
     finally:
         plugin.teardown()
 
 
 @pytest.mark.parametrize("live", [False, True])
-def test_thinking_loop_skips_window_and_continues(tmp_path, monkeypatch, live):
+@pytest.mark.parametrize("failure", ["thinking_loop", "transient_provider", "network"])
+def test_failed_window_continues(tmp_path, monkeypatch, live, failure):
     llm = FakeLLM(
         [
             {
-                "error": {"code": "thinking_loop", "message": "Repeated reasoning"},
+                "error": {"code": failure, "message": "Recognition failed"},
                 "content": "Incomplete theorem",
                 "finish_reason": "error",
             },
             {"content": "Next theorem", "finish_reason": "stop"},
         ]
     )
+    if failure == "network":
+
+        def disconnect(params):
+            raise ConnectionError("Disconnected")
+
+        llm.script[0] = disconnect
     plugin = VLMPlugin()
     plugin.setup(
         plugin_context(
@@ -352,11 +284,9 @@ def test_thinking_loop_skips_window_and_continues(tmp_path, monkeypatch, live):
     )
     image = np.zeros((12, 16), dtype=np.uint8)
 
-    def windows(*args):
-        for start in range(2):
-            yield start, start + 1, [VideoFrame(image, start)]
-
-    monkeypatch.setattr(plugin, "_windows", windows)
+    monkeypatch.setattr(
+        plugin, "_frames", lambda ctx, manifest, start, end: [VideoFrame(image, start)]
+    )
     progress = []
     try:
         with StepWorkspace(tmp_path, "lecture", "prepare", "vlm_0000") as workspace:
@@ -372,12 +302,10 @@ def test_thinking_loop_skips_window_and_continues(tmp_path, monkeypatch, live):
                 plugin.run_vlm_live(ctx)
                 name = "visual.jsonl"
             else:
-                workspace.path("media.json").write_text('{"window_seconds": 1}')
-                plugin.prepare_vlm_chunk(ctx, 0, 2)
-                progress.clear()
-                ctx = context(workspace)
-                ctx.progress_reporter = progress.append
-                plugin.run_vlm_chunk(ctx, 0, 2)
+                workspace.path("media.json").write_text('{"parts": []}')
+                for start in range(2):
+                    plugin.prepare_vlm_chunk(ctx, start, start + 1)
+                    plugin.run_vlm_chunk(ctx, start, start + 1)
                 name = "vlm/vlm_0000.jsonl"
             records = [
                 json.loads(line)
@@ -388,10 +316,9 @@ def test_thinking_loop_skips_window_and_continues(tmp_path, monkeypatch, live):
             ]
             assert not ctx.is_cancelled()
         assert plugin._requests == set()
-        assert [row["completed"] for row in progress] == (
-            [0, 0, 1, 1, 2] if live else [0, 1, 2]
-        )
-        assert progress[-1] == {"completed": 2, "total": 2, "unit": "seconds"}
+        if live:
+            assert [row["completed"] for row in progress] == [0, 0, 1, 1, 2]
+        assert progress[-1]["completed"] == progress[-1]["total"]
         if live:
             records = [
                 json.loads(line)

@@ -391,6 +391,7 @@ class InputPlugin(Plugin):
             meta["vlm_window_seconds"] = max(
                 1.0, float(self._settings.get("vlm.window_seconds"))
             )
+            meta["vlm_chunk_seconds"] = float(self._settings.get("vlm.chunk_seconds"))
         if "stt" in meta["services"]:
             meta["stt_chunk_seconds"] = float(self._settings.get("stt.chunk_seconds"))
         meta["video_fps"] = float(self._settings.get("input.video_fps"))
@@ -412,6 +413,7 @@ class InputPlugin(Plugin):
                 video=vlm is not None,
                 audio_seconds=meta["stt_chunk_seconds"] if stt is not None else 0,
                 video_seconds=meta["vlm_window_seconds"] if vlm is not None else 0,
+                video_interval=meta["vlm_chunk_seconds"] if vlm is not None else None,
                 fps=meta["video_fps"],
                 max_frames=int(self._settings.get("vlm.max_frames"))
                 if vlm is not None
@@ -714,7 +716,14 @@ class InputPlugin(Plugin):
                 continue
             for index, (start, end) in enumerate(meta[f"{kind}_intervals"]):
                 step_id = f"{kind}_{index:04d}"
-                inputs = [item for item in downloads if overlaps((start, end), item[1])]
+                media_end = (
+                    min(end, start + meta["vlm_window_seconds"])
+                    if kind == "vlm"
+                    else end
+                )
+                inputs = [
+                    item for item in downloads if overlaps((start, media_end), item[1])
+                ]
                 reads = tuple(
                     FileSpec(phase="prepare", path=name)
                     for item in inputs
@@ -726,21 +735,8 @@ class InputPlugin(Plugin):
                 dependencies = tuple(item[0] for item in inputs)
                 audio_name = f"audio/{step_id}.pcm"
 
-                def recognition_quota(ctx, kind=kind, start=start, end=end):
-                    if kind == "stt":
-                        return {"stt": 1}
-                    limit = next(
-                        pool["limit"]
-                        for pool in self._ctx.scheduler.list_pools()
-                        if pool["id"] == "llm"
-                    )
-                    return {
-                        "llm": min(
-                            8,
-                            limit,
-                            math.ceil((end - start) / meta["vlm_window_seconds"]),
-                        ),
-                    }
+                def recognition_quota(ctx, kind=kind):
+                    return {"stt" if kind == "stt" else "llm": 1}
 
                 if kind == "stt":
                     decode_id = f"audio_{index:04d}"
@@ -804,13 +800,12 @@ class InputPlugin(Plugin):
                 else:
                     decode_id = f"video_{index:04d}"
                     image_dir = f"vlm/{step_id}"
-                    manifest_name = f"video/{step_id}.json"
 
                     def prepare_video(
                         ctx,
                         inputs=inputs,
                         start=start,
-                        end=end,
+                        window_end=media_end,
                         prepare=service.prepare_vlm_chunk,
                     ):
                         parts = []
@@ -825,15 +820,10 @@ class InputPlugin(Plugin):
                                     }
                                 )
                         ctx.workspace.path("media.json").write_text(
-                            json.dumps(
-                                {
-                                    "parts": parts,
-                                    "window_seconds": meta["vlm_window_seconds"],
-                                }
-                            ),
+                            json.dumps({"parts": parts}),
                             encoding="utf-8",
                         )
-                        prepare(ctx, start, end)
+                        prepare(ctx, start, window_end)
 
                     groups.append(
                         StepGroupSpec(
@@ -843,7 +833,7 @@ class InputPlugin(Plugin):
                                     decode_id,
                                     prepare_video,
                                     reads=reads,
-                                    writes=(manifest_name, image_dir),
+                                    writes=(image_dir,),
                                     quota_fn=lambda ctx: {"ffmpeg": 1},
                                     meta={"start": start, "end": end},
                                 ),
@@ -851,13 +841,10 @@ class InputPlugin(Plugin):
                             depends_on=dependencies,
                         )
                     )
-                    reads = tuple(
-                        FileSpec(phase="prepare", path=name)
-                        for name in (manifest_name, image_dir)
-                    )
+                    reads = (FileSpec(phase="prepare", path=image_dir),)
                     dependencies = (decode_id,)
 
-                    def recognize(ctx, start=start, end=end, runner=runner):
+                    def recognize(ctx, start=start, end=media_end, runner=runner):
                         runner(ctx, start, end)
 
                 writes = (f"{kind}/{step_id}.jsonl",)

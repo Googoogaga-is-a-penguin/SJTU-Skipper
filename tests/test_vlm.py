@@ -115,8 +115,8 @@ class TestTrivialBoardText:
     [
         ({"content": "A theorem", "finish_reason": "stop"}, "A theorem"),
         ({"content": "【黑板暂无板书】", "finish_reason": "stop"}, ""),
-        ({"content": "Truncated", "finish_reason": "length"}, None),
-        ({"error": "Provider failed"}, None),
+        ({"content": "Truncated", "finish_reason": "length"}, ""),
+        ({"error": "Provider failed"}, ""),
         (
             {
                 "error": {"code": "thinking_loop", "message": "Repeated reasoning"},
@@ -125,12 +125,9 @@ class TestTrivialBoardText:
             },
             "",
         ),
-        ({"error": {"code": "token_limit", "message": "Limit reached"}}, None),
-        (
-            {"error": {"code": "transient_provider", "message": "Unavailable"}},
-            None,
-        ),
-        ({"error": {"code": "other", "message": "Unknown error"}}, None),
+        ({"error": {"code": "token_limit", "message": "Limit reached"}}, ""),
+        ({"error": {"code": "transient_provider", "message": "Unavailable"}}, ""),
+        ({"error": {"code": "other", "message": "Unknown error"}}, ""),
     ],
 )
 def test_recognition_publishes_only_complete_nonblank_output(
@@ -164,16 +161,10 @@ def test_recognition_publishes_only_complete_nonblank_output(
                 CancellationEvent(),
             )
             frames = [VideoFrame(_synthetic_frame(), 0)]
-            if expected is None:
-                with pytest.raises(RuntimeError):
-                    plugin._recognize(ctx, 0, 1, frames, BoardStore())
-            else:
-                result = plugin._recognize(ctx, 0, 1, frames, BoardStore())
-                assert [row["text"] for row in result] == (
-                    [expected] if expected else []
-                )
-                if result:
-                    assert workspace.path(result[0]["image_path"]).is_file()
+            result = plugin._recognize(ctx, 0, 1, frames, BoardStore())
+            assert [row["text"] for row in result] == ([expected] if expected else [])
+            if result:
+                assert workspace.path(result[0]["image_path"]).is_file()
         assert plugin._requests == set()
     finally:
         plugin.teardown()

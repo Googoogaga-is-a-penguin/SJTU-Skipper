@@ -132,9 +132,9 @@ def test_recording_stream_reads_prepared_audio(tmp_path, monkeypatch, short):
             ctx = context(workspace)
             ctx.progress_reporter = progress.append
             if short:
-                with pytest.raises(STTError):
-                    plugin.run_stt_chunk(ctx, 0, 1)
-                assert not workspace.path("stt/stt_0000.jsonl").exists()
+                plugin.run_stt_chunk(ctx, 0, 1)
+                assert workspace.path("stt/stt_0000.jsonl").read_bytes() == b""
+                assert not ctx.is_cancelled()
             else:
                 plugin.run_stt_chunk(ctx, 0, 1)
                 records = [

@@ -127,6 +127,7 @@ class FFmpegSource:
         video: bool,
         audio_seconds: float = 30,
         video_seconds: float = 300,
+        video_interval: float | None = None,
         fps: float = 4,
         max_frames: int = 12,
         fusion: bool = True,
@@ -137,6 +138,10 @@ class FFmpegSource:
         self.video = video
         self.audio_seconds = min(0.2, max(1 / 16000, audio_seconds))
         self.video_seconds = max(1.0, video_seconds)
+        self.video_interval = (
+            self.video_seconds if video_interval is None else max(1.0, video_interval)
+        )
+        self.video_seconds = min(self.video_seconds, self.video_interval)
         self.fps = max(0.1, fps)
         self.max_frames = max_frames
         self.fusion = fusion
@@ -296,43 +301,50 @@ class FFmpegSource:
                 live=True,
             )
         )
-        samples = FrameSampler(
-            0,
-            self.video_seconds,
-            self.max_frames,
-            last_only=not self.fusion or self.max_frames in (1, 2),
-        )
+        samples = []
+        next_start = 0.0
         index = 0
-        start = 0.0
         try:
             for image in _video_frames(process.stdout, self.ctx):
                 stamp = index / self.fps
-                samples.add(stamp, image)
+                if stamp >= next_start:
+                    samples.append(
+                        FrameSampler(
+                            next_start,
+                            next_start + self.video_seconds,
+                            self.max_frames,
+                            last_only=not self.fusion or self.max_frames in (1, 2),
+                        )
+                    )
+                    next_start += self.video_interval
+                for sampler in samples:
+                    if sampler.start <= stamp < sampler.end:
+                        sampler.add(stamp, image)
                 index += 1
-                self._report_received(index / self.fps)
-                if index / self.fps - start >= self.video_seconds:
+                received = index / self.fps
+                self._report_received(received)
+                while samples and received >= samples[0].end:
+                    sampler = samples.pop(0)
                     if not channel.put(
                         {
-                            "frames": samples.frames,
-                            "start": start,
-                            "end": index / self.fps,
+                            "frames": sampler.frames,
+                            "start": sampler.start,
+                            "end": sampler.end,
                         },
                         self.ctx.cancel_event,
                     ):
                         self.stop()
                         return
-                    start = index / self.fps
-                    samples = FrameSampler(
-                        start,
-                        start + self.video_seconds,
-                        self.max_frames,
-                        last_only=not self.fusion or self.max_frames in (1, 2),
+            for sampler in samples:
+                if sampler.frames and not self.ctx.is_cancelled():
+                    channel.put(
+                        {
+                            "frames": sampler.frames,
+                            "start": sampler.start,
+                            "end": index / self.fps,
+                        },
+                        self.ctx.cancel_event,
                     )
-            if samples.frames and not self.ctx.is_cancelled():
-                channel.put(
-                    {"frames": samples.frames, "start": start, "end": index / self.fps},
-                    self.ctx.cancel_event,
-                )
             code = process.wait()
             if code and not self.ctx.is_cancelled():
                 raise OSError(f"Video decoder exited with status {code}")

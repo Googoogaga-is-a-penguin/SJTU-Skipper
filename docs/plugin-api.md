@@ -230,13 +230,13 @@ interface FrontendPluginContext {
 
 ### 输入与媒体信息
 
-| 方法与路径                                 | 请求及响应                                                                                                                             |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/input/tree`                      | 返回 `tree`、已知 `classes`、来源错误 `errors`．首次读取可触发课程列表加载．                                                           |
-| `POST /api/input/refresh`                  | 无请求体，刷新课程列表并返回同一结构；部分来源错误可出现在 `errors` 中，不表示整个响应失败．                                           |
-| `GET /api/input/classes/{class_id}`        | 返回课次元信息及解析后的 `sources`、`streams`、`stream_parts`、`mode`．`resolve_media=false` 只读已有元信息，不解析视频地址．          |
-| `POST /api/input/classes/{class_id}/start` | `{"auto_note": true}`；`auto_note` 为布尔值，默认 `true`．`false` 仅执行预处理，`true` 在预处理后自动生成笔记．                        |
-| `POST /api/input/manual`                   | `title`、`source` 必填；`kind` 为 `live` 或 `recording`，默认 `recording`；`auto_note` 默认 `true`．来源可为路径或 URL，立即调度处理． |
+| 方法与路径                                 | 请求及响应                                                                                                                        |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/input/tree`                      | 返回 `tree`、已知 `classes`、来源错误 `errors`．首次读取可触发课程列表加载．                                                      |
+| `POST /api/input/refresh`                  | 无请求体，刷新课程列表并返回同一结构；部分来源错误可出现在 `errors` 中，不表示整个响应失败．                                      |
+| `GET /api/input/classes/{class_id}`        | 返回课次元信息及解析后的 `sources`、`streams`、`stream_parts`、`mode`．`resolve_media=false` 只读已有元信息，不解析视频地址．     |
+| `POST /api/input/classes/{class_id}/start` | `auto_note` 为布尔值．`false` 仅执行预处理，`true` 在预处理后自动生成笔记．                                                       |
+| `POST /api/input/manual`                   | `title`、`source` 必填；`kind` 为 `live` 或 `recording`；`auto_note` 控制预处理后是否生成笔记．来源可为路径或 URL，立即调度处理． |
 
 课程树父节点含 `id`、`label`、`children`；课次子节点含 `id`、`label`、`subtitle`、`live` 和 `action`．`action.action` 为 `input.open_class`，`action.value` 含 `id`、`kind`、`course`、`name`、`label`、`videos`、`live_id`．`stream_parts` 按节保存画面地址，`main` 为课堂画面，`screen` 为可选屏幕画面．手动本地来源返回本地媒体接口 URL．
 
@@ -244,16 +244,16 @@ interface FrontendPluginContext {
 
 ### 阅读器、笔记与问答
 
-| 方法与路径                                  | 请求及响应                                                                                                                                                                                                                 |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/reader/documents/{class_id}`      | 返回 `published`、`chunks`、`drafts` 三个文档数组．每项含 `key`、`title`、`path`、`phase`、`source_kind`，草稿另含 `step_id`．                                                                                             |
-| `GET /api/reader/content`                   | 查询参数为 `class_id`、`source_kind`、`phase`、`path`，草稿还需 `step_id`；沿用文档项字段．返回 `markdown`、`qa_items`、`readonly`；草稿只读．                                                                             |
-| `POST /api/notes/{class_id}/generate`       | 可传 `instruction: str \| null`；返回 `{"ok": true, "phase": ...}`．重复运行返回 `409`．                                                                                                                                   |
-| `POST /api/ask/{class_id}`                  | `question` 必填；另有 `target_path`、`anchor_quote`、`before`、`after`、可选 `parent_qa_id` 和 `intensity: "instant" \| "research"`，默认 `instant`．返回 `ok` 与问答项 `data`，标识符为 `data.id`，初始状态为 `pending`． |
-| `POST /api/ask/{class_id}/{qa_id}/collapse` | `{"collapsed": bool}`，返回 `{"ok": true, "data": 问答项}`．                                                                                                                                                               |
-| `DELETE /api/ask/{class_id}/{qa_id}`        | 递归删除指定问答和追问，返回 `ok` 与被删的根问答 `data`．                                                                                                                                                                  |
-| `GET /api/stt/{class_id}`                   | 返回 `class_id`、`entries`、`items`；每条转写含 `start`、`end`、`text`．                                                                                                                                                   |
-| `GET /api/vlm/{class_id}`                   | 同上，每条板书识别记录可另带 `image_path`．                                                                                                                                                                                |
+| 方法与路径                                  | 请求及响应                                                                                                                                                                                                 |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/reader/documents/{class_id}`      | 返回 `published`、`chunks`、`drafts` 三个文档数组．每项含 `key`、`title`、`path`、`phase`、`source_kind`，草稿另含 `step_id`．                                                                             |
+| `GET /api/reader/content`                   | 查询参数为 `class_id`、`source_kind`、`phase`、`path`，草稿还需 `step_id`；沿用文档项字段．返回 `markdown`、`qa_items`、`readonly`；草稿只读．                                                             |
+| `POST /api/notes/{class_id}/generate`       | 可传 `instruction: str \| null`；返回 `{"ok": true, "phase": ...}`．重复运行返回 `409`．                                                                                                                   |
+| `POST /api/ask/{class_id}`                  | `question` 必填；另有 `target_path`、`anchor_quote`、`before`、`after`、可选 `parent_qa_id` 和 `intensity: "instant" \| "research"`．返回 `ok` 与问答项 `data`，标识符为 `data.id`，初始状态为 `pending`． |
+| `POST /api/ask/{class_id}/{qa_id}/collapse` | `{"collapsed": bool}`，返回 `{"ok": true, "data": 问答项}`．                                                                                                                                               |
+| `DELETE /api/ask/{class_id}/{qa_id}`        | 递归删除指定问答和追问，返回 `ok` 与被删的根问答 `data`．                                                                                                                                                  |
+| `GET /api/stt/{class_id}`                   | 返回 `class_id`、`entries`、`items`；每条转写含 `start`、`end`、`text`．                                                                                                                                   |
+| `GET /api/vlm/{class_id}`                   | 同上，每条板书识别记录可另带 `image_path`．                                                                                                                                                                |
 
 问答的 `target_path` 必须指向阅读器列出的非草稿文档；空问题、未知文档或不存在的父问答返回 `400`．问答保存到 `phases/ask/qa.json`，不会写回笔记原文．问答状态为 `pending`、`done`、`error`，与调度任务状态不是同一枚举．
 

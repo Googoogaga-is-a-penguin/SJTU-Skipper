@@ -4,8 +4,6 @@ import base64
 import io
 import json
 import threading
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from typing import Any
@@ -150,6 +148,13 @@ class VLMPlugin(Plugin):
                     recalled_board=recalled,
                 ),
             )
+        except (RuntimeError, OSError) as exc:
+            if not ctx.is_cancelled():
+                self._ctx.logger.warning("VLM window %s-%s failed: %s", start, end, exc)
+                self._ctx.events.emit(
+                    "toast", level="error", message=f"{ctx.step_id}：{exc}"
+                )
+            return None
         finally:
             remove_cancel()
             with self._lock:
@@ -162,9 +167,16 @@ class VLMPlugin(Plugin):
                 and error.get("code") == GenerationErrorCode.THINKING_LOOP
             ):
                 return None
-            raise RuntimeError(str(error))
+            self._ctx.logger.warning("VLM window %s-%s failed: %s", start, end, error)
+            self._ctx.events.emit(
+                "toast", level="error", message=f"{ctx.step_id}：{error}"
+            )
+            return None
         if response.get("finish_reason") == FinishReason.LENGTH:
-            raise RuntimeError("VLM output reached the token limit")
+            self._ctx.logger.warning(
+                "VLM window %s-%s reached the token limit", start, end
+            )
+            return None
         return {
             "text": str(response.get("content") or "").strip(),
             "features": features,
@@ -205,137 +217,69 @@ class VLMPlugin(Plugin):
         result = self._request(ctx, start, end, prepared, board)
         return self._commit(start, end, result, board)
 
-    def _windows(self, ctx, manifest, start, end):
+    def _frames(self, ctx, manifest, start, end):
         from plugins.input.sources import read_video
 
-        window = max(1.0, float(manifest["window_seconds"]))
-        lo, hi = start, min(end, start + window)
         limit = int(self._setting("vlm.max_frames"))
-        last_only = not self._setting("vlm.fusion") or limit in (1, 2)
-        samples = FrameSampler(lo, hi, limit, last_only=last_only)
+        samples = FrameSampler(
+            start,
+            end,
+            limit,
+            last_only=not self._setting("vlm.fusion") or limit in (1, 2),
+        )
         for part in sorted(manifest["parts"], key=lambda item: item["start"]):
-            a, b = max(start, part["start"]), min(end, part["end"])
-            if b <= a or ctx.is_cancelled():
+            lo, hi = max(start, part["start"]), min(end, part["end"])
+            if hi <= lo or ctx.is_cancelled():
                 continue
             with closing(
                 read_video(
                     part["path"],
-                    part["media_start"] + a - part["start"],
-                    b - a,
-                    offset=a,
+                    part["media_start"] + lo - part["start"],
+                    hi - lo,
+                    offset=lo,
                     fps=float(self._setting("vlm.fps")),
                     ctx=ctx,
                 )
             ) as decoded:
                 for frame in decoded:
-                    while frame.timestamp >= hi and lo < end:
-                        yield (
-                            lo,
-                            hi,
-                            [VideoFrame(data, stamp) for stamp, data in samples.frames],
-                        )
-                        lo, hi = hi, min(end, hi + window)
-                        samples = FrameSampler(lo, hi, limit, last_only=last_only)
-                    if frame.timestamp < end:
+                    if lo <= frame.timestamp < hi:
                         samples.add(frame.timestamp, frame.data)
-        while lo < end and not ctx.is_cancelled():
-            yield lo, hi, [VideoFrame(data, stamp) for stamp, data in samples.frames]
-            lo, hi = hi, min(end, hi + window)
-            samples = FrameSampler(lo, hi, limit, last_only=last_only)
-
-    def _concurrency(self, ctx):
-        return max(1, min(8, ctx.quota.get("llm", 1)))
+        return [VideoFrame(data, stamp) for stamp, data in samples.frames]
 
     def prepare_vlm_chunk(self, ctx: StepContext, start: float, end: float) -> None:
         manifest = json.loads(ctx.workspace.path("media.json").read_text("utf-8"))
         step_id = ctx.step_id.replace("video_", "vlm_", 1)
-        windows = []
         ctx.report_progress(0, end - start, "seconds")
-        with closing(self._windows(ctx, manifest, start, end)) as decoded:
-            for index, (lo, hi, frames) in enumerate(decoded):
-                if ctx.is_cancelled():
-                    return
-                prepared = bool(frames) and self.enabled()
-                if prepared:
-                    image_path = f"vlm/{step_id}/{index:04d}.jpg"
-                    _, features, _ = self._prepare(ctx, frames, image_path)
-                    frames.clear()
-                    features_path = image_path.removesuffix(".jpg") + ".npy"
-                    np.save(
-                        ctx.workspace.path(features_path), features, allow_pickle=False
-                    )
-                windows.append(prepared)
-                ctx.report_progress(hi - start, end - start, "seconds")
-        target = ctx.workspace.path(f"video/{step_id}.json")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(
-                {
-                    "window_seconds": max(1.0, float(manifest["window_seconds"])),
-                    "prepared": windows,
-                }
-            ),
-            encoding="utf-8",
-        )
+        frames = self._frames(ctx, manifest, start, end)
+        if frames and self.enabled() and not ctx.is_cancelled():
+            _, features, _ = self._prepare(ctx, frames, f"vlm/{step_id}/image.jpg")
+            np.save(
+                ctx.workspace.path(f"vlm/{step_id}/features.npy"),
+                features,
+                allow_pickle=False,
+            )
+        ctx.report_progress(end - start, end - start, "seconds")
 
     def run_vlm_chunk(self, ctx: StepContext, start: float, end: float) -> None:
-        manifest = json.loads(
-            ctx.workspace.path(f"video/{ctx.step_id}.json").read_text("utf-8")
-        )
-        window_seconds = manifest["window_seconds"]
-        concurrency = self._concurrency(ctx)
-        board = BoardStore()
+        ctx.report_progress(0, end - start, "seconds")
+        name = f"vlm/{ctx.step_id}/image.jpg"
         records = []
-        pending = deque()
-        completed = 0.0
-        duration = end - start
-        ctx.report_progress(0, duration, "seconds")
-
-        def progress(seconds):
-            nonlocal completed
-            if not ctx.is_cancelled():
-                completed += seconds
-                ctx.report_progress(completed, duration, "seconds")
-
-        def drain():
-            lo, hi, future = pending.popleft()
-            records.extend(self._commit(lo, hi, future.result(), board))
-            progress(hi - lo)
-
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            try:
-                for index, available in enumerate(manifest["prepared"]):
-                    lo = start + index * window_seconds
-                    hi = min(end, lo + window_seconds)
-                    if ctx.is_cancelled():
-                        break
-                    if len(pending) >= concurrency:
-                        drain()
-                    if not available or not self.enabled():
-                        progress(hi - lo)
-                        continue
-                    name = f"vlm/{ctx.step_id}/{index:04d}.jpg"
-                    features = np.load(
-                        ctx.workspace.path(f"vlm/{ctx.step_id}/{index:04d}.npy"),
-                        allow_pickle=False,
-                    )
-                    prepared = ctx.workspace.path(name).read_bytes(), features, name
-                    pending.append(
-                        (
-                            lo,
-                            hi,
-                            pool.submit(self._request, ctx, lo, hi, prepared, board),
-                        )
-                    )
-                while pending and not ctx.is_cancelled():
-                    drain()
-            except Exception:
-                ctx.cancel_event.set()
-                raise
-            finally:
-                for _, _, future in pending:
-                    future.cancel()
-        self._write(ctx, f"vlm/{ctx.step_id}.jsonl", records)
+        if (
+            ctx.workspace.path(name).is_file()
+            and self.enabled()
+            and not ctx.is_cancelled()
+        ):
+            features = np.load(
+                ctx.workspace.path(f"vlm/{ctx.step_id}/features.npy"),
+                allow_pickle=False,
+            )
+            prepared = ctx.workspace.path(name).read_bytes(), features, name
+            board = BoardStore()
+            result = self._request(ctx, start, end, prepared, board)
+            records = self._commit(start, end, result, board)
+        if not ctx.is_cancelled():
+            ctx.report_progress(end - start, end - start, "seconds")
+            self._write(ctx, f"vlm/{ctx.step_id}.jsonl", records)
 
     def merge_records(self, records: list[dict]) -> list[dict]:
         board = BoardStore()
@@ -416,9 +360,9 @@ _VLM_SETTINGS = (
     ),
     SettingsSpec(
         key="vlm.chunk_seconds",
-        label="分片时长（秒）",
+        label="识别间隔（秒）",
         type=SettingType.INT,
-        default=300,
+        default=200,
         group="VLM",
         section="识别窗口",
         order=10,
@@ -434,7 +378,7 @@ _VLM_SETTINGS = (
     ),
     SettingsSpec(
         key="vlm.window_seconds",
-        label="窗口时长（秒）",
+        label="识别时长（秒）",
         type=SettingType.FLOAT,
         default=20.0,
         group="VLM",
@@ -461,7 +405,7 @@ _VLM_SETTINGS = (
     ),
     SettingsSpec(
         key="vlm.history_windows",
-        label="板书去重窗口数（个）",
+        label="板书去重窗口数",
         type=SettingType.INT,
         default=8,
         group="VLM",

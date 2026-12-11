@@ -8,6 +8,8 @@ import wave
 from contextlib import closing, contextmanager
 from typing import Any
 
+from websockets.exceptions import WebSocketException
+
 from core.class_material import read_log
 from core.plugin import Plugin, PluginContext
 from core.scheduler import EOF, PhaseWorkspace, StepContext
@@ -387,22 +389,32 @@ class STTPlugin(Plugin):
                     yield block
 
         records = []
-        with closing(blocks()) as audio, self._provider(ctx) as provider:
-            if provider.supports_stream:
-                self._stream(
-                    ctx,
-                    provider,
-                    audio,
-                    start,
-                    offline=True,
-                    publish=records.extend,
-                    stop_input=lambda: None,
-                    progress=progress,
-                )
-            else:
-                records = self._batch(
-                    ctx, provider, audio, start, 16000, progress=progress
-                )
+        try:
+            with closing(blocks()) as audio, self._provider(ctx) as provider:
+                if provider.supports_stream:
+                    self._stream(
+                        ctx,
+                        provider,
+                        audio,
+                        start,
+                        offline=True,
+                        publish=records.extend,
+                        stop_input=lambda: None,
+                        progress=progress,
+                    )
+                else:
+                    records = self._batch(
+                        ctx, provider, audio, start, 16000, progress=progress
+                    )
+        except (RuntimeError, OSError, WebSocketException) as exc:
+            if ctx.is_cancelled():
+                return
+            records.clear()
+            self._ctx.logger.warning("STT step %s failed: %s", ctx.step_id, exc)
+            self._ctx.events.emit(
+                "toast", level="error", message=f"{ctx.step_id}：{exc}"
+            )
+            ctx.report_progress(duration, duration, "seconds")
         self._write(ctx, f"stt/{ctx.step_id}.jsonl", records)
 
     def _write(
@@ -455,20 +467,37 @@ class STTPlugin(Plugin):
             if end is not None:
                 progress(end)
 
-        with self._provider(ctx) as provider:
-            if provider.supports_stream:
-                self._stream(
-                    ctx,
-                    provider,
-                    blocks(),
-                    0,
-                    offline=False,
-                    publish=publish,
-                    stop_input=channel.close,
-                    progress=progress,
+        audio = blocks()
+        while not ctx.is_cancelled():
+            offset = received
+            try:
+                with self._provider(ctx) as provider:
+                    if provider.supports_stream:
+                        self._stream(
+                            ctx,
+                            provider,
+                            audio,
+                            offset,
+                            offline=False,
+                            publish=publish,
+                            stop_input=lambda: None,
+                            progress=progress,
+                        )
+                    else:
+                        self._batch(
+                            ctx, provider, audio, offset, 16000, publish=publish
+                        )
+                break
+            except (RuntimeError, OSError, WebSocketException) as exc:
+                if ctx.is_cancelled():
+                    return
+                self._ctx.logger.warning("STT live stream failed: %s", exc)
+                self._ctx.events.emit(
+                    "toast", level="error", message=f"{ctx.step_id}：{exc}"
                 )
-            else:
-                self._batch(ctx, provider, blocks(), 0, 16000, publish=publish)
+                if received == offset and next(audio, None) is None:
+                    break
+                progress(received)
         if not ctx.is_cancelled():
             ctx.workspace.commit(("transcript.jsonl",))
             self._ctx.events.emit(

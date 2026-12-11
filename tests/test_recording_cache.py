@@ -429,7 +429,12 @@ def test_video_preparation_continues_while_model_is_busy(tmp_path, monkeypatch):
     monkeypatch.setattr("plugins.input.sources.read_video", read_video)
     meta = recording_meta()
     meta["parts"][0]["url"] = str(tmp_path / "source.mp4")
-    meta.update(services=["vlm"], vlm_intervals=[(0, 6), (6, 9)], vlm_window_seconds=2)
+    meta.update(
+        services=["vlm"],
+        vlm_intervals=[(0, 6), (6, 9)],
+        vlm_window_seconds=2,
+    )
+    meta["duration"] = 9
     service = SimpleNamespace(
         prepare_vlm_chunk=vlm.prepare_vlm_chunk,
         run_vlm_chunk=vlm.run_vlm_chunk,
@@ -448,11 +453,11 @@ def test_video_preparation_continues_while_model_is_busy(tmp_path, monkeypatch):
             for step in group.steps
             if step.error
         ]
-        assert len(calls) == 5
-        assert sorted(decoded) == [(0, 5, 0), (5, 1, 5), (6, 3, 6)]
+        assert len(calls) == 2
+        assert sorted(decoded) == [(0, 2, 0), (6, 2, 6)]
         root = PhaseWorkspace(tmp_path, "class", "prepare")
         assert np.load(
-            root.resolve("vlm/vlm_0000/0000.npy"), allow_pickle=False
+            root.resolve("vlm/vlm_0000/features.npy"), allow_pickle=False
         ).shape == (12, 9)
     finally:
         engine.stop()

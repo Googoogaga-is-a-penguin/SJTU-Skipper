@@ -114,7 +114,7 @@ def test_independent_chunk_lengths_build_exact_overlap_dag(tmp_path, monkeypatch
     }
     assert groups["video_0000"].steps[0].quota_fn(None) == {"ffmpeg": 1}
     assert groups["video_0003"].steps[0].quota_fn(None) == {"ffmpeg": 1}
-    assert groups["vlm_0000"].steps[0].quota_fn(None) == {"llm": 3}
+    assert groups["vlm_0000"].steps[0].quota_fn(None) == {"llm": 1}
     assert groups["vlm_0003"].steps[0].quota_fn(None) == {"llm": 1}
     assert plugin._download_lanes(100_000_000) == 4
     assert plugin._download_lanes(2_048_000_000) == 8
@@ -133,7 +133,7 @@ def test_independent_chunk_lengths_build_exact_overlap_dag(tmp_path, monkeypatch
     assert order.index("vlm_0000") < order.index("download_0001")
 
 
-def test_vlm_reads_every_window_across_source_boundaries(tmp_path, monkeypatch):
+def test_vlm_reads_one_window_across_sources(tmp_path, monkeypatch):
     plugin = VLMPlugin()
     plugin._setting = FakeSettings(specs=_VLM_SETTINGS).get
     decoded = []
@@ -149,17 +149,11 @@ def test_vlm_reads_every_window_across_source_boundaries(tmp_path, monkeypatch):
             {"path": "a", "start": 0, "end": 7, "media_start": 3},
             {"path": "b", "start": 7, "end": 23, "media_start": 5},
         ],
-        "window_seconds": 10,
     }
     ctx = SimpleNamespace(is_cancelled=lambda: False)
-    windows = list(plugin._windows(ctx, manifest, 0, 23))
-    assert decoded == [("a", 3, 7, 0), ("b", 5, 16, 7)]
-    assert [(start, end) for start, end, _ in windows] == [(0, 10), (10, 20), (20, 23)]
-    assert [[frame.timestamp for frame in frames] for _, _, frames in windows] == [
-        list(range(10)),
-        list(range(10, 20)),
-        list(range(20, 23)),
-    ]
+    frames = plugin._frames(ctx, manifest, 0, 10)
+    assert decoded == [("a", 3, 7, 0), ("b", 5, 3, 7)]
+    assert [frame.timestamp for frame in frames] == list(range(10))
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
