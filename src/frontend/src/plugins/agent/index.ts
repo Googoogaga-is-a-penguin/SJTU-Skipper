@@ -1,6 +1,6 @@
 import { ScrollText } from "@lucide/vue";
 import type { FrontendPlugin } from "../../core/pluginRegistry";
-import AgentLogPage from "./AgentLogPage.vue";
+import AgentLog from "../../components/AgentLog.vue";
 
 const plugin: FrontendPlugin = {
   id: "agent",
@@ -9,7 +9,7 @@ const plugin: FrontendPlugin = {
       id: "agent-log",
       title: "Agent 日志",
       icon: ScrollText,
-      component: AgentLogPage,
+      component: AgentLog,
     });
   },
 };

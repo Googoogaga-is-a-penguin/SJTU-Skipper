@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import type { ClassDocumentsResponse, DocEntry, DocumentContentResponse } from "../../api/schemas";
 import { requestJson } from "../../api/client";
 import { selectionActions } from "../../core/pluginRegistry";
@@ -9,6 +9,7 @@ import { appStore } from "../../stores/app";
 import { useViewUpdates } from "../../core/viewUpdates";
 import { readerNavigation, type TocEntry } from "./navigation";
 import AppSelect from "../../components/AppSelect.vue";
+import AppButton from "../../components/AppButton.vue";
 import {
   categoryTitle,
   documentCategory,
@@ -25,6 +26,8 @@ const question = ref("");
 const intensity = ref("instant");
 const asking = ref(false);
 const submitting = ref(false);
+const selectedBlock = shallowRef<Element | null>(null);
+const editorTarget = shallowRef<HTMLElement | null>(null);
 
 type DocumentItem = DocEntry;
 const classId = computed(() => props.classId ?? appStore.state.selectedClassId);
@@ -123,6 +126,7 @@ function captureSelection(): void {
   const selection = window.getSelection();
   selectedText.value = "";
   parentQaId.value = undefined;
+  selectedBlock.value = null;
   if (!selection?.rangeCount || !documentRoot.value) return;
   const range = selection.getRangeAt(0);
   if (!documentRoot.value.contains(range.commonAncestorContainer)) return;
@@ -132,6 +136,10 @@ function captureSelection(): void {
   const start = source.closest<HTMLElement>("[data-qa-id]");
   selectedText.value = selection.toString().trim();
   parentQaId.value = start?.dataset.qaId;
+  const block = range.endContainer.parentElement?.closest(
+    "p,li,pre,blockquote,h1,h2,h3,h4,h5,h6,table,aside",
+  );
+  selectedBlock.value = block && source.contains(block) ? block : source;
   const before = range.cloneRange();
   before.selectNodeContents(source);
   before.setEnd(range.startContainer, range.startOffset);
@@ -161,17 +169,24 @@ async function runAction(action: (typeof selectionActions)[number]): Promise<voi
     error.value = cause instanceof Error ? cause.message : String(cause);
   }
 }
-function openAsk(event: Event): void {
+async function openAsk(event: Event): Promise<void> {
   const detail = (event as CustomEvent<{ classId: string; targetPath: string; intensity: string }>)
     .detail;
   if (
+    asking.value ||
     !isActive.value ||
     detail.classId !== classId.value ||
     detail.targetPath !== selectedDoc.value?.path
   )
     return;
+  if (!selectedBlock.value?.isConnected) return;
+  const target = document.createElement("div");
+  selectedBlock.value.after(target);
+  editorTarget.value = target;
   intensity.value = detail.intensity;
   asking.value = true;
+  await nextTick();
+  target.querySelector("textarea")?.focus({ preventScroll: true });
 }
 async function submitAsk(): Promise<void> {
   if (!selectedDoc.value || !question.value.trim()) return;
@@ -218,6 +233,7 @@ function updateToc(items: TocEntry[]): void {
 watch(() => appStore.state.activePageId, publishToc);
 async function refresh(): Promise<void> {
   const previous = selectedPath.value;
+  if (asking.value) return;
   await loadDocuments();
   if (previous === selectedPath.value) await loadContent();
 }
@@ -241,6 +257,14 @@ watch([selectedPath, classId], () => {
   syncNavigation();
   schedule();
 });
+watch(asking, async (open) => {
+  if (open) return;
+  const target = editorTarget.value;
+  editorTarget.value = null;
+  await nextTick();
+  target?.remove();
+  schedule();
+});
 onMounted(() => {
   window.addEventListener("reader:ask", openAsk);
   document.addEventListener("selectionchange", captureSelection);
@@ -248,6 +272,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener("reader:ask", openAsk);
   document.removeEventListener("selectionchange", captureSelection);
+  editorTarget.value?.remove();
   if (readerNavigation.pageId === appStore.state.activePageId) readerNavigation.items = [];
 });
 </script>
@@ -297,7 +322,7 @@ onUnmounted(() => {
           </template>
         </MarkdownView>
         <div
-          v-if="selectedText && actions.length && !content.readonly"
+          v-if="selectedText && actions.length && !content.readonly && !asking"
           class="selection-popover"
           role="toolbar"
         >
@@ -312,14 +337,23 @@ onUnmounted(() => {
           </button>
         </div>
       </section>
-      <form v-if="asking" class="ask-editor" @submit.prevent="submitAsk">
-        <blockquote>{{ selectedText }}</blockquote>
-        <label>问题<textarea v-model="question" required /></label>
-        <div>
-          <button type="submit" :disabled="submitting || !question.trim()">提交问题</button
-          ><button type="button" :disabled="submitting" @click="asking = false">取消</button>
-        </div>
-      </form>
+      <Teleport v-if="asking && editorTarget" :to="editorTarget">
+        <form class="ask-editor" @submit.prevent="submitAsk">
+          <blockquote>{{ selectedText }}</blockquote>
+          <label>问题<textarea v-model="question" required /></label>
+          <div class="ask-actions">
+            <AppButton
+              variant="primary"
+              type="submit"
+              :busy="submitting"
+              :disabled="!question.trim()"
+            >
+              提交问题
+            </AppButton>
+            <AppButton :disabled="submitting" @click="asking = false">取消</AppButton>
+          </div>
+        </form>
+      </Teleport>
     </template>
     <p v-else>暂无可读文档．请选择课次并生成笔记．</p>
   </main>
@@ -373,6 +407,10 @@ button {
 .ask-editor label {
   display: grid;
   gap: 0.4rem;
+}
+.ask-actions {
+  display: flex;
+  gap: 0.5rem;
 }
 textarea {
   min-height: 5rem;

@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { Bot, Brain, ChevronRight, MessageSquare, Send, ShieldCheck, Terminal } from "@lucide/vue";
-import AppButton from "../../components/AppButton.vue";
-import { computed, nextTick, ref, watch } from "vue";
-import { ApiError, requestJson } from "../../api/client";
-import type { AgentLogResponse, ExecutionBlock, ExecutionMetrics } from "../../api/schemas";
-import { useViewUpdates } from "../../core/viewUpdates";
-import MarkdownView from "../../components/MarkdownView.vue";
-import AppSelect from "../../components/AppSelect.vue";
+import AppButton from "./AppButton.vue";
+import { computed, nextTick, ref, useId, watch } from "vue";
+import { ApiError, requestJson } from "../api/client";
+import type { AgentLogResponse, ExecutionBlock, ExecutionMetrics } from "../api/schemas";
+import { useViewUpdates } from "../core/viewUpdates";
+import MarkdownView from "./MarkdownView.vue";
+import AppSelect from "./AppSelect.vue";
 
-const props = defineProps<{ classId: string; phase: string; stepId: string }>();
+const props = defineProps<{ classId: string; phase: string; stepId: string; inline?: boolean }>();
+const messageId = useId();
 const classId = computed(() => props.classId);
 const phase = computed(() => props.phase);
 const stepId = computed(() => props.stepId);
@@ -184,7 +185,7 @@ const { schedule } = useViewUpdates(
 watch([classId, phase, stepId], schedule, { immediate: true });
 </script>
 <template>
-  <main class="agent-log">
+  <section class="agent-log" :class="{ inline: props.inline }">
     <p v-if="error" role="alert" class="error">{{ error }}</p>
     <header v-if="selectedAgent" class="agent-toolbar">
       <AppSelect
@@ -275,9 +276,9 @@ watch([classId, phase, stepId], schedule, { immediate: true });
       <p v-if="!agents.length" class="empty-state">暂无日志．任务开始后，执行记录会显示在这里．</p>
     </section>
     <form v-if="canMessage" class="execution-composer" @submit.prevent="sendMessage">
-      <label for="agent-message">发送消息</label>
+      <label :for="messageId">发送消息</label>
       <textarea
-        id="agent-message"
+        :id="messageId"
         v-model="message"
         required
         placeholder="输入消息给 Agent"
@@ -287,7 +288,7 @@ watch([classId, phase, stepId], schedule, { immediate: true });
         >发送</AppButton
       >
     </form>
-  </main>
+  </section>
 </template>
 <style scoped>
 .agent-log {
@@ -298,6 +299,10 @@ watch([classId, phase, stepId], schedule, { immediate: true });
   height: 100%;
   padding: 1.25rem;
   overflow: hidden;
+}
+.agent-log.inline {
+  height: min(28rem, 60vh);
+  padding: 0.75rem;
 }
 .agent-toolbar {
   display: flex;

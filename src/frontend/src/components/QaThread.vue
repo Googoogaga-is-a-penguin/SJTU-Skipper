@@ -4,6 +4,7 @@ import AppButton from "./AppButton.vue";
 import { computed, ref } from "vue";
 import MarkdownView from "./MarkdownView.vue";
 import { requestJson } from "../api/client";
+import AgentLog from "./AgentLog.vue";
 
 type Qa = import("../api/schemas").QaItem;
 const props = defineProps<{
@@ -95,7 +96,13 @@ async function action(id: string, type: "collapse" | "delete", collapsed?: boole
           />
         </template>
       </MarkdownView>
-      <p v-else-if="!item.collapsed && item.status === 'pending'">正在回答…</p>
+      <AgentLog
+        v-else-if="!item.collapsed && item.status === 'pending'"
+        :class-id="classId"
+        phase="ask"
+        :step-id="`ask_${item.id}`"
+        inline
+      />
       <p v-if="!item.collapsed && item.activity" class="activity">
         {{ String(item.activity.message ?? "") }}
       </p>
