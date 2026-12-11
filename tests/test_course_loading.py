@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from api.server import create_app
 from config import AppConfig
 from core.runtime import build_runtime
 from integrations.sjtu_canvas import InputError, SJTUCatalog
@@ -16,7 +17,6 @@ from plugins.input.catalog import Catalog
 from plugins.input.plugin import _INPUT_SETTINGS
 from plugins.settings import SettingsPlugin
 from tests.support import FakeSettings
-from ui.server import create_app
 
 
 @pytest.fixture

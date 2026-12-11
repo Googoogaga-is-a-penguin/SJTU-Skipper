@@ -1,10 +1,10 @@
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile, cp, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { compileScript, compileStyle, compileTemplate, parse } from "@vue/compiler-sfc";
 import type { BunPlugin } from "bun";
 
 const root = resolve(import.meta.dir, "../..");
-const outdir = resolve(root, "src/ui/static/dist");
+const outdir = resolve(import.meta.dir, "dist");
 const styles = new Map<string, string>();
 let styleIndex = 0;
 
@@ -81,6 +81,7 @@ if (!result.success) {
   process.exit(1);
 }
 await Bun.write(resolve(outdir, "index.html"), Bun.file(resolve(import.meta.dir, "index.html")));
+await cp(resolve(import.meta.dir, "public"), outdir, { recursive: true });
 await copyFile(
   resolve(root, "node_modules/hls.js/dist/hls.worker.js"),
   resolve(outdir, "hls.worker.js"),

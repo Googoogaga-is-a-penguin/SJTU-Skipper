@@ -14,7 +14,6 @@ from urllib.parse import urlsplit
 import httpx2
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from config import SHUTDOWN_TIMEOUT
@@ -55,8 +54,6 @@ from .schemas import (
 )
 
 logger = logging.getLogger("lecture_agent.server")
-STATIC_DIR = Path(__file__).with_name("static")
-DIST_INDEX = STATIC_DIR / "dist" / "index.html"
 _MEDIA_HOST_SUFFIXES = (".sjtu.edu.cn",)
 _MEDIA_HOSTS = {"sjtu.edu.cn", "live.sjtu.edu.cn", "oc.sjtu.edu.cn"}
 _MEDIA_PASSTHROUGH_HEADERS = (
@@ -220,8 +217,6 @@ def create_app(runtime: Runtime) -> FastAPI:
             event_loop = None
 
     app = FastAPI(title="Lecture Agent", version="0.2.0", lifespan=lifespan)
-    if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -645,14 +640,5 @@ def create_app(runtime: Runtime) -> FastAPI:
         finally:
             with lock:
                 clients.discard(ws)
-
-    @app.get("/{path:path}")
-    def spa(path: str) -> FileResponse:
-        if path.startswith(("api/", "static/")):
-            raise HTTPException(status_code=404, detail="not found")
-        index = DIST_INDEX if DIST_INDEX.exists() else STATIC_DIR / "index.html"
-        if not index.exists():
-            raise HTTPException(status_code=503, detail="UI static files are missing")
-        return FileResponse(index)
 
     return app

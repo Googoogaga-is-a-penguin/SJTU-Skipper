@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from api.server import create_app
 from config import AppConfig
 from core.runtime import build_runtime
 from plugins.builtin import builtin_plugins
-from ui.server import create_app
 
 
 def _make_client(tmp_path: Path) -> tuple[TestClient, object]:

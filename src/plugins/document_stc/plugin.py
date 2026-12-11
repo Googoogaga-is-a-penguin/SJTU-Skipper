@@ -112,7 +112,12 @@ class DocumentSTCPlugin(Plugin):
                 registered = {role["id"] for role in self.agent.list_roles()}
                 writers = tuple(
                     role
-                    for role in ("note_chunk", "note_writer", "ask_instant", "ask_research")
+                    for role in (
+                        "note_chunk",
+                        "note_writer",
+                        "ask_instant",
+                        "ask_research",
+                    )
                     if role in registered
                 )
                 reviewers = tuple(

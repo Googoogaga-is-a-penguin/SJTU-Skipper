@@ -22,8 +22,7 @@
       "!!.venv",
       "!!data",
       "!!node_modules",
-      "!!src/ui/static/vendor",
-      "!!src/ui/static/dist",
+      "!!src/frontend/dist",
       "!**/*.min.js",
       "!**/*.min.css"
     ]

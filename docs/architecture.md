@@ -8,7 +8,7 @@ SJTU-Skipper 将浏览器界面与 Python 后端分开．后端管理媒体输�
 Vue 3 + TypeScript（src/frontend/）
        | JSON REST / WebSocket / 媒体与文件流
        v
-FastAPI（src/ui/server.py、src/ui/schemas.py）
+FastAPI（src/api/server.py、src/api/schemas.py）
        |
 Runtime / PluginManager / ServiceRegistry / EventBus
        |
@@ -21,7 +21,7 @@ input / stt / vlm / notes / ask / agent 等插件
 agent / llm → JSON Lines IPC → Bun / OMP SDK
 ```
 
-后端不生成界面组件或拼接业务页面 HTML．常规接口使用 JSON；媒体播放、共享文件和草稿读取使用 HTTP 文件响应或二进制流．请求与响应模型位于 `src/ui/schemas.py`，前端协议类型位于 `src/frontend/src/api/schemas.ts`．
+后端不生成界面组件或拼接业务页面 HTML．常规接口使用 JSON；媒体播放、共享文件和草稿读取使用 HTTP 文件响应或二进制流．请求与响应模型位于 `src/api/schemas.py`，前端协议类型位于 `src/frontend/src/api/schemas.ts`．
 
 ### 插件注册
 
@@ -211,7 +211,7 @@ Agent 会话用 `(class_id, phase, step_id)` 关联步骤．运行期间仅在�
 
 ## 前端与运行时事件
 
-前端使用 Vue 3、严格模式 TypeScript、`modern-normalize` 和语义化组件 CSS，不依赖大型组件库或原子化样式体系．源码位于 `src/frontend/`，通过 Bun 与 `@vue/compiler-sfc` 构建到 `src/ui/static/dist/`．
+前端使用 Vue 3、严格模式 TypeScript、`modern-normalize` 和语义化组件 CSS，不依赖大型组件库或原子化样式体系．源码位于 `src/frontend/`，静态资源位于 `src/frontend/public/`，通过 Bun 与 `@vue/compiler-sfc` 构建到 `src/frontend/dist/`．`src/api/` 提供后端接口，`src/app.py` 组合 API 与前端静态文件服务．
 
 `GET /api/bootstrap` 返回已加载插件 ID、课次摘要和调度快照．前端注册表按已启用 ID 加载同名模块，模块注册页面、侧栏标签、命令、选区操作和设置分组．仅有后端能力的插件无需前端模块；调度界面作为核心模块额外挂载 `scheduler`．模块 ID 不匹配时报错，不做版本协商．
 

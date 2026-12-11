@@ -1,6 +1,6 @@
 # 插件开发与 HTTP API
 
-本文以 `src/core/plugin.py`、`src/core/scheduler/`、`src/ui/server.py`、`src/ui/schemas.py` 和前端 `pluginRegistry.ts` 为准．术语遵循 [术语表](terminology.md)．后端插件发布服务和注册任务，前端插件注册 Vue 页面；后端没有 `ctx.ui`、`ctx.streams` 或 Block 界面协议．
+本文以 `src/core/plugin.py`、`src/core/scheduler/`、`src/api/server.py`、`src/api/schemas.py` 和前端 `pluginRegistry.ts` 为准．术语遵循 [术语表](terminology.md)．后端插件发布服务和注册任务，前端插件注册 Vue 页面；后端没有 `ctx.ui`、`ctx.streams` 或 Block 界面协议．
 
 ## 后端插件
 
@@ -200,7 +200,7 @@ interface FrontendPluginContext {
 
 ## HTTP JSON 接口
 
-请求和响应使用 JSON，文件和媒体接口除外．请求字段以 `src/ui/schemas.py` 为准；未特别说明时，下表的字段位于请求体中．这些接口没有统一的 `{data: ...}` 响应外壳，不应由客户端自行添加一层．
+请求和响应使用 JSON，文件和媒体接口除外．请求字段以 `src/api/schemas.py` 为准；未特别说明时，下表的字段位于请求体中．这些接口没有统一的 `{data: ...}` 响应外壳，不应由客户端自行添加一层．
 
 ### 通用失败
 

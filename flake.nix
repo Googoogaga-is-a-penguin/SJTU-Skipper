@@ -26,7 +26,7 @@
           "data/**"
           "node_modules/**"
           "bun.lock"
-          "src/ui/static/dist/**"
+          "src/frontend/dist/**"
           "**/*.min.js"
           "**/*.min.css"
           "**/__pycache__/**"

@@ -35,7 +35,7 @@ function attach(): void {
     (sourceUrl.hostname === "sjtu.edu.cn" || sourceUrl.hostname.endsWith(".sjtu.edu.cn"));
   const url = relay ? `/api/media?src=${encodeURIComponent(props.src)}` : props.src;
   if (kind === "hls" && Hls.isSupported()) {
-    hls = new Hls({ workerPath: "/static/dist/hls.worker.js" });
+    hls = new Hls({ workerPath: "/static/hls.worker.js" });
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (data.fatal) error.value = `视频加载失败：${data.details}．`;
     });

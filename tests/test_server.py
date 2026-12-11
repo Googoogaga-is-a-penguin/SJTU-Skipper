@@ -7,10 +7,10 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
+from api.server import create_app
 from config import load_config
 from core.runtime import build_runtime
 from tests.support import FakeLLM
-from ui.server import create_app
 
 
 @pytest.fixture

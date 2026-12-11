@@ -347,7 +347,7 @@ result-*
 # Runtime data, ignored docs, and built frontend assets
 data/
 docs/
-src/ui/static/dist/
+src/frontend/dist/
 temp/
 output_*/
 
