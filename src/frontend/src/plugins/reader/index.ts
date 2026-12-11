@@ -33,7 +33,7 @@ const plugin: FrontendPlugin = {
       id: "reader",
       title: "目录",
       side: "right",
-      order: 15,
+      order: 20,
       component: ReaderToc,
     });
   },

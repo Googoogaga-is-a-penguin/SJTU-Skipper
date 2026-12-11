@@ -8,7 +8,7 @@ const plugin: FrontendPlugin = {
       id: "learning",
       title: "学情",
       side: "right",
-      order: 15,
+      order: 40,
       component: LearningPage,
     });
   },

@@ -20,7 +20,7 @@ const plugin: FrontendPlugin = {
       id: "input-classes",
       title: "课次",
       side: "right",
-      order: 5,
+      order: 10,
       component: ClassTab,
     });
     context.registerPage({

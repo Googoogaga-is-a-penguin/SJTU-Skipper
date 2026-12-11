@@ -8,7 +8,7 @@ const plugin: FrontendPlugin = {
       id: "preference",
       title: "偏好",
       side: "right",
-      order: 16,
+      order: 50,
       component: PreferencePage,
     });
   },
