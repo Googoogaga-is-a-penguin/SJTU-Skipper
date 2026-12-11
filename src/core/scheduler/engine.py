@@ -4,6 +4,7 @@ import json
 import subprocess
 import threading
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ from .models import (
     PhaseResources,
     PoolDefinition,
     PreparationContext,
+    ProgressValue,
+    SchedulerProgress,
     SchedulerStateSnapshot,
     StepContext,
     StepGroupRecord,
@@ -34,10 +37,12 @@ class SchedulerEngine:
         on_pool_unregistered: Callable[[str], None] | None = None,
         runtime: Any = None,
         on_error: Callable[[str], None] | None = None,
+        on_progress: Callable[[SchedulerProgress], None] | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self._state_path = self.data_dir / "scheduler_state.json"
         self._on_state_change = on_state_change
+        self._on_progress = on_progress
         self._on_pool_registered = on_pool_registered
         self._on_pool_unregistered = on_pool_unregistered
         self.runtime = runtime
@@ -455,10 +460,12 @@ class SchedulerEngine:
                             self.runtime,
                         )
                         step_record = group.steps[len(contexts)]
-                        ctx.progress_reporter = (
-                            lambda progress, key=key, step=step_record: (
-                                self._report_step_progress(key, step, progress)
-                            )
+                        ctx.progress_reporter = partial(
+                            self._report_step_progress,
+                            key,
+                            group.id,
+                            step_record,
+                            event,
                         )
                         contexts.append(ctx)
                         workspaces.append(workspace)
@@ -509,7 +516,8 @@ class SchedulerEngine:
                     for pool_id, amount in quotas.items():
                         used[pool_id] += amount
                         self._pools[pool_id]["used"] += amount
-                    for step, quota in zip(group.steps, step_quotas):
+                    for step, context, quota in zip(group.steps, contexts, step_quotas):
+                        context.quota = dict(quota)
                         step.quota = quota
                         step.error = None
                         step.state = TaskState.RUNNING
@@ -582,13 +590,25 @@ class SchedulerEngine:
 
         def report(field, value):
             with self._lock:
-                if event.is_set():
+                phase = self._phases[key]
+                if event.is_set() or self._stopping or phase.meta.get("cancelled"):
                     return
-                target = self._phases[key].meta["initialization"]
-                target[field] = value
-                if field == "stage":
+                target = phase.meta["initialization"]
+                if field == "progress":
+                    value = ProgressValue.model_validate(value)
+                    target[field] = value.model_dump(exclude_none=True)
+                    self._emit_progress_locked(
+                        SchedulerProgress(
+                            class_id=key.class_id,
+                            phase=key.phase,
+                            target="initialization",
+                            progress=value,
+                        )
+                    )
+                else:
+                    target[field] = value
                     target.pop("progress", None)
-                self._persist_locked()
+                    self._persist_locked()
 
         context = PreparationContext(
             key.class_id,
@@ -640,21 +660,59 @@ class SchedulerEngine:
             done.set()
         self._schedule()
 
-    def _report_step_progress(self, key, step, progress) -> None:
+    def _emit_progress_locked(self, progress: SchedulerProgress) -> None:
+        if self._on_progress is not None:
+            self._on_progress(progress)
+
+    def _report_step_progress(self, key, group_id, step, event, progress) -> None:
         with self._lock:
             phase = self._phases.get(key)
-            if phase is None or phase.meta.get("cancelled"):
+            if (
+                phase is None
+                or phase.meta.get("cancelled")
+                or self._stopping
+                or event.is_set()
+                or step.state != TaskState.RUNNING
+            ):
                 return
-            step.meta["progress"] = progress
-            self._persist_locked()
+            value = ProgressValue.model_validate(progress)
+            step.meta["progress"] = value.model_dump(exclude_none=True)
+            self._emit_progress_locked(
+                SchedulerProgress(
+                    class_id=key.class_id,
+                    phase=key.phase,
+                    target="step",
+                    group_id=group_id,
+                    step_id=step.id,
+                    progress=value,
+                )
+            )
 
     def report_phase_progress(self, class_id, phase, name, progress) -> None:
         with self._lock:
-            record = self._phases[PhaseKey(class_id=class_id, phase=phase)]
-            if record.meta.get("cancelled"):
+            key = PhaseKey(class_id=class_id, phase=phase)
+            record = self._phases[key]
+            resources = self._resources.get(key)
+            if (
+                record.meta.get("cancelled")
+                or record.state == TaskState.COMPLETED
+                or self._stopping
+                or (resources is not None and resources.cancel_event.is_set())
+            ):
                 return
-            record.meta.setdefault("progress", {})[name] = progress
-            self._persist_locked()
+            value = ProgressValue.model_validate(progress)
+            record.meta.setdefault("progress", {})[name] = value.model_dump(
+                exclude_none=True
+            )
+            self._emit_progress_locked(
+                SchedulerProgress(
+                    class_id=class_id,
+                    phase=phase,
+                    target="phase",
+                    name=name,
+                    progress=value,
+                )
+            )
 
     def _run_group(
         self, key, record, spec, contexts, workspaces, quotas, event, channel
@@ -740,6 +798,19 @@ class SchedulerEngine:
                 self._finalizing.remove(key)
                 self._resources.pop(key)
             _, _, _, done = self._active.pop((key, record.id))
+            failure = (
+                next(
+                    (
+                        step.error
+                        for item in phase.groups
+                        for step in item.steps
+                        if step.error
+                    ),
+                    None,
+                )
+                if finalize and not self._stopping
+                else None
+            )
             if (
                 key not in self._finalizing
                 and not any(active_key == key for active_key, _ in self._active)
@@ -751,12 +822,19 @@ class SchedulerEngine:
                 phase.state = TaskState.PENDING
             self._persist_locked()
             done.set()
+        if failure is not None:
+            self.cancel_phase(key.class_id, key.phase, error=failure)
+            return
         self._schedule()
 
-    def cancel_phase(self, class_id: str, phase: str) -> PhaseRecord:
+    def cancel_phase(
+        self, class_id: str, phase: str, *, error: str | None = None
+    ) -> PhaseRecord:
         key = PhaseKey(class_id=class_id, phase=phase)
         with self._lock:
             record = self._phases[key]
+            if record.meta.get("cancelled"):
+                return record
             record.meta["cancelled"] = True
             cancelled = {phase}
             changed = True
@@ -810,6 +888,8 @@ class SchedulerEngine:
                 record.meta["initialization"]["state"] = TaskState.COMPLETED
             self._phase_order = [item for item in self._phase_order if item != key]
             self._persist_locked()
+        if error is not None and self._on_error:
+            self._on_error(error)
         self._schedule()
         return record
 
@@ -849,7 +929,13 @@ class SchedulerEngine:
             names = self._downstream(class_id, phase)
             keys = [PhaseKey(class_id=class_id, phase=name) for name in names]
             if any(
-                self._phases.get(key) and self._phases[key].state != TaskState.COMPLETED
+                key in self._initializing
+                or key in self._finalizing
+                or any(active_key == key for active_key, _ in self._active)
+                or (
+                    self._phases.get(key)
+                    and self._phases[key].state != TaskState.COMPLETED
+                )
                 for key in keys
             ):
                 raise RuntimeError("cannot clear active phase output")

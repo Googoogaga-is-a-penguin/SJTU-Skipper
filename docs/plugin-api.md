@@ -196,7 +196,7 @@ interface FrontendPluginContext {
 
 `SelectionContext` 含 `text`、`before`、`after`、`classId`、`targetPath` 和可选 `parentQaId`．
 
-`mountEnabledPlugins(enabledIds)` 清空已有注册，再按后端 `/api/bootstrap` 的启用插件列表加载．新插件需要加入 `pluginRegistry.ts` 的 `pluginLoaders`；没有前端加载器的后端插件会跳过，默认导出的 `id` 与加载器键不一致则报错．侧栏与设置分区按 `order` 升序排列．
+`mountEnabledPlugins(enabledIds)` 清空已有注册，再按后端 `/api/bootstrap` 的启用插件列表加载．新插件需要加入 `pluginRegistry.ts` 的 `pluginLoaders`；没有前端加载器的后端插件会跳过，默认导出的 `id` 与加载器键不一致则报错．侧栏按 `order` 升序排列，设置分类按标题的 Unicode 字典序排列．
 
 ## HTTP JSON 接口
 
@@ -217,14 +217,14 @@ interface FrontendPluginContext {
 
 ### 系统与调度
 
-| 方法与路径                                                       | 请求及响应                                                                                                                                                                                            |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/health`                                                | 返回 `{"ok": true, "started": bool}`．                                                                                                                                                                |
-| `GET /api/bootstrap`                                             | 返回 `plugins`、`commands`、`pools`、`classes`、`scheduler`、`settings`．`commands` 当前为空；命令由前端插件注册．`classes` 读取已知课次，不刷新网络课程列表；`settings` 为值映射，不是完整表单声明． |
-| `GET /api/scheduler/state`                                       | 返回 `SchedulerState`：`pools`、`phase_order`、`phases`．                                                                                                                                             |
-| `POST /api/scheduler/phases/reorder`                             | `{"order": [{"class_id": "...", "phase": "prepare"}, ...]}`，必须为所有未完成阶段的严格排列；返回新状态．                                                                                             |
-| `POST /api/scheduler/phases/{class_id}/{phase}/cancel`           | 无请求体，返回取消后的 `PhaseRecord`．不存在时 `404`．                                                                                                                                                |
-| `DELETE /api/scheduler/classes/{class_id}/phases/{phase}/output` | 无请求体，清空本阶段及依赖阶段，返回 `{"ok": true}`；活动阶段返回 `409`．                                                                                                                             |
+| 方法与路径                                                       | 请求及响应                                                                                                           |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/health`                                                | 返回 `{"ok": true, "started": bool}`．                                                                               |
+| `GET /api/bootstrap`                                             | 返回 `plugins`、`classes`、`scheduler`．`classes` 含已知课次的 `class_id` 与 `title`；资源池位于 `scheduler.pools`． |
+| `GET /api/scheduler/state`                                       | 返回 `SchedulerState`：`pools`、`phase_order`、`phases`．                                                            |
+| `POST /api/scheduler/phases/reorder`                             | `{"order": [{"class_id": "...", "phase": "prepare"}, ...]}`，必须为所有未完成阶段的严格排列；返回新状态．            |
+| `POST /api/scheduler/phases/{class_id}/{phase}/cancel`           | 无请求体，返回取消后的 `PhaseRecord`．不存在时 `404`．                                                               |
+| `DELETE /api/scheduler/classes/{class_id}/phases/{phase}/output` | 无请求体，清空本阶段及依赖阶段，返回 `{"ok": true}`；活动阶段返回 `409`．                                            |
 
 资源池项含 `id`、`title`、`default_limit`、`limit`、`used`．阶段项含 `class_id`、`phase`、`state`、`depends_on`、`groups`、`meta`；步骤组含 `id`、`state`、`depends_on`、`steps`；步骤含 `id`、`state`、`error`、`quota`、`reads`、`writes`、`meta`，并可带 `agent_session_id`．
 
@@ -238,22 +238,22 @@ interface FrontendPluginContext {
 | `POST /api/input/classes/{class_id}/start` | `{"auto_note": true}`；`auto_note` 为布尔值，默认 `true`．`false` 仅执行预处理，`true` 在预处理后自动生成笔记．                        |
 | `POST /api/input/manual`                   | `title`、`source` 必填；`kind` 为 `live` 或 `recording`，默认 `recording`；`auto_note` 默认 `true`．来源可为路径或 URL，立即调度处理． |
 
-课程树父节点含 `id`、`label`、`children`；课次子节点含 `id`、`label`、`subtitle`、`live` 和 `action`．`action.action` 为 `input.open_class`，`action.value` 含 `id`、`kind`、`course`、`name`、`label`、`videos`、`live_id`．`streams.main` 为课堂画面，`streams.screen` 为可选屏幕画面；`stream_parts` 按节保存画面地址，不能只播放第一节．手动本地来源返回本地媒体接口 URL．
+课程树父节点含 `id`、`label`、`children`；课次子节点含 `id`、`label`、`subtitle`、`live` 和 `action`．`action.action` 为 `input.open_class`，`action.value` 含 `id`、`kind`、`course`、`name`、`label`、`videos`、`live_id`．`stream_parts` 按节保存画面地址，`main` 为课堂画面，`screen` 为可选屏幕画面．手动本地来源返回本地媒体接口 URL．
 
-准备或手动启动成功先返回 `ok`、`class_id` 和已登记的 `phase`、`phases`，不等待视频授权或时长探测．`phase.meta.initialization` 包含初始化状态、`stage`、进度和可选错误．完整步骤图就绪后再创建自动笔记阶段；步骤与阶段进度通过 `scheduler.updated` 更新．同阶段已调度或笔记仍在运行等冲突返回 `409`．
+准备或手动启动成功先返回 `ok`、`class_id` 和已登记的 `phase`，不等待视频授权或时长探测．`phase.meta.initialization` 包含初始化状态、`stage`、进度和可选错误．完整步骤图就绪后再创建自动笔记阶段；步骤与阶段进度通过 `scheduler.updated` 更新．同阶段已调度或笔记仍在运行等冲突返回 `409`．
 
 ### 阅读器、笔记与问答
 
-| 方法与路径                                  | 请求及响应                                                                                                                                                                                                  |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/reader/documents/{class_id}`      | 返回 `published`、`chunks`、`drafts` 三个文档数组．每项含 `key`、`label`、`title`、`path`、`phase`、`source_kind`，草稿另含 `step_id`．                                                                     |
-| `GET /api/reader/content`                   | 查询参数为 `class_id`、`source_kind`、`phase`、`path`，草稿还需 `step_id`；必须沿用文档项字段．返回 `content`、`markdown`、`toc`、`qa_items`、`readonly`；当前 `toc` 为空，草稿只读．                       |
-| `POST /api/notes/{class_id}/generate`       | 可传 `instruction: str \| null`；返回 `{"ok": true, "phase": ...}`．重复运行返回 `409`．                                                                                                                    |
-| `POST /api/ask/{class_id}`                  | `question` 必填；另有 `target_path`、`anchor_quote`、`before`、`after`、可选 `parent_qa_id` 和 `intensity: "instant" \| "research"`，默认 `instant`．返回 `ok`、`data`、`qa_id`，初始问答状态为 `pending`． |
-| `POST /api/ask/{class_id}/{qa_id}/collapse` | `{"collapsed": bool}`，返回 `{"ok": true, "data": 问答项}`．                                                                                                                                                |
-| `DELETE /api/ask/{class_id}/{qa_id}`        | 递归删除指定问答和追问，返回 `ok` 与被删的根问答 `data`．                                                                                                                                                   |
-| `GET /api/stt/{class_id}`                   | 返回 `class_id`、`entries`、`items`；每条转写含 `start`、`end`、`text`．                                                                                                                                    |
-| `GET /api/vlm/{class_id}`                   | 同上，每条板书识别记录可另带 `image_path`．                                                                                                                                                                 |
+| 方法与路径                                  | 请求及响应                                                                                                                                                                                                                 |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/reader/documents/{class_id}`      | 返回 `published`、`chunks`、`drafts` 三个文档数组．每项含 `key`、`title`、`path`、`phase`、`source_kind`，草稿另含 `step_id`．                                                                                             |
+| `GET /api/reader/content`                   | 查询参数为 `class_id`、`source_kind`、`phase`、`path`，草稿还需 `step_id`；沿用文档项字段．返回 `markdown`、`qa_items`、`readonly`；草稿只读．                                                                             |
+| `POST /api/notes/{class_id}/generate`       | 可传 `instruction: str \| null`；返回 `{"ok": true, "phase": ...}`．重复运行返回 `409`．                                                                                                                                   |
+| `POST /api/ask/{class_id}`                  | `question` 必填；另有 `target_path`、`anchor_quote`、`before`、`after`、可选 `parent_qa_id` 和 `intensity: "instant" \| "research"`，默认 `instant`．返回 `ok` 与问答项 `data`，标识符为 `data.id`，初始状态为 `pending`． |
+| `POST /api/ask/{class_id}/{qa_id}/collapse` | `{"collapsed": bool}`，返回 `{"ok": true, "data": 问答项}`．                                                                                                                                                               |
+| `DELETE /api/ask/{class_id}/{qa_id}`        | 递归删除指定问答和追问，返回 `ok` 与被删的根问答 `data`．                                                                                                                                                                  |
+| `GET /api/stt/{class_id}`                   | 返回 `class_id`、`entries`、`items`；每条转写含 `start`、`end`、`text`．                                                                                                                                                   |
+| `GET /api/vlm/{class_id}`                   | 同上，每条板书识别记录可另带 `image_path`．                                                                                                                                                                                |
 
 问答的 `target_path` 必须指向阅读器列出的非草稿文档；空问题、未知文档或不存在的父问答返回 `400`．问答保存到 `phases/ask/qa.json`，不会写回笔记原文．问答状态为 `pending`、`done`、`error`，与调度任务状态不是同一枚举．
 
@@ -313,13 +313,13 @@ WebSocket 消息只有事件信封，不是裸状态或裸执行记录：
 {"type":"scheduler.updated","payload":{"pools":[],"phase_order":[],"phases":[]}}
 ```
 
-| `type`                       | `payload` 语义                                                                                                                                 |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scheduler.updated`          | 完整 `SchedulerState`，不再额外嵌套 `state`．                                                                                                  |
-| `agent.log.updated`          | 含 `class_id`、`phase`、`step_id` 的变更通知；可能带 `agent_id`、`block`，或 `session_id`、`event`、`data`．不是完整日志，应重新获取日志接口． |
-| `reader.updated`             | 通常含 `class_id`，提示重新获取文档列表或内容．                                                                                                |
-| `stt.updated`, `vlm.updated` | 含 `class_id`，提示重新获取对应识别记录．                                                                                                      |
-| `settings.updated`           | 空对象，提示重新获取设置或模型目录．                                                                                                           |
-| `toast`                      | 原样传递事件负载；由发布方提供提示字段，服务端不补全．                                                                                         |
+| `type`                       | `payload` 语义                                                             |
+| ---------------------------- | -------------------------------------------------------------------------- |
+| `scheduler.updated`          | 完整 `SchedulerState`，不再额外嵌套 `state`．                              |
+| `agent.log.updated`          | 含 `class_id`、`phase`、`step_id` 的变更通知；收到通知后重新获取日志接口． |
+| `reader.updated`             | 通常含 `class_id`，提示重新获取文档列表或内容．                            |
+| `stt.updated`, `vlm.updated` | 含 `class_id`，提示重新获取对应识别记录．                                  |
+| `settings.updated`           | 空对象，提示重新获取设置或模型目录．                                       |
+| `toast`                      | 原样传递事件负载；由发布方提供提示字段，服务端不补全．                     |
 
 WebSocket 不提供历史重放或确认游标．客户端应先取得 HTTP 初始数据，再根据通知刷新相关资源；断线重连后重新读取所需状态．

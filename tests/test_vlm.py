@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import io
-
 import numpy as np
 import pytest
-from PIL import Image, UnidentifiedImageError
 
 from plugins.vlm.fusion import fuse_frames
 from plugins.vlm.plugin import VideoFrame
@@ -13,7 +10,6 @@ from plugins.vlm.prompts import (
     is_trivial_board_text,
 )
 
-JPEG_QUALITY = 95
 WIDTH = 640
 HEIGHT = 360
 
@@ -33,20 +29,9 @@ def _synthetic_frame(lines: bool = True, black: bool = False) -> np.ndarray:
     return arr
 
 
-def _to_jpeg(arr: np.ndarray) -> bytes:
-    img = Image.fromarray(arr)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=JPEG_QUALITY)
-    return buf.getvalue()
-
-
-def _make_video_frame(data: bytes, start: float, end: float) -> VideoFrame:
-    return VideoFrame(data=data, timestamp=start)
-
-
 def _make_frames(n: int) -> list[VideoFrame]:
-    jpeg = _to_jpeg(_synthetic_frame())
-    return [_make_video_frame(jpeg, float(i), float(i + 1)) for i in range(n)]
+    image = _synthetic_frame()
+    return [VideoFrame(image, float(i)) for i in range(n)]
 
 
 class TestFusion:
@@ -69,22 +54,9 @@ class TestFusion:
 
     def test_black_frames_yield_dark_output(self):
         arr = _synthetic_frame(lines=False, black=True)
-        jpeg = _to_jpeg(arr)
-        frames = [_make_video_frame(jpeg, float(i), float(i + 1)) for i in range(3)]
+        frames = [VideoFrame(arr, float(i)) for i in range(3)]
         result = fuse_frames(frames, align=False)
         assert result.max() < 30
-
-    def test_corrupt_frame_raises(self):
-        """Corrupt JPEGs must surface an error, not fall back silently."""
-        good_arr = _synthetic_frame()
-        good_jpeg = _to_jpeg(good_arr)
-        frames = [
-            _make_video_frame(good_jpeg, 0.0, 1.0),
-            _make_video_frame(good_jpeg, 1.0, 2.0),
-            _make_video_frame(b"not-a-jpeg", 2.0, 3.0),
-        ]
-        with pytest.raises(UnidentifiedImageError):
-            fuse_frames(frames)
 
 
 class TestPrompts:
@@ -145,6 +117,20 @@ class TestTrivialBoardText:
         ({"content": "【黑板暂无板书】", "finish_reason": "stop"}, ""),
         ({"content": "Truncated", "finish_reason": "length"}, None),
         ({"error": "Provider failed"}, None),
+        (
+            {
+                "error": {"code": "thinking_loop", "message": "Repeated reasoning"},
+                "content": "Partial theorem",
+                "finish_reason": "length",
+            },
+            "",
+        ),
+        ({"error": {"code": "token_limit", "message": "Limit reached"}}, None),
+        (
+            {"error": {"code": "transient_provider", "message": "Unavailable"}},
+            None,
+        ),
+        ({"error": {"code": "other", "message": "Unknown error"}}, None),
     ],
 )
 def test_recognition_publishes_only_complete_nonblank_output(
@@ -153,11 +139,11 @@ def test_recognition_publishes_only_complete_nonblank_output(
     from core.scheduler import GroupChannel, StepContext, StepWorkspace
     from core.scheduler.models import CancellationEvent
     from plugins.vlm.board import BoardStore
-    from plugins.vlm.plugin import VlmPlugin
+    from plugins.vlm.plugin import VLMPlugin
     from tests.support import FakeLLM, FakeSettings, plugin_context
 
     llm = FakeLLM([response])
-    plugin = VlmPlugin()
+    plugin = VLMPlugin()
     plugin.setup(
         plugin_context(
             tmp_path,
@@ -177,7 +163,7 @@ def test_recognition_publishes_only_complete_nonblank_output(
                 GroupChannel(),
                 CancellationEvent(),
             )
-            frames = [VideoFrame(_to_jpeg(_synthetic_frame()), 0)]
+            frames = [VideoFrame(_synthetic_frame(), 0)]
             if expected is None:
                 with pytest.raises(RuntimeError):
                     plugin._recognize(ctx, 0, 1, frames, BoardStore())

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 
-class QaStatus(StrEnum):
+class QAStatus(StrEnum):
     PENDING = "pending"
     DONE = "done"
     ERROR = "error"
@@ -46,7 +46,7 @@ class QABlock:
 
     id: str
     ts: str
-    status: QaStatus
+    status: QAStatus
     question: str
     answer: str
     start: int
@@ -63,7 +63,7 @@ def build_block(
     qa_id: str,
     ts: str,
     *,
-    status: QaStatus = QaStatus.PENDING,
+    status: QAStatus = QAStatus.PENDING,
     question: str = "",
     answer: str = "",
     intensity: AskIntensity | None = None,
@@ -113,7 +113,7 @@ def parse_blocks(text: str) -> list[QABlock]:
             QABlock(
                 id=str(meta.get("id") or ""),
                 ts=str(meta.get("ts") or ""),
-                status=QaStatus(meta.get("status") or QaStatus.DONE),
+                status=QAStatus(meta.get("status") or QAStatus.DONE),
                 question=question,
                 answer=answer,
                 start=match.start(),

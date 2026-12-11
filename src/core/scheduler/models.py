@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -125,6 +125,26 @@ class ProcessError(subprocess.CalledProcessError):
         return f"{super().__str__()}\n{detail}" if detail else super().__str__()
 
 
+class ProgressValue(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    completed: float
+    total: float | None = None
+    unit: str | None = None
+
+
+class SchedulerProgress(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    class_id: str
+    phase: str
+    target: Literal["step", "phase", "initialization"]
+    progress: ProgressValue
+    group_id: str | None = None
+    step_id: str | None = None
+    name: str | None = None
+
+
 @dataclass
 class ProgressContext:
     _progress_lock: threading.Lock = field(
@@ -140,13 +160,13 @@ class ProgressContext:
             ):
                 return
             self._last_progress = now
-        progress = {"completed": completed}
-        if total is not None:
-            progress["total"] = total
-        if unit is not None:
-            progress["unit"] = unit
-        if self.progress_reporter is not None:
-            self.progress_reporter(progress)
+            progress = {"completed": completed}
+            if total is not None:
+                progress["total"] = total
+            if unit is not None:
+                progress["unit"] = unit
+            if self.progress_reporter is not None:
+                self.progress_reporter(progress)
 
     def is_cancelled(self) -> bool:
         return self.cancel_event.is_set()
@@ -188,9 +208,10 @@ class PreparationContext(ProgressContext):
     stage_reporter: Callable | None = None
 
     def set_stage(self, stage: str) -> None:
-        self._last_progress = 0.0
-        if self.stage_reporter is not None:
-            self.stage_reporter(stage)
+        with self._progress_lock:
+            self._last_progress = 0.0
+            if self.stage_reporter is not None:
+                self.stage_reporter(stage)
 
 
 @dataclass
@@ -205,6 +226,7 @@ class StepContext(ProgressContext):
     runtime: Any = None
     resources: PhaseResources | None = None
     progress_reporter: Callable | None = None
+    quota: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass

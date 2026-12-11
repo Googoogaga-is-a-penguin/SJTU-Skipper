@@ -42,7 +42,7 @@ from .client import (
     temporary_http_failure,
 )
 from .credentials import GoogleTokenProvider
-from .errors import SttError
+from .errors import STTError
 
 logger = logging.getLogger("lecture_agent.plugin.stt")
 
@@ -68,7 +68,7 @@ MODEL_OPTIONS: tuple[tuple[str, str], ...] = (
     ("telephony_short", "telephony_short（电话短音频）"),
 )
 
-Settings = Callable[[str, Any], Any]
+Settings = Callable[[str], Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +147,7 @@ class GoogleSpeechClient:
         config = config or self._config
         project = config.project_id.strip()
         if not project:
-            raise SttError("缺少 Google Cloud project ID（凭据里没有或设置项为空）")
+            raise STTError("缺少 Google Cloud project ID（凭据里没有或设置项为空）")
         location = config.location.strip() or DEFAULT_LOCATION
         return (
             f"{self.endpoint_base(location)}/v2/projects/{project}"
@@ -202,18 +202,18 @@ class GoogleSpeechClient:
         attempt = 1
         while True:
             if self._cancel.is_set():
-                raise SttError(CANCELLED)
+                raise STTError(CANCELLED)
             token = str(self._access_token() or "").strip()
             if not token:
-                raise SttError("未获取到 Google OAuth token")
+                raise STTError("未获取到 Google OAuth token")
             try:
                 data = self._post(config, token, content)
-            except SttError as exc:
+            except STTError as exc:
                 if attempt >= max_attempts:
                     raise
                 if retryable(exc):
                     if self._cancel.wait(retry_delay(attempt)):
-                        raise SttError(CANCELLED) from exc
+                        raise STTError(CANCELLED) from exc
                 elif exc.status_code == 400 and _is_model_location_error(str(exc)):
                     following = next(candidates, None)
                     if following is None:
@@ -270,7 +270,7 @@ class GoogleSpeechClient:
                 },
             )
         except httpx2.HTTPError as exc:
-            raise SttError(
+            raise STTError(
                 f"请求 Google STT v2 失败：{exc}",
                 connection_failed=temporary_http_failure(exc),
             ) from exc
@@ -280,7 +280,7 @@ class GoogleSpeechClient:
                 data = response.json()
             except ValueError:
                 data = None
-            raise SttError(
+            raise STTError(
                 _error_message(response.status_code, data, response.text),
                 status_code=response.status_code,
             )
@@ -320,24 +320,16 @@ class GoogleProvider:
         """Cheap local check: are credentials available without a network call?"""
 
         for key in ("stt.google.credentials_json", "stt.google.credentials_file"):
-            if str(get(key, "") or "").strip():
+            if str(get(key) or "").strip():
                 return True
         return _default_adc_path().is_file()
 
     @classmethod
     def describe(cls, get: Settings) -> dict[str, Any]:
-        project = str(get("stt.google.project_id", "") or "").strip()
-        location = (
-            str(get("stt.google.location", DEFAULT_LOCATION) or "").strip()
-            or DEFAULT_LOCATION
-        )
-        model = (
-            str(get("stt.google.model", DEFAULT_MODEL) or "").strip() or DEFAULT_MODEL
-        )
-        language = (
-            str(get("stt.google.language_code", "cmn-Hans-CN") or "").strip()
-            or "cmn-Hans-CN"
-        )
+        project = str(get("stt.google.project_id") or "").strip()
+        location = str(get("stt.google.location") or "").strip()
+        model = str(get("stt.google.model") or "").strip()
+        language = str(get("stt.google.language_code") or "").strip()
         return {
             "endpoint": f"{project or '(凭据中的项目)'} @ {location}",
             "model": model,
@@ -349,10 +341,8 @@ class GoogleProvider:
         }
 
     def metadata(self, context: str = "") -> dict[str, str]:
-        language = str(
-            self._get("stt.google.language_code", "cmn-Hans-CN") or ""
-        ).strip()
-        return {"language": language or "cmn-Hans-CN", "context": ""}
+        language = str(self._get("stt.google.language_code") or "").strip()
+        return {"language": language, "context": ""}
 
     @classmethod
     def create(
@@ -364,7 +354,7 @@ class GoogleProvider:
         duration = wav_duration(wav)
         client = self._speech_client(language)
         if self._cancel.is_set():
-            raise SttError(CANCELLED)
+            raise STTError(CANCELLED)
         segments, used = client.recognize_with_config(
             wav, duration=duration, max_attempts=attempt_limit(self._get)
         )
@@ -406,25 +396,19 @@ class GoogleProvider:
     # Client construction
     # ------------------------------------------------------------------
     def _speech_client(self, language: str) -> GoogleSpeechClient:
-        json_text = str(self._get("stt.google.credentials_json", "") or "").strip()
-        file_path = str(self._get("stt.google.credentials_file", "") or "").strip()
-        project = str(self._get("stt.google.project_id", "") or "").strip()
-        location = (
-            str(self._get("stt.google.location", DEFAULT_LOCATION) or "").strip()
-            or DEFAULT_LOCATION
-        )
-        model = (
-            str(self._get("stt.google.model", DEFAULT_MODEL) or "").strip()
-            or DEFAULT_MODEL
-        )
-        language = str(language or "").strip() or "cmn-Hans-CN"
-        punctuation = bool(self._get("stt.google.enable_punctuation", True))
+        json_text = str(self._get("stt.google.credentials_json") or "").strip()
+        file_path = str(self._get("stt.google.credentials_file") or "").strip()
+        project = str(self._get("stt.google.project_id") or "").strip()
+        location = str(self._get("stt.google.location") or "").strip()
+        model = str(self._get("stt.google.model") or "").strip()
+        language = str(language or "").strip()
+        punctuation = bool(self._get("stt.google.enable_punctuation"))
         timeout = self._timeout
 
         auth_signature = (json_text, file_path, project, round(timeout, 3))
         with self._lock:
             if self._cancel.is_set():
-                raise SttError(CANCELLED)
+                raise STTError(CANCELLED)
             if self._auth is None or self._auth_signature != auth_signature:
                 old = self._auth
                 self._auth = None
@@ -483,9 +467,9 @@ def wav_duration(wav: bytes) -> float:
             rate = handle.getframerate()
             frames = handle.getnframes()
     except (wave.Error, EOFError, OSError) as exc:
-        raise SttError("The STT payload is not a valid WAV container.") from exc
+        raise STTError("The STT payload is not a valid WAV container.") from exc
     if rate <= 0:
-        raise SttError("The STT payload has an invalid sample rate.")
+        raise STTError("The STT payload has an invalid sample rate.")
     return frames / float(rate)
 
 
@@ -506,7 +490,7 @@ def _parse_json(response: httpx2.Response) -> Any:
     try:
         return response.json()
     except ValueError as exc:
-        raise SttError(
+        raise STTError(
             f"Google STT v2 返回了非 JSON 响应（HTTP {response.status_code}）"
         ) from exc
 
@@ -556,7 +540,7 @@ def _parse_duration(value: Any) -> float:
 def _parse_results(data: Any, duration: float | None) -> list[SpeechSegment]:
     results = data.get("results", []) if isinstance(data, dict) else None
     if not isinstance(results, list):
-        raise SttError("Google STT v2 返回的转写结果格式无效．")
+        raise STTError("Google STT v2 返回的转写结果格式无效．")
     chunk_end = float(duration) if duration and duration > 0 else 0.0
     segments: list[SpeechSegment] = []
     previous_end = 0.0
@@ -605,8 +589,8 @@ __all__ = [
     "MODEL_OPTIONS",
     "GoogleProvider",
     "GoogleSpeechClient",
+    "STTError",
     "SpeechConfig",
     "SpeechSegment",
-    "SttError",
     "wav_duration",
 ]

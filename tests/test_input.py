@@ -5,6 +5,7 @@ from unittest import mock
 import pytest
 
 from plugins.input.ffmpeg import build_audio_cmd, build_reconnect_args, build_video_cmd
+from plugins.input.plugin import _INPUT_SETTINGS
 from plugins.input.tree import next_boundary
 from tests.support import FakeSettings
 
@@ -20,7 +21,7 @@ class TestBuildCommands:
 
     def test_video_cmd_basic(self):
         cmd = build_video_cmd("http://example.com/stream.flv")
-        assert cmd[cmd.index("-c:v") + 1] == "mjpeg"
+        assert cmd[cmd.index("-c:v") + 1] == "pgm"
         assert cmd[-3:] == ["-f", "image2pipe", "pipe:1"]
 
     def test_video_cmd_live(self):
@@ -64,7 +65,7 @@ class TestCatalog:
         from plugins.input.catalog import Catalog
 
         monkeypatch.setenv("CANVAS_TOKEN", "env-token-123")
-        settings = FakeSettings({"input.canvas_token": ""})
+        settings = FakeSettings({"input.canvas_token": ""}, specs=_INPUT_SETTINGS)
         cat = Catalog(settings=settings)
         assert not cat.has_token()
 
@@ -84,7 +85,7 @@ class TestCatalog:
             def close(self):
                 pass
 
-        settings = FakeSettings({"input.canvas_token": "fake"})
+        settings = FakeSettings({"input.canvas_token": "fake"}, specs=_INPUT_SETTINGS)
         cat = Catalog(settings=settings)
         cat._sjt_cat = FakeSJTUCatalog()
 
@@ -110,7 +111,7 @@ class TestCatalog:
             def close(self):
                 pass
 
-        settings = FakeSettings({"input.canvas_token": "fake"})
+        settings = FakeSettings({"input.canvas_token": "fake"}, specs=_INPUT_SETTINGS)
         cat = Catalog(settings=settings)
         cat._sjt_cat = FakeSJTUCatalog()
 
@@ -140,7 +141,7 @@ class TestCatalog:
             def close(self):
                 pass
 
-        settings = FakeSettings({"input.canvas_token": "fake"})
+        settings = FakeSettings({"input.canvas_token": "fake"}, specs=_INPUT_SETTINGS)
         cat = Catalog(settings=settings)
         cat._sjt_cat = FakeSJTUCatalog()
 

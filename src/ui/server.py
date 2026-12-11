@@ -31,15 +31,15 @@ from .schemas import (
     CourseTreeResponse,
     DocumentContentResponse,
     LearningUpsertRequest,
-    LlmCatalogResponse,
-    LlmConfigurationRequest,
-    LlmCredentialsRequest,
-    LlmDiscoverResponse,
-    LlmLoginRequest,
-    LlmLoginResponse,
-    LlmModelsRequest,
-    LlmProviderRequest,
-    LlmRoleRequest,
+    LLMCatalogResponse,
+    LLMConfigurationRequest,
+    LLMCredentialsRequest,
+    LLMDiscoverResponse,
+    LLMLoginRequest,
+    LLMLoginResponse,
+    LLMModelsRequest,
+    LLMProviderRequest,
+    LLMRoleRequest,
     ManualSourceRequest,
     NoteGenerateRequest,
     PreferenceCreateRequest,
@@ -50,8 +50,8 @@ from .schemas import (
     SettingsResponse,
     SettingsUpdateRequest,
     StartClassRequest,
-    SttFeedResponse,
-    VlmFeedResponse,
+    STTFeedResponse,
+    VLMFeedResponse,
 )
 
 logger = logging.getLogger("lecture_agent.server")
@@ -181,6 +181,7 @@ def create_app(runtime: Runtime) -> FastAPI:
         subscriptions = []
         for topic, event_type in (
             ("scheduler.updated", "scheduler.updated"),
+            ("scheduler.progress", "scheduler.progress"),
             ("agent.log.updated", "agent.log.updated"),
             ("reader.updated", "reader.updated"),
             ("stt.updated", "stt.updated"),
@@ -228,16 +229,12 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.get("/api/bootstrap", response_model=BootstrapResponse)
     def bootstrap() -> Any:
-        settings = runtime.services.get("settings")
         inp = runtime.services.get("input")
         classes = _call(inp, "get_classes") if inp else []
         return {
             "plugins": list(runtime.plugins.loaded),
-            "commands": [],
-            "pools": runtime.scheduler.list_pools(),
             "classes": classes,
             "scheduler": _json(runtime.scheduler.snapshot()),
-            "settings": _call(settings, "all", public=True) if settings else {},
         }
 
     @app.get("/api/scheduler/state", response_model=SchedulerState)
@@ -377,11 +374,11 @@ def create_app(runtime: Runtime) -> FastAPI:
     def delete_qa(class_id: str, qa_id: str) -> Any:
         return _json(_call(_service(runtime, "ask"), "delete_qa", class_id, qa_id))
 
-    @app.get("/api/stt/{class_id}", response_model=SttFeedResponse)
+    @app.get("/api/stt/{class_id}", response_model=STTFeedResponse)
     def stt_feed(class_id: str) -> Any:
         return _json(_call(_service(runtime, "stt"), "get_feed", class_id))
 
-    @app.get("/api/vlm/{class_id}", response_model=VlmFeedResponse)
+    @app.get("/api/vlm/{class_id}", response_model=VLMFeedResponse)
     def vlm_feed(class_id: str) -> Any:
         return _json(_call(_service(runtime, "vlm"), "get_feed", class_id))
 
@@ -405,7 +402,7 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.get(
         "/api/llm/catalog",
-        response_model=LlmCatalogResponse,
+        response_model=LLMCatalogResponse,
         response_model_exclude_unset=True,
     )
     def llm_catalog() -> Any:
@@ -413,17 +410,17 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.put(
         "/api/llm/configuration",
-        response_model=LlmCatalogResponse,
+        response_model=LLMCatalogResponse,
         response_model_exclude_unset=True,
     )
-    def llm_configure(req: LlmConfigurationRequest) -> Any:
+    def llm_configure(req: LLMConfigurationRequest) -> Any:
         return _json(
             _call(_service(runtime, "llm"), "configure", req.models, req.roles)
         )
 
     @app.post(
         "/api/llm/providers",
-        response_model=LlmCatalogResponse,
+        response_model=LLMCatalogResponse,
         response_model_exclude_unset=True,
     )
     def llm_provider_save(req: ProviderSaveRequest) -> Any:
@@ -433,7 +430,7 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.delete(
         "/api/llm/providers/{provider_id}",
-        response_model=LlmCatalogResponse,
+        response_model=LLMCatalogResponse,
         response_model_exclude_unset=True,
     )
     def llm_provider_remove(provider_id: str) -> Any:
@@ -442,33 +439,33 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.post(
         "/api/llm/discover",
-        response_model=LlmDiscoverResponse,
+        response_model=LLMDiscoverResponse,
         response_model_exclude_unset=True,
     )
-    def llm_discover(req: LlmProviderRequest) -> Any:
+    def llm_discover(req: LLMProviderRequest) -> Any:
         return _json(_call(_service(runtime, "llm"), "discover", req.provider))
 
     @app.put(
         "/api/llm/models",
-        response_model=LlmCatalogResponse,
+        response_model=LLMCatalogResponse,
         response_model_exclude_unset=True,
     )
-    def llm_models(req: LlmModelsRequest) -> Any:
+    def llm_models(req: LLMModelsRequest) -> Any:
         models = [model.model_dump(exclude_unset=True) for model in req.models]
         _call(_service(runtime, "llm"), "set_models", req.provider, models)
         return llm_catalog()
 
     @app.put(
         "/api/llm/roles",
-        response_model=LlmCatalogResponse,
+        response_model=LLMCatalogResponse,
         response_model_exclude_unset=True,
     )
-    def llm_roles(req: LlmRoleRequest) -> Any:
+    def llm_roles(req: LLMRoleRequest) -> Any:
         _call(_service(runtime, "llm"), "set_role", req.role, req.selector)
         return llm_catalog()
 
     @app.post("/api/llm/credentials")
-    def llm_credentials(req: LlmCredentialsRequest) -> Any:
+    def llm_credentials(req: LLMCredentialsRequest) -> Any:
         return _json(
             _call(
                 _service(runtime, "llm"), "set_credentials", req.provider, req.api_key
@@ -479,8 +476,8 @@ def create_app(runtime: Runtime) -> FastAPI:
     def llm_credentials_delete(provider: str) -> Any:
         return _json(_call(_service(runtime, "llm"), "delete_credentials", provider))
 
-    @app.post("/api/llm/opencode/login", response_model=LlmLoginResponse)
-    def llm_login(req: LlmLoginRequest) -> Any:
+    @app.post("/api/llm/opencode/login", response_model=LLMLoginResponse)
+    def llm_login(req: LLMLoginRequest) -> Any:
         return _json(
             _call(
                 _service(runtime, "llm"),
@@ -490,7 +487,7 @@ def create_app(runtime: Runtime) -> FastAPI:
             )
         )
 
-    @app.delete("/api/llm/opencode/login", response_model=LlmLoginResponse)
+    @app.delete("/api/llm/opencode/login", response_model=LLMLoginResponse)
     def llm_login_cancel() -> Any:
         return _json(_call(_service(runtime, "llm"), "opencode_cancel"))
 

@@ -31,7 +31,7 @@ def test_bootstrap_settings_llm_learning_preferences_and_files(tmp_path: Path) -
         assert "plugins" in boot_data
         assert "teaching" not in boot_data["plugins"]
         assert "conversation" not in boot_data["plugins"]
-        pool_ids = {pool["id"] for pool in boot_data["pools"]}
+        pool_ids = {pool["id"] for pool in boot_data["scheduler"]["pools"]}
         assert {"stt", "download"}.issubset(pool_ids)
 
         # Settings (including dynamic pool.* quotas)
@@ -449,3 +449,60 @@ def test_llm_login_forwards_force(tmp_path: Path, monkeypatch, force) -> None:
         assert response.status_code == 200
         assert response.json()["ok"] is True
         assert calls == [("opencode", force if force is not None else False)]
+
+
+def test_scheduler_progress_websocket_and_reconnect_snapshot(tmp_path):
+    import threading
+
+    from core.scheduler import StepGroupSpec, StepSpec
+
+    entered, release = threading.Event(), threading.Event()
+
+    def run(ctx):
+        entered.set()
+        assert release.wait(2)
+
+    runtime = build_runtime(AppConfig(data_dir=tmp_path))
+    runtime.scheduler.create_phase(
+        "class", "prepare", [StepGroupSpec("group", (StepSpec("step", run),))]
+    )
+    try:
+        with TestClient(create_app(runtime)) as client:
+            assert entered.wait(2)
+            with client.websocket_connect("/ws") as websocket:
+                assert websocket.receive_json()["type"] == "scheduler.updated"
+                before = (tmp_path / "scheduler_state.json").read_bytes()
+                worker = threading.Thread(
+                    target=lambda: runtime.scheduler.report_phase_progress(
+                        "class",
+                        "prepare",
+                        "download",
+                        {"completed": 4, "total": 8, "unit": "bytes"},
+                    )
+                )
+                worker.start()
+                worker.join()
+                assert websocket.receive_json() == {
+                    "type": "scheduler.progress",
+                    "payload": {
+                        "class_id": "class",
+                        "phase": "prepare",
+                        "target": "phase",
+                        "name": "download",
+                        "progress": {"completed": 4, "total": 8, "unit": "bytes"},
+                    },
+                }
+                assert (tmp_path / "scheduler_state.json").read_bytes() == before
+            with client.websocket_connect("/ws") as websocket:
+                state = websocket.receive_json()
+                assert state["type"] == "scheduler.updated"
+                assert state["payload"]["phases"][0]["meta"]["progress"][
+                    "download"
+                ] == {
+                    "completed": 4,
+                    "total": 8,
+                    "unit": "bytes",
+                }
+            release.set()
+    finally:
+        release.set()

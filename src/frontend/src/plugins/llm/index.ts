@@ -8,7 +8,6 @@ const plugin: FrontendPlugin = {
       id: "llm",
       title: "LLM",
       component: LlmSettingsSection,
-      order: 20,
     });
   },
 };

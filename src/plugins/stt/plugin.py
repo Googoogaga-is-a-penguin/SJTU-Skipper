@@ -14,9 +14,110 @@ from core.scheduler import EOF, PhaseWorkspace, StepContext
 from core.settings_spec import SettingsSpec, SettingType
 
 from . import providers
-from .client import DEFAULT_MAX_ATTEMPTS, SttEventType
-from .errors import SttError
+from .client import DEFAULT_MAX_ATTEMPTS, STTEventType
+from .errors import STTError
 from .google_cloud import DEFAULT_LOCATION, DEFAULT_MODEL, MODEL_OPTIONS
+
+_SETTING_SPECS = [
+    SettingsSpec(
+        key=f"stt.{key}",
+        label=label,
+        type=kind,
+        default=default,
+        group="STT",
+        options=(
+            providers.PROVIDER_OPTIONS
+            if key == "provider"
+            else MODEL_OPTIONS
+            if key == "google.model"
+            else ()
+        ),
+        section=section,
+        order=order,
+    )
+    for key, label, kind, default, section, order in [
+        ("enabled", "启用语音转写", SettingType.BOOL, True, "STT 提供方", 0),
+        (
+            "provider",
+            "STT 提供方",
+            SettingType.SELECT,
+            "compatible",
+            "STT 提供方",
+            10,
+        ),
+        (
+            "server_url",
+            "服务地址",
+            SettingType.STRING,
+            "http://127.0.0.1:8766",
+            "STT 提供方",
+            20,
+        ),
+        (
+            "google.credentials_json",
+            "Google 凭据 JSON",
+            SettingType.STRING,
+            "",
+            "STT 提供方",
+            30,
+        ),
+        (
+            "google.credentials_file",
+            "凭据文件路径",
+            SettingType.STRING,
+            "",
+            "STT 提供方",
+            40,
+        ),
+        ("google.project_id", "项目 ID", SettingType.STRING, "", "STT 提供方", 50),
+        (
+            "google.location",
+            "识别区域",
+            SettingType.STRING,
+            DEFAULT_LOCATION,
+            "STT 提供方",
+            60,
+        ),
+        ("chunk_seconds", "分片时长（秒）", SettingType.INT, 30, "语音转写", 100),
+        (
+            "google.model",
+            "转写模型",
+            SettingType.SELECT,
+            DEFAULT_MODEL,
+            "语音转写",
+            110,
+        ),
+        ("language", "转写语言", SettingType.STRING, "Chinese", "语音转写", 120),
+        (
+            "google.language_code",
+            "语言代码",
+            SettingType.STRING,
+            "cmn-Hans-CN",
+            "语音转写",
+            130,
+        ),
+        (
+            "google.enable_punctuation",
+            "自动标点",
+            SettingType.BOOL,
+            True,
+            "语音转写",
+            140,
+        ),
+        ("timeout", "请求超时（秒）", SettingType.FLOAT, 60.0, "请求限制", 200),
+    ]
+]
+_SETTING_SPECS.append(
+    SettingsSpec(
+        key="stt.max_attempts",
+        label="请求尝试上限（次）",
+        type=SettingType.INT,
+        default=DEFAULT_MAX_ATTEMPTS,
+        group="STT",
+        section="请求限制",
+        order=210,
+    )
+)
 
 
 class STTService:
@@ -47,7 +148,7 @@ class STTPlugin(Plugin):
         self._lock = threading.Lock()
         self._providers: set[Any] = set()
         self._register_settings()
-        ctx.scheduler.register_pool(self.id, "stt", "语音转写", default_limit=8)
+        ctx.scheduler.register_pool(self.id, "stt", "语音转写", default_limit=2)
         ctx.register_service("stt", STTService(self))
 
     def teardown(self) -> None:
@@ -56,123 +157,23 @@ class STTPlugin(Plugin):
         for provider in active:
             provider.close()
 
-    def _setting(self, key: str, default: Any = None) -> Any:
-        return self._ctx.require("settings").get(key, default)
+    def _setting(self, key: str) -> Any:
+        return self._ctx.require("settings").get(key)
 
     def enabled(self) -> bool:
-        return bool(self._setting("stt.enabled", True))
+        return bool(self._setting("stt.enabled"))
 
     def _register_settings(self) -> None:
-        specs = [
-            ("enabled", "启用语音转写", SettingType.BOOL, True, "STT 提供方", 0),
-            (
-                "provider",
-                "STT 提供方",
-                SettingType.SELECT,
-                "compatible",
-                "STT 提供方",
-                10,
-            ),
-            (
-                "server_url",
-                "服务地址",
-                SettingType.STRING,
-                "http://127.0.0.1:8766",
-                "STT 提供方",
-                20,
-            ),
-            (
-                "google.credentials_json",
-                "Google 凭据 JSON",
-                SettingType.STRING,
-                "",
-                "STT 提供方",
-                30,
-            ),
-            (
-                "google.credentials_file",
-                "凭据文件路径",
-                SettingType.STRING,
-                "",
-                "STT 提供方",
-                40,
-            ),
-            ("google.project_id", "项目 ID", SettingType.STRING, "", "STT 提供方", 50),
-            (
-                "google.location",
-                "识别区域",
-                SettingType.STRING,
-                DEFAULT_LOCATION,
-                "STT 提供方",
-                60,
-            ),
-            ("chunk_seconds", "分片时长（秒）", SettingType.INT, 30, "语音转写", 100),
-            (
-                "google.model",
-                "转写模型",
-                SettingType.SELECT,
-                DEFAULT_MODEL,
-                "语音转写",
-                110,
-            ),
-            ("language", "转写语言", SettingType.STRING, "Chinese", "语音转写", 120),
-            (
-                "google.language_code",
-                "语言代码",
-                SettingType.STRING,
-                "cmn-Hans-CN",
-                "语音转写",
-                130,
-            ),
-            (
-                "google.enable_punctuation",
-                "自动标点",
-                SettingType.BOOL,
-                True,
-                "语音转写",
-                140,
-            ),
-            ("timeout", "请求超时（秒）", SettingType.FLOAT, 60.0, "请求限制", 200),
-        ]
         settings = self._ctx.require("settings")
-        for key, label, kind, default, section, order in specs:
-            options = (
-                providers.PROVIDER_OPTIONS
-                if key == "provider"
-                else MODEL_OPTIONS
-                if key == "google.model"
-                else ()
-            )
-            settings.register(
-                SettingsSpec(
-                    key=f"stt.{key}",
-                    label=label,
-                    type=kind,
-                    default=default,
-                    group="STT",
-                    options=options,
-                    section=section,
-                    order=order,
-                )
-            )
-        settings.register(
-            SettingsSpec(
-                key="stt.max_attempts",
-                label="请求尝试上限（次）",
-                type=SettingType.INT,
-                default=DEFAULT_MAX_ATTEMPTS,
-                group="STT",
-                section="请求限制",
-                order=210,
-            )
-        )
+        for spec in _SETTING_SPECS:
+            settings.register(spec)
 
     @contextmanager
     def _provider(self, ctx: StepContext):
         provider = providers.create_provider(
-            str(self._setting("stt.provider", "compatible")),
+            str(self._setting("stt.provider")),
             get=self._setting,
-            timeout=float(self._setting("stt.timeout", 60)),
+            timeout=float(self._setting("stt.timeout")),
         )
         with self._lock:
             self._providers.add(provider)
@@ -195,7 +196,7 @@ class STTPlugin(Plugin):
 
     def _batch(self, ctx, provider, blocks, start, rate, publish=None, progress=None):
         seconds = min(
-            float(provider.max_window), float(self._setting("stt.chunk_seconds", 30))
+            float(provider.max_window), float(self._setting("stt.chunk_seconds"))
         )
         limit = max(1, int(seconds * rate)) * 2
         pending = bytearray()
@@ -212,7 +213,7 @@ class STTPlugin(Plugin):
             result = provider.transcribe(buffer.getvalue(), **provider.metadata(""))
             duration = len(data) / (rate * 2)
             if abs(float(result["duration_ms"]) / 1000 - duration) > 0.002:
-                raise SttError("The STT service did not process the complete upload.")
+                raise STTError("The STT service did not process the complete upload.")
             batch = []
             for segment in result["segments"]:
                 lo = max(0, float(segment["start_ms"]) / 1000)
@@ -255,7 +256,7 @@ class STTPlugin(Plugin):
         stream = provider.stream(
             **provider.metadata(""), concurrency=1, offline=offline
         )
-        timeout = float(self._setting("stt.timeout", 60))
+        timeout = float(self._setting("stt.timeout"))
         condition = threading.Condition()
         state = {
             "sent": start,
@@ -277,31 +278,31 @@ class STTPlugin(Plugin):
                     except TimeoutError:
                         continue
                     kind = event["type"]
-                    if kind == SttEventType.DONE and not state["finishing"]:
-                        raise SttError(
+                    if kind == STTEventType.DONE and not state["finishing"]:
+                        raise STTError(
                             "The STT service finished before the audio ended."
                         )
-                    if kind == SttEventType.FINAL:
+                    if kind == STTEventType.FINAL:
                         lo = max(start, float(event["start_ms"]) / 1000)
                         hi = min(state["sent"], float(event["end_ms"]) / 1000)
                         text = str(event.get("text") or "").strip()
                         if hi > lo and text:
                             publish([{"start": lo, "end": hi, "text": text}])
                     if progress is not None and kind in (
-                        SttEventType.PROGRESS,
-                        SttEventType.DONE,
+                        STTEventType.PROGRESS,
+                        STTEventType.DONE,
                     ):
                         progress(float(event["processed_ms"]) / 1000)
                     with condition:
                         last_activity = time.monotonic()
-                        if kind == SttEventType.ACCEPTED:
+                        if kind == STTEventType.ACCEPTED:
                             state["received"] = float(event["received_ms"]) / 1000
-                        elif kind in (SttEventType.PROGRESS, SttEventType.DONE):
+                        elif kind in (STTEventType.PROGRESS, STTEventType.DONE):
                             state["processed"] = float(event["processed_ms"]) / 1000
-                        if kind == SttEventType.DONE:
+                        if kind == STTEventType.DONE:
                             state["done"] = True
                         condition.notify_all()
-                    if kind == SttEventType.DONE:
+                    if kind == STTEventType.DONE:
                         return
             except Exception as exc:  # noqa: BLE001 - propagate receiver failures to the step
                 with condition:
@@ -328,7 +329,7 @@ class STTPlugin(Plugin):
                             if errors or state["done"] or ctx.is_cancelled():
                                 break
                             if time.monotonic() - last_activity >= timeout:
-                                raise SttError(
+                                raise STTError(
                                     "The STT service stopped accepting audio."
                                 )
                             condition.wait(0.1)
@@ -337,7 +338,7 @@ class STTPlugin(Plugin):
                         if ctx.is_cancelled():
                             return
                         if state["done"]:
-                            raise SttError(
+                            raise STTError(
                                 "The STT service finished before the audio ended."
                             )
                         state["sent"] += len(frame) / 32000
@@ -347,12 +348,14 @@ class STTPlugin(Plugin):
             with condition:
                 state["finishing"] = True
             stream.finish()
-            deadline = time.monotonic() + timeout
+            finish_started = time.monotonic()
             with condition:
                 while not state["done"] and not errors and not ctx.is_cancelled():
-                    remaining = deadline - time.monotonic()
+                    remaining = (
+                        max(finish_started, last_activity) + timeout - time.monotonic()
+                    )
                     if remaining <= 0:
-                        raise SttError("The STT service did not finish the stream.")
+                        raise STTError("The STT service did not finish the stream.")
                     condition.wait(min(0.1, remaining))
                 if errors:
                     raise errors[0]
@@ -360,7 +363,7 @@ class STTPlugin(Plugin):
                     not ctx.is_cancelled()
                     and state["processed"] < state["sent"] - 0.002
                 ):
-                    raise SttError(
+                    raise STTError(
                         "The STT service did not process the complete stream."
                     )
             return state["processed"]
@@ -371,9 +374,6 @@ class STTPlugin(Plugin):
                 receiver.join()
 
     def run_stt_chunk(self, ctx: StepContext, start: float, end: float) -> None:
-        from plugins.input.sources import read_audio
-
-        manifest = json.loads(ctx.workspace.path("media.json").read_text("utf-8"))
         duration = end - start
 
         def progress(processed):
@@ -382,15 +382,9 @@ class STTPlugin(Plugin):
         ctx.report_progress(0, duration, "seconds")
 
         def blocks():
-            for part in sorted(manifest["parts"], key=lambda item: item["start"]):
-                lo, hi = max(start, part["start"]), min(end, part["end"])
-                if hi > lo and not ctx.is_cancelled():
-                    yield from read_audio(
-                        part["path"],
-                        part["media_start"] + lo - part["start"],
-                        hi - lo,
-                        ctx=ctx,
-                    )
+            with ctx.workspace.path(f"audio/{ctx.step_id}.pcm").open("rb") as source:
+                while not ctx.is_cancelled() and (block := source.read(65536)):
+                    yield block
 
         records = []
         with closing(blocks()) as audio, self._provider(ctx) as provider:

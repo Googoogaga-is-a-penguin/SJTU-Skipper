@@ -128,6 +128,70 @@ def test_group_failure_stops_consumers_without_retry_and_can_rerun(tmp_path: Pat
     )
 
 
+@pytest.mark.parametrize("terminal", ["failure", "cancel"])
+def test_terminal_phase_can_clear_while_other_class_runs(tmp_path, terminal):
+    other_started, release, reported = (threading.Event() for _ in range(3))
+    errors = []
+    engine = SchedulerEngine(
+        tmp_path, on_error=lambda error: (errors.append(error), reported.set())
+    )
+
+    def hold(ctx):
+        other_started.set()
+        assert release.wait(2)
+
+    def run(ctx):
+        if terminal == "cancel":
+            assert ctx.cancel_event.wait(2)
+        else:
+            raise ValueError("provider")
+
+    engine.create_phase(
+        "other", "work", (StepGroupSpec("hold", (StepSpec("hold", hold),)),)
+    )
+    engine.create_phase(
+        "class",
+        "derived",
+        (
+            StepGroupSpec(
+                "wait", (StepSpec("wait", lambda ctx: pytest.fail("cancelled")),)
+            ),
+        ),
+        depends_on=("source",),
+    )
+    output = PhaseWorkspace(tmp_path, "class", "source").resolve("saved.txt")
+    output.parent.mkdir(parents=True)
+    output.write_text("saved")
+    engine.start()
+    try:
+        assert other_started.wait(2)
+        engine.create_phase(
+            "class", "source", (StepGroupSpec("work", (StepSpec("work", run),)),)
+        )
+        if terminal == "failure":
+            assert reported.wait(2)
+            assert len(errors) == 1
+        else:
+            engine.cancel_phase("class", "source")
+        phases = {
+            phase.class_id + "/" + phase.phase: phase
+            for phase in engine.snapshot().phases
+        }
+        assert phases["other/work"].state == TaskState.RUNNING
+        assert phases["class/source"].state == TaskState.COMPLETED
+        assert phases["class/source"].meta["cancelled"] is True
+        assert phases["class/derived"].state == TaskState.COMPLETED
+        assert phases["class/derived"].meta["cancelled"] is True
+        engine.cancel_phase("class", "source", error="duplicate")
+        assert len(errors) == (1 if terminal == "failure" else 0)
+        engine.clear_phase_output("class", "source")
+        assert not output.exists()
+        assert [phase.class_id for phase in engine.snapshot().phases] == ["other"]
+    finally:
+        release.set()
+        engine.stop()
+
+
 def test_cancel_cleans_every_step_and_draft_lookup_uses_exact_step(tmp_path: Path):
     ready = [threading.Event(), threading.Event()]
 

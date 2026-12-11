@@ -2,43 +2,52 @@ import io
 import threading
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from core.scheduler import EOF, GroupChannel
-from plugins.input.sources import FFmpegSource, SourceSpec, _frames, read_video
+from plugins.input.sources import FFmpegSource, SourceSpec, _video_frames, read_video
+
+
+def test_video_frames_keep_pixels_and_dimensions():
+    cancel = threading.Event()
+    ctx = SimpleNamespace(is_cancelled=cancel.is_set)
+    payload = b"P5\n3 2\n255\n" + bytes(range(6)) + b"P5\n2 1\n255\n\x00\xff"
+
+    class Stream(io.BytesIO):
+        def readinto(self, target):
+            return super().readinto(target[:2])
+
+    frames = list(_video_frames(Stream(payload), ctx))
+    np.testing.assert_array_equal(frames[0], [[0, 1, 2], [3, 4, 5]])
+    np.testing.assert_array_equal(frames[1], [[0, 255]])
+    assert frames[0].dtype == np.uint8
 
 
 @pytest.mark.parametrize(
-    "data,expected",
-    [
-        (b"garbage", []),
-        (b"\xff\xd8partial", []),
-        (
-            b"junk\xff\xd8one\xff\xd9junk\xff\xd8two\xff\xd9tail",
-            [b"\xff\xd8one\xff\xd9", b"\xff\xd8two\xff\xd9"],
-        ),
-    ],
+    "payload", [b"bad\n", b"P5\n2 2\n65535\n", b"P5\n2 2\n255\n\x00"]
 )
-def test_jpeg_splitter_ignores_incomplete_tail(data, expected):
-    assert list(_frames(data)) == expected
+def test_video_frames_reject_incomplete_output(payload):
+    with pytest.raises(OSError):
+        list(
+            _video_frames(
+                io.BytesIO(payload), SimpleNamespace(is_cancelled=lambda: False)
+            )
+        )
 
 
 def test_read_video_preserves_timeline_offset(monkeypatch):
     seen = []
+    images = [np.zeros((2, 3), dtype=np.uint8), np.full((2, 3), 255, dtype=np.uint8)]
 
-    def decode(command, ctx):
+    def decode(command, ctx, *, video):
         seen.extend(command)
-        yield b"garbage\xff"
-        yield b"\xd8one\xff\xd9\xff\xd8two"
-        yield b"\xff\xd9"
+        yield from images
 
     monkeypatch.setattr("plugins.input.sources._decode", decode)
     frames = list(read_video("part.mp4", 2, 1, offset=12, fps=2, ctx=None))
     assert [frame.timestamp for frame in frames] == [12, 12.5]
-    assert [frame.data for frame in frames] == [
-        b"\xff\xd8one\xff\xd9",
-        b"\xff\xd8two\xff\xd9",
-    ]
+    assert all(frame.data is image for frame, image in zip(frames, images))
     assert seen[seen.index("-ss") + 1] == "2"
     assert seen[seen.index("-t") + 1] == "1"
 
@@ -69,7 +78,7 @@ def test_closing_video_reader_kills_decoder_and_removes_cancel_callback(monkeypa
     from core.scheduler.models import CancellationEvent
 
     cancel = CancellationEvent()
-    stream = io.BytesIO(b"\xff\xd8one\xff\xd9\xff\xd8two\xff\xd9")
+    stream = io.BytesIO(b"P5\n2 1\n255\n\x00\xff" * 2)
 
     class Process:
         stdout = stream
@@ -95,6 +104,35 @@ def test_closing_video_reader_kills_decoder_and_removes_cancel_callback(monkeypa
     assert process.returncode == -9
     assert stream.closed
     assert cancel._callbacks == []
+
+
+def test_live_video_keeps_pixels_and_tail(monkeypatch):
+    cancel = threading.Event()
+    ctx = SimpleNamespace(
+        channel=GroupChannel(),
+        cancel_event=cancel,
+        is_cancelled=cancel.is_set,
+        report_progress=lambda *args, **kwargs: None,
+    )
+    pixels = b"\x00\x11\xff"
+    process = SimpleNamespace(
+        stdout=io.BytesIO((b"P5\n3 1\n255\n" + pixels) * 3), wait=lambda: 0
+    )
+    source = FFmpegSource(
+        SourceSpec("live"), ctx, audio=False, video=True, fps=2, video_seconds=1
+    )
+    monkeypatch.setattr(source, "_process", lambda command: process)
+    source._video()
+    channel = ctx.channel.channel("video")
+    first, tail = channel.get(cancel), channel.get(cancel)
+    assert [(first["start"], first["end"]), (tail["start"], tail["end"])] == [
+        (0, 1),
+        (1, 1.5),
+    ]
+    for item in [first, tail]:
+        for _, frame in item["frames"]:
+            np.testing.assert_array_equal(frame, [[0, 17, 255]])
+    assert channel.get(cancel) is EOF
 
 
 def test_live_video_flags_apply_to_the_input():

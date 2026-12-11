@@ -62,9 +62,6 @@ def markdown_units(text: str) -> list[str]:
     return units
 
 
-_markdown_units = markdown_units
-
-
 def deduplicate_transcription(text: str, history: Sequence[str]) -> str:
     """Remove exact repeats. Keep changes to individual math symbols."""
     seen = {unit for entry in history for unit in markdown_units(entry)}

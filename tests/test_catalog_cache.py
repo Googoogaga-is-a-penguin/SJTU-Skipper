@@ -3,6 +3,7 @@ from __future__ import annotations
 from support import FakeSettings
 
 from plugins.input.catalog import Catalog
+from plugins.input.plugin import _INPUT_SETTINGS
 
 
 def test_catalog_reset_fetches_updated_courses(monkeypatch) -> None:
@@ -22,7 +23,7 @@ def test_catalog_reset_fetches_updated_courses(monkeypatch) -> None:
             pass
 
     monkeypatch.setattr("plugins.input.catalog.SJTUCatalog", Upstream)
-    catalog = Catalog(settings=FakeSettings())
+    catalog = Catalog(settings=FakeSettings(specs=_INPUT_SETTINGS))
     try:
         assert catalog.list_courses() == courses
         courses = [{"id": "1", "name": "Updated course"}]

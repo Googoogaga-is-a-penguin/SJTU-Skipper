@@ -145,7 +145,6 @@ class ReaderPlugin(Plugin):
         title = Path(path).stem
         return {
             "key": f"{phase}:{path}",
-            "label": title,
             "title": title,
             "path": path,
             "phase": phase,
@@ -195,9 +194,7 @@ class ReaderPlugin(Plugin):
             items = stored if isinstance(stored, list) else stored.get("items", [])
             qa_items = [item for item in items if item.get("target_path") == path]
         return {
-            "content": content,
             "markdown": content,
-            "toc": [],
             "qa_items": qa_items,
             "readonly": source_kind == "draft",
         }

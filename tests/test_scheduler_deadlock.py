@@ -42,7 +42,7 @@ def test_no_progress_cancels_all_unfinished_and_reports_once(tmp_path, reason):
         depends_on=("missing",) if reason == "dependency" else (),
     )
     engine.create_phase(
-        "second",
+        "first" if reason == "runner" else "second",
         "note",
         (StepGroupSpec("wait", (StepSpec("wait", lambda ctx: None),)),),
         depends_on=("prepare",),

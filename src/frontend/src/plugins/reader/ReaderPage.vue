@@ -9,17 +9,16 @@ import { appStore } from "../../stores/app";
 import { useViewUpdates } from "../../core/viewUpdates";
 import { readerNavigation, type TocEntry } from "./navigation";
 import AppSelect from "../../components/AppSelect.vue";
-const props = defineProps<{ classId?: string; activeKey?: string }>();
+import {
+  categoryTitle,
+  documentCategory,
+  documentGroupKey,
+  documentTitle,
+  groupDocuments,
+} from "./documents";
+const props = defineProps<{ pageId: string; classId?: string; activeKey?: string }>();
 const currentToc = ref<TocEntry[]>([]);
-const isActive = computed(() => {
-  const page = appStore.activePage.value;
-  return (
-    page?.kind === "reader" &&
-    (props.classId
-      ? page.props.classId === props.classId && page.props.activeKey === props.activeKey
-      : page.id === "reader")
-  );
-});
+const isActive = computed(() => appStore.state.activePageId === props.pageId);
 const documentRoot = ref<HTMLElement | null>(null);
 const parentQaId = ref<string>();
 const question = ref("");
@@ -32,9 +31,7 @@ const classId = computed(() => props.classId ?? appStore.state.selectedClassId);
 const documents = ref<DocumentItem[]>([]);
 const selectedPath = ref("");
 const content = ref<DocumentContentResponse>({
-  content: "",
   markdown: "",
-  toc: [],
   qa_items: [],
   readonly: false,
 });
@@ -44,27 +41,36 @@ const selectedText = ref("");
 const selectedBefore = ref("");
 const selectedAfter = ref("");
 const selectedDoc = computed(() => documents.value.find((item) => item.key === selectedPath.value));
-const markdown = computed(() => content.value.markdown || content.value.content || "");
+const markdown = computed(() => content.value.markdown);
 const qaItems = computed(() => content.value.qa_items);
 const actions = computed(() => selectionActions);
 
-function toDocuments(value: ClassDocumentsResponse): DocumentItem[] {
-  const titles: Record<string, string> = {
-    "note_knowledge.md": "知识",
-    "note_gossip.md": "闲话",
-    "note_notice.md": "通知",
-  };
-  const order = Object.keys(titles);
-  const filename = (item: DocumentItem): string => item.path.split("/").at(-1) ?? "";
-  return [...value.published, ...value.chunks, ...value.drafts]
-    .map((item) => ({ ...item, title: titles[filename(item)] ?? item.title }))
-    .sort((left, right) => order.indexOf(filename(left)) - order.indexOf(filename(right)));
+const documentGroups = computed(() => groupDocuments(documents.value));
+const selectedGroup = computed(() =>
+  documentGroups.value.find(
+    (group) => group.key === (selectedDoc.value && documentGroupKey(selectedDoc.value)),
+  ),
+);
+function selectGroup(key: string): void {
+  const group = documentGroups.value.find((item) => item.key === key);
+  const category = selectedDoc.value && documentCategory(selectedDoc.value);
+  selectedPath.value =
+    group?.documents.find((doc) => documentCategory(doc) === category)?.key ??
+    group?.documents[0]?.key ??
+    "";
+}
+function syncNavigation(): void {
+  const doc = selectedDoc.value;
+  const page = appStore.state.openPages.find((item) => item.id === props.pageId);
+  if (!doc || !page) return;
+  page.props.activeKey = doc.key;
+  page.title = documentTitle(doc);
 }
 async function loadDocuments(): Promise<void> {
   const requestedClassId = classId.value;
   if (!classId.value) {
     documents.value = [];
-    content.value = { content: "", markdown: "", toc: [], qa_items: [], readonly: false };
+    content.value = { markdown: "", qa_items: [], readonly: false };
     return;
   }
   try {
@@ -73,22 +79,13 @@ async function loadDocuments(): Promise<void> {
       `/api/reader/documents/${encodeURIComponent(classId.value)}`,
     );
     if (requestedClassId !== classId.value) return;
-    const available = toDocuments(response);
-    const anchor = available.find((item) => item.key === props.activeKey);
-    const directory = anchor?.path.slice(0, anchor.path.lastIndexOf("/") + 1);
-    documents.value = anchor
-      ? available.filter(
-          (item) =>
-            item.source_kind === anchor.source_kind &&
-            item.phase === anchor.phase &&
-            item.path.slice(0, item.path.lastIndexOf("/") + 1) === directory,
-        )
-      : available;
+    documents.value = [...response.published, ...response.chunks, ...response.drafts];
     if (!documents.value.some((item) => item.key === selectedPath.value))
       selectedPath.value =
         documents.value.find((item) => item.key === props.activeKey)?.key ??
-        documents.value[0]?.key ??
+        documentGroups.value[0]?.documents[0]?.key ??
         "";
+    syncNavigation();
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
   }
@@ -96,7 +93,7 @@ async function loadDocuments(): Promise<void> {
 async function loadContent(): Promise<void> {
   const doc = selectedDoc.value;
   if (!doc || !classId.value) {
-    content.value = { content: "", markdown: "", toc: [], qa_items: [], readonly: false };
+    content.value = { markdown: "", qa_items: [], readonly: false };
     return;
   }
   const requestedKey = `${classId.value}:${doc.key}`;
@@ -231,9 +228,17 @@ const { schedule } = useViewUpdates(
     (!event.payload.class_id || event.payload.class_id === classId.value),
 );
 watch(classId, schedule, { immediate: true });
+watch(
+  () => props.activeKey,
+  (key) => {
+    selectedPath.value = key ?? "";
+  },
+  { immediate: true },
+);
 watch([selectedPath, classId], () => {
   selectedText.value = "";
   asking.value = false;
+  syncNavigation();
   schedule();
 });
 onMounted(() => {
@@ -251,15 +256,23 @@ onUnmounted(() => {
   <main class="reader-page">
     <header>
       <AppSelect
-        v-model="selectedPath"
+        :model-value="selectedGroup?.key ?? ''"
+        @update:model-value="selectGroup"
         class="document-select"
+        :options="documentGroups.map((group) => ({ value: group.key, label: group.title }))"
+        :disabled="!documentGroups.length"
+        aria-label="选择笔记"
+      />
+      <AppSelect
+        v-model="selectedPath"
         :options="
-          documents.map((doc) => ({
+          (selectedGroup?.documents ?? []).map((doc) => ({
             value: doc.key,
-            label: doc.title,
+            label: categoryTitle(doc),
           }))
         "
-        aria-label="选择文档"
+        :disabled="!selectedGroup"
+        aria-label="选择笔记类别"
       />
     </header>
     <p v-if="error" role="alert">{{ error }}</p>
@@ -320,6 +333,7 @@ onUnmounted(() => {
 header {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 1rem;
 }
 .document-select {

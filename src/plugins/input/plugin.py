@@ -92,7 +92,7 @@ class InputPlugin(Plugin):
             self._settings.register(spec)
         self._catalog = Catalog(settings=self._settings)
         ctx.scheduler.register_pool(self.id, "download", "下载录像", default_limit=64)
-        ctx.scheduler.register_pool(self.id, "ffmpeg", "媒体处理", default_limit=2)
+        ctx.scheduler.register_pool(self.id, "ffmpeg", "媒体处理", default_limit=16)
         ctx.scheduler.register_phase_factory(
             "prepare",
             self._restore_phase,
@@ -177,12 +177,10 @@ class InputPlugin(Plugin):
         for path in sorted((self._ctx.data_dir / "classes").glob("*/meta.json")):
             item = json.loads(path.read_text("utf-8"))
             classes[item["class_id"]] = item
-        for class_id, item in classes.items():
-            if "course_name" in item:
-                classes[class_id] = {
-                    key: value for key, value in item.items() if key != "course_name"
-                }
-        return list(classes.values())
+        return [
+            {"class_id": class_id, "title": item.get("title", "")}
+            for class_id, item in classes.items()
+        ]
 
     def refresh_tree(self):
         self._load_directory(refresh=True)
@@ -314,7 +312,7 @@ class InputPlugin(Plugin):
             devices = self._catalog.get_live_devices(str(meta["live_id"]))
             urls = [str(device["url"]) for device in devices if device.get("url")]
             if urls:
-                index = int(self._settings.get("input.live_device", "0"))
+                index = int(self._settings.get("input.live_device"))
                 streams["main"] = urls[min(index, len(urls) - 1)]
                 if len(urls) > 1:
                     streams["screen"] = urls[1]
@@ -337,10 +335,6 @@ class InputPlugin(Plugin):
             meta["sources"] = [
                 item.get("1") or next(iter(item.values()), "") for item in resolved
             ]
-            if resolved:
-                streams = {"main": meta["sources"][0]}
-                if resolved[0].get("2"):
-                    streams["screen"] = resolved[0]["2"]
             stream_parts = [
                 {
                     "main": item.get("1") or next(iter(item.values()), ""),
@@ -356,8 +350,6 @@ class InputPlugin(Plugin):
                     else f"/api/input/classes/{class_id}/media?part={index}"
                 )
                 stream_parts.append({"main": main})
-            streams = stream_parts[0]
-        meta["streams"] = streams
         meta["mode"] = "live" if live else "recording"
         meta["stream_parts"] = stream_parts
         return meta
@@ -392,33 +384,39 @@ class InputPlugin(Plugin):
             for name in ("stt", "vlm")
             if self._ctx.service(name) is not None and self._ctx.service(name).enabled()
         ]
-        meta["chunks_enabled"] = bool(self._settings.get("notes.chunks_enabled", True))
-        meta["vlm_window_seconds"] = max(
-            1.0, float(self._settings.get("vlm.window_seconds", 20))
+        meta["chunks_enabled"] = self._ctx.service("notes") is not None and bool(
+            self._settings.get("notes.chunks_enabled")
         )
-        meta["stt_chunk_seconds"] = float(self._settings.get("stt.chunk_seconds", 30))
-        meta["video_fps"] = float(self._settings.get("input.video_fps", 4))
+        if "vlm" in meta["services"]:
+            meta["vlm_window_seconds"] = max(
+                1.0, float(self._settings.get("vlm.window_seconds"))
+            )
+        if "stt" in meta["services"]:
+            meta["stt_chunk_seconds"] = float(self._settings.get("stt.chunk_seconds"))
+        meta["video_fps"] = float(self._settings.get("input.video_fps"))
         record = self._ctx.scheduler.create_phase(
             class_id, "prepare", meta=meta, replace_completed=True
         )
-        phases = [record.model_dump()]
         return {
             "ok": True,
             "class_id": class_id,
             "phase": record.model_dump(),
-            "phases": phases,
         }
 
     def _live_groups(self, meta, stt, vlm):
         def ingest(ctx):
             source = FFmpegSource(
-                SourceSpec(meta["sources"][0], meta["title"]),
+                SourceSpec(meta["sources"][0]),
                 ctx,
                 audio=stt is not None,
                 video=vlm is not None,
-                audio_seconds=meta["stt_chunk_seconds"],
-                video_seconds=meta["vlm_window_seconds"],
+                audio_seconds=meta["stt_chunk_seconds"] if stt is not None else 0,
+                video_seconds=meta["vlm_window_seconds"] if vlm is not None else 0,
                 fps=meta["video_fps"],
+                max_frames=int(self._settings.get("vlm.max_frames"))
+                if vlm is not None
+                else 0,
+                fusion=vlm is not None and bool(self._settings.get("vlm.fusion")),
             )
             with self._lock:
                 self._sources.append(source)
@@ -511,28 +509,28 @@ class InputPlugin(Plugin):
             position += duration
         ctx.report_progress(len(parts), len(parts), "sources")
         meta["parts"], meta["duration"] = parts, position
-        for kind, key, default in (
-            ("download", "prepare.download_chunk_seconds", 120),
-            ("stt", "stt.chunk_seconds", 30),
-            ("vlm", "vlm.chunk_seconds", 300),
-            ("note", "notes.chunk_seconds", 600),
-        ):
-            seconds = float(self._settings.get(key, default))
+        chunks = [("download", "prepare.download_chunk_seconds")]
+        chunks.extend(
+            (name, f"{name}.chunk_seconds") for name in meta.get("services", [])
+        )
+        if meta.get("chunks_enabled"):
+            chunks.append(("note", "notes.chunk_seconds"))
+        for kind, key in chunks:
+            seconds = float(self._settings.get(key))
             if not math.isfinite(seconds) or seconds <= 0:
                 raise ValueError(f"{key} must be positive")
             meta[f"{kind}_intervals"] = intervals(position, seconds)
-        overlap = float(self._settings.get("notes.overlap_seconds", 60))
-        if not math.isfinite(overlap) or overlap < 0:
-            raise ValueError("notes.overlap_seconds must not be negative")
-        meta["note_intervals"] = [
-            {"start": start, "end": end, "context_start": max(0, start - overlap)}
-            for start, end in meta["note_intervals"]
-        ]
+        if meta.get("chunks_enabled"):
+            overlap = float(self._settings.get("notes.overlap_seconds"))
+            if not math.isfinite(overlap) or overlap < 0:
+                raise ValueError("notes.overlap_seconds must not be negative")
+            meta["note_intervals"] = [
+                {"start": start, "end": end, "context_start": max(0, start - overlap)}
+                for start, end in meta["note_intervals"]
+            ]
 
     def _download_lanes(self, estimate):
-        pools = {
-            pool["id"]: pool["limit"] for pool in self._ctx.scheduler.snapshot().pools
-        }
+        pools = {pool["id"]: pool["limit"] for pool in self._ctx.scheduler.list_pools()}
         return max(
             1,
             min(pools["download"], math.ceil(estimate / 32_000_000)),
@@ -542,7 +540,7 @@ class InputPlugin(Plugin):
         groups, downloads, recognition = [], [], []
         connections = next(
             pool["limit"]
-            for pool in self._ctx.scheduler.snapshot().pools
+            for pool in self._ctx.scheduler.list_pools()
             if pool["id"] == "download"
         )
         downloader = MediaDownloader(connections=connections)
@@ -641,17 +639,7 @@ class InputPlugin(Plugin):
                 index=index,
                 manifest_name=manifest_name,
             ):
-                phase = next(
-                    p
-                    for p in self._ctx.scheduler.snapshot().phases
-                    if p.class_id == ctx.class_id and p.phase == ctx.phase
-                )
-                lanes = next(
-                    step.quota["download"]
-                    for group in phase.groups
-                    for step in group.steps
-                    if step.id == ctx.step_id
-                )
+                lanes = ctx.quota["download"]
                 jobs = []
                 for part_index, part in enumerate(sources):
                     lo, hi = max(start, part["start"]), min(end, part["end"])
@@ -735,13 +723,15 @@ class InputPlugin(Plugin):
                 runner = (
                     service.run_stt_chunk if kind == "stt" else service.run_vlm_chunk
                 )
+                dependencies = tuple(item[0] for item in inputs)
+                audio_name = f"audio/{step_id}.pcm"
 
                 def recognition_quota(ctx, kind=kind, start=start, end=end):
                     if kind == "stt":
-                        return {"stt": 1, "ffmpeg": 1}
+                        return {"stt": 1}
                     limit = next(
                         pool["limit"]
-                        for pool in self._ctx.scheduler.snapshot().pools
+                        for pool in self._ctx.scheduler.list_pools()
                         if pool["id"] == "llm"
                     )
                     return {
@@ -750,36 +740,127 @@ class InputPlugin(Plugin):
                             limit,
                             math.ceil((end - start) / meta["vlm_window_seconds"]),
                         ),
-                        "ffmpeg": 1,
                     }
 
-                def recognize(ctx, inputs=inputs, start=start, end=end, runner=runner):
-                    parts = []
-                    for item in inputs:
-                        for part in json.loads(
-                            ctx.workspace.path(item[2]).read_text("utf-8")
-                        )["parts"]:
-                            parts.append(
-                                {**part, "path": str(ctx.workspace.path(part["path"]))}
-                            )
-                    ctx.workspace.path("media.json").write_text(
-                        json.dumps(
-                            {
-                                "parts": parts,
-                                "window_seconds": meta["vlm_window_seconds"],
-                            }
-                        ),
-                        encoding="utf-8",
+                if kind == "stt":
+                    decode_id = f"audio_{index:04d}"
+
+                    def decode_audio(
+                        ctx, inputs=inputs, start=start, end=end, name=audio_name
+                    ):
+                        from .sources import read_audio
+
+                        target = ctx.workspace.path(name)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        completed = 0.0
+                        ctx.report_progress(0, end - start, "seconds")
+                        with target.open("wb") as output:
+                            for item in inputs:
+                                parts = json.loads(
+                                    ctx.workspace.path(item[2]).read_text("utf-8")
+                                )["parts"]
+                                for part in sorted(
+                                    parts, key=lambda part: part["start"]
+                                ):
+                                    lo, hi = (
+                                        max(start, part["start"]),
+                                        min(end, part["end"]),
+                                    )
+                                    if hi <= lo or ctx.is_cancelled():
+                                        continue
+                                    for block in read_audio(
+                                        str(ctx.workspace.path(part["path"])),
+                                        part["media_start"] + lo - part["start"],
+                                        hi - lo,
+                                        ctx=ctx,
+                                    ):
+                                        output.write(block)
+                                        completed += len(block) / 32000
+                                        ctx.report_progress(
+                                            completed, end - start, "seconds"
+                                        )
+
+                    groups.append(
+                        StepGroupSpec(
+                            decode_id,
+                            (
+                                StepSpec(
+                                    decode_id,
+                                    decode_audio,
+                                    reads=reads,
+                                    writes=(audio_name,),
+                                    quota_fn=lambda ctx: {"ffmpeg": 1},
+                                    meta={"start": start, "end": end},
+                                ),
+                            ),
+                            depends_on=dependencies,
+                        )
                     )
-                    runner(ctx, start, end)
+                    reads = (FileSpec(phase="prepare", path=audio_name),)
+                    dependencies = (decode_id,)
+
+                    def recognize(ctx, start=start, end=end, runner=runner):
+                        runner(ctx, start, end)
+                else:
+                    decode_id = f"video_{index:04d}"
+                    image_dir = f"vlm/{step_id}"
+                    manifest_name = f"video/{step_id}.json"
+
+                    def prepare_video(
+                        ctx,
+                        inputs=inputs,
+                        start=start,
+                        end=end,
+                        prepare=service.prepare_vlm_chunk,
+                    ):
+                        parts = []
+                        for item in inputs:
+                            for part in json.loads(
+                                ctx.workspace.path(item[2]).read_text("utf-8")
+                            )["parts"]:
+                                parts.append(
+                                    {
+                                        **part,
+                                        "path": str(ctx.workspace.path(part["path"])),
+                                    }
+                                )
+                        ctx.workspace.path("media.json").write_text(
+                            json.dumps(
+                                {
+                                    "parts": parts,
+                                    "window_seconds": meta["vlm_window_seconds"],
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        prepare(ctx, start, end)
+
+                    groups.append(
+                        StepGroupSpec(
+                            decode_id,
+                            (
+                                StepSpec(
+                                    decode_id,
+                                    prepare_video,
+                                    reads=reads,
+                                    writes=(manifest_name, image_dir),
+                                    quota_fn=lambda ctx: {"ffmpeg": 1},
+                                    meta={"start": start, "end": end},
+                                ),
+                            ),
+                            depends_on=dependencies,
+                        )
+                    )
+                    reads = tuple(
+                        FileSpec(phase="prepare", path=name)
+                        for name in (manifest_name, image_dir)
+                    )
+                    dependencies = (decode_id,)
+
+                    def recognize(ctx, start=start, end=end, runner=runner):
+                        runner(ctx, start, end)
 
                 writes = (f"{kind}/{step_id}.jsonl",)
-                if kind == "vlm":
-                    window = meta["vlm_window_seconds"]
-                    writes += tuple(
-                        f"vlm/{step_id}/{i:04d}.jpg"
-                        for i in range(math.ceil((end - start) / window))
-                    )
                 groups.append(
                     StepGroupSpec(
                         step_id,
@@ -793,7 +874,7 @@ class InputPlugin(Plugin):
                                 meta={"start": start, "end": end},
                             ),
                         ),
-                        depends_on=tuple(item[0] for item in inputs),
+                        depends_on=dependencies,
                     )
                 )
                 recognition.append((step_id, (start, end), writes[0]))

@@ -45,7 +45,6 @@ export interface SettingsSectionRegistration {
   id: string;
   title: string;
   component: Component;
-  order?: number;
 }
 
 export interface FrontendPluginContext {
@@ -104,5 +103,4 @@ export async function mountEnabledPlugins(enabledIds: readonly string[]): Promis
     module.default.setup(context);
   }
   tabs.sort((left, right) => (left.order ?? 0) - (right.order ?? 0));
-  settingsSections.sort((left, right) => (left.order ?? 0) - (right.order ?? 0));
 }

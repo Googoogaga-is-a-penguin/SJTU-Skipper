@@ -8,17 +8,11 @@ from core.scheduler import FileSpec, TaskState
 from core.settings_spec import SettingType
 
 
-class ApiModel(BaseModel):
+class APIModel(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
-class CommandItem(ApiModel):
-    id: str
-    title: str = ""
-    description: str = ""
-
-
-class PoolInfo(ApiModel):
+class PoolInfo(APIModel):
     id: str
     title: str = ""
     default_limit: int = 1
@@ -26,23 +20,21 @@ class PoolInfo(ApiModel):
     used: int = 0
 
 
-class PhaseKey(ApiModel):
+class PhaseKey(APIModel):
     class_id: str
     phase: str
 
 
-class ClassSummary(ApiModel):
+class ClassSummary(APIModel):
     class_id: str = ""
     title: str = ""
-    state: str = ""
-    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class PoolStatus(PoolInfo):
     pass
 
 
-class StepDetail(ApiModel):
+class StepDetail(APIModel):
     id: str
     state: TaskState = TaskState.PENDING
     error: str | None = None
@@ -52,14 +44,14 @@ class StepDetail(ApiModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
-class StepGroupDetail(ApiModel):
+class StepGroupDetail(APIModel):
     id: str
     state: TaskState = TaskState.PENDING
     depends_on: list[str] = Field(default_factory=list)
     steps: list[StepDetail] = Field(default_factory=list)
 
 
-class PhaseDetail(ApiModel):
+class PhaseDetail(APIModel):
     class_id: str
     phase: str
     state: TaskState = TaskState.PENDING
@@ -68,31 +60,28 @@ class PhaseDetail(ApiModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
-class SchedulerState(ApiModel):
+class SchedulerState(APIModel):
     pools: list[PoolInfo] = Field(default_factory=list)
     phase_order: list[PhaseKey] = Field(default_factory=list)
     phases: list[PhaseDetail] = Field(default_factory=list)
 
 
-class BootstrapResponse(ApiModel):
+class BootstrapResponse(APIModel):
     plugins: list[str] = Field(default_factory=list)
-    commands: list[CommandItem] = Field(default_factory=list)
-    pools: list[PoolInfo] = Field(default_factory=list)
     classes: list[ClassSummary] = Field(default_factory=list)
     scheduler: SchedulerState = Field(default_factory=SchedulerState)
-    settings: dict[str, Any] = Field(default_factory=dict)
 
 
-class ReorderPhasesRequest(ApiModel):
+class ReorderPhasesRequest(APIModel):
     order: list[PhaseKey]
 
 
-class CourseAction(ApiModel):
+class CourseAction(APIModel):
     action: Literal["input.open_class"]
     value: ClassSource
 
 
-class ClassSource(ApiModel):
+class ClassSource(APIModel):
     id: str
     kind: Literal["live", "recording"]
     course: str
@@ -102,7 +91,7 @@ class ClassSource(ApiModel):
     live_id: str | None = None
 
 
-class CourseClassNode(ApiModel):
+class CourseClassNode(APIModel):
     id: str
     label: str
     subtitle: str = ""
@@ -110,7 +99,7 @@ class CourseClassNode(ApiModel):
     live: bool = False
 
 
-class CourseNode(ApiModel):
+class CourseNode(APIModel):
     id: str
     course_id: str
     loaded: bool = False
@@ -118,32 +107,31 @@ class CourseNode(ApiModel):
     children: list[CourseClassNode] = Field(default_factory=list)
 
 
-class CourseTreeResponse(ApiModel):
+class CourseTreeResponse(APIModel):
     classes: list[ClassSummary] = Field(default_factory=list)
     tree: list[CourseNode] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 
 
-class StartClassRequest(ApiModel):
+class StartClassRequest(APIModel):
     auto_note: bool = True
 
 
-class ManualSourceRequest(ApiModel):
+class ManualSourceRequest(APIModel):
     title: str
     source: str
     kind: Literal["live", "recording"] = "recording"
     auto_note: bool = True
 
 
-class DocumentVideoRange(ApiModel):
+class DocumentVideoRange(APIModel):
     video_number: int
     start: float
     end: float
 
 
-class DocEntry(ApiModel):
+class DocEntry(APIModel):
     key: str
-    label: str
     title: str
     path: str
     phase: str
@@ -154,27 +142,19 @@ class DocEntry(ApiModel):
     video_ranges: list[DocumentVideoRange] = Field(default_factory=list)
 
 
-class ClassDocumentsResponse(ApiModel):
+class ClassDocumentsResponse(APIModel):
     published: list[DocEntry] = Field(default_factory=list)
     chunks: list[DocEntry] = Field(default_factory=list)
     drafts: list[DocEntry] = Field(default_factory=list)
 
 
-class TocItem(ApiModel):
-    id: str
-    title: str
-    level: int
-
-
-class DocumentContentResponse(ApiModel):
-    content: str = ""
+class DocumentContentResponse(APIModel):
     markdown: str = ""
-    toc: list[TocItem] = Field(default_factory=list)
-    qa_items: list[QaItem] = Field(default_factory=list)
+    qa_items: list[QAItem] = Field(default_factory=list)
     readonly: bool = False
 
 
-class QaItem(ApiModel):
+class QAItem(APIModel):
     id: str
     parent_qa_id: str | None = None
     target_path: str = ""
@@ -188,11 +168,11 @@ class QaItem(ApiModel):
     collapsed: bool = False
 
 
-class NoteGenerateRequest(ApiModel):
+class NoteGenerateRequest(APIModel):
     instruction: str | None = None
 
 
-class AskRequest(ApiModel):
+class AskRequest(APIModel):
     question: str
     parent_qa_id: str | None = None
     target_path: str = ""
@@ -202,11 +182,11 @@ class AskRequest(ApiModel):
     intensity: Literal["instant", "research"] = "instant"
 
 
-class CollapseRequest(ApiModel):
+class CollapseRequest(APIModel):
     collapsed: bool
 
 
-class TranscriptSegment(ApiModel):
+class TranscriptSegment(APIModel):
     start: float
     end: float
     text: str
@@ -216,29 +196,29 @@ class BoardEntry(TranscriptSegment):
     image_path: str | None = None
 
 
-class SttFeedResponse(ApiModel):
+class STTFeedResponse(APIModel):
     class_id: str
     entries: list[TranscriptSegment] = Field(default_factory=list)
     items: list[TranscriptSegment] = Field(default_factory=list)
 
 
-class VlmFeedResponse(ApiModel):
+class VLMFeedResponse(APIModel):
     class_id: str
     entries: list[BoardEntry] = Field(default_factory=list)
     items: list[BoardEntry] = Field(default_factory=list)
 
 
-class SettingOption(ApiModel):
+class SettingOption(APIModel):
     value: Any
     label: str
 
 
-class SettingVisibility(ApiModel):
+class SettingVisibility(APIModel):
     key: str
     values: list[Any]
 
 
-class SettingItem(ApiModel):
+class SettingItem(APIModel):
     key: str
     label: str
     type: SettingType
@@ -255,21 +235,21 @@ class SettingItem(ApiModel):
     visible_when: SettingVisibility | None = None
 
 
-class SettingsGroup(ApiModel):
+class SettingsGroup(APIModel):
     name: str
     items: list[SettingItem] = Field(default_factory=list)
 
 
-class SettingsResponse(ApiModel):
+class SettingsResponse(APIModel):
     groups: list[SettingsGroup] = Field(default_factory=list)
     values: dict[str, Any] = Field(default_factory=dict)
 
 
-class SettingsUpdateRequest(ApiModel):
+class SettingsUpdateRequest(APIModel):
     values: dict[str, Any] = Field(default_factory=dict)
 
 
-class ModelDef(ApiModel):
+class ModelDef(APIModel):
     id: str = Field(min_length=1)
     name: str | None = None
     api: str | None = None
@@ -285,7 +265,7 @@ class ModelDef(ApiModel):
     thinking: dict[str, Any] | None = None
 
 
-class LlmProvider(ApiModel):
+class LLMProvider(APIModel):
     id: str
     api: str
     auth: Literal["apiKey", "oauth", "none"]
@@ -295,43 +275,43 @@ class LlmProvider(ApiModel):
     models: list[ModelDef]
 
 
-class LlmRoleDefinition(ApiModel):
+class LLMRoleDefinition(APIModel):
     id: str
     title: str
     input: list[Literal["text", "image"]]
 
 
-class LlmResolvedRole(ApiModel):
+class LLMResolvedRole(APIModel):
     provider: str
     model: str
     thinkingLevel: str | None = None
 
 
-class LlmRoleError(ApiModel):
+class LLMRoleError(APIModel):
     selector: str
     error: str
 
 
-class LlmLoginState(ApiModel):
+class LLMLoginState(APIModel):
     provider: str
     uri: str
     code: str
     valid_for: float
 
 
-class LlmCatalogResponse(ApiModel):
-    providers: list[LlmProvider] = Field(default_factory=list)
-    role_definitions: list[LlmRoleDefinition] = Field(default_factory=list)
+class LLMCatalogResponse(APIModel):
+    providers: list[LLMProvider] = Field(default_factory=list)
+    role_definitions: list[LLMRoleDefinition] = Field(default_factory=list)
     definitions: dict[str, Any] = Field(default_factory=dict)
     definition_schema: dict[str, Any] = Field(default_factory=dict)
     selectors: dict[str, str] = Field(default_factory=dict)
-    roles: dict[str, LlmResolvedRole] = Field(default_factory=dict)
-    role_errors: dict[str, LlmRoleError] = Field(default_factory=dict)
-    login: LlmLoginState | None = None
+    roles: dict[str, LLMResolvedRole] = Field(default_factory=dict)
+    role_errors: dict[str, LLMRoleError] = Field(default_factory=dict)
+    login: LLMLoginState | None = None
     login_status: str = ""
 
 
-class ProviderSaveRequest(ApiModel):
+class ProviderSaveRequest(APIModel):
     id: str = Field(min_length=1)
     base_url: str | None = None
     baseUrl: str | None = None
@@ -343,60 +323,60 @@ class ProviderSaveRequest(ApiModel):
     modelOverrides: dict[str, dict[str, Any]] | None = None
 
 
-class LlmConfigurationRequest(ApiModel):
+class LLMConfigurationRequest(APIModel):
     models: dict[str, Any]
     roles: dict[str, Any]
 
 
-class LlmProviderRequest(ApiModel):
+class LLMProviderRequest(APIModel):
     provider: str = Field(min_length=1)
 
 
-class LlmLoginRequest(LlmProviderRequest):
+class LLMLoginRequest(LLMProviderRequest):
     force: bool = False
 
 
-class LlmModelsRequest(LlmProviderRequest):
+class LLMModelsRequest(LLMProviderRequest):
     models: list[ModelDef]
 
 
-class LlmRoleRequest(ApiModel):
+class LLMRoleRequest(APIModel):
     role: str = Field(min_length=1)
     selector: str = Field(min_length=1)
 
 
-class LlmCredentialsRequest(LlmProviderRequest):
+class LLMCredentialsRequest(LLMProviderRequest):
     api_key: str = Field(min_length=1)
 
 
-class LlmDiscoverResponse(ApiModel):
+class LLMDiscoverResponse(APIModel):
     base_url: str
     models: list[ModelDef]
 
 
-class LlmLoginResponse(ApiModel):
+class LLMLoginResponse(APIModel):
     ok: bool
     message: str = ""
-    login: LlmLoginState | None = None
+    login: LLMLoginState | None = None
     login_status: str = ""
 
 
-class LearningUpsertRequest(ApiModel):
+class LearningUpsertRequest(APIModel):
     topic: str
     level: str = ""
     evidence: str = ""
 
 
-class PreferenceCreateRequest(ApiModel):
+class PreferenceCreateRequest(APIModel):
     scope: Literal["ask", "notes"]
     text: str
 
 
-class PreferenceResolveRequest(ApiModel):
+class PreferenceResolveRequest(APIModel):
     accept: bool
 
 
-class ExecutionBlock(ApiModel):
+class ExecutionBlock(APIModel):
     id: str
     kind: str
     status: str
@@ -407,7 +387,7 @@ class ExecutionBlock(ApiModel):
     seconds: float | None = None
 
 
-class ExecutionAgent(ApiModel):
+class ExecutionAgent(APIModel):
     id: str
     name: str
     role: str
@@ -415,7 +395,7 @@ class ExecutionAgent(ApiModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
 
 
-class AgentLogResponse(ApiModel):
+class AgentLogResponse(APIModel):
     step_id: str
     state: str
     agent_session_id: str | None
@@ -423,13 +403,14 @@ class AgentLogResponse(ApiModel):
     agents: dict[str, ExecutionAgent] = Field(default_factory=dict)
 
 
-class AgentMessageRequest(ApiModel):
+class AgentMessageRequest(APIModel):
     message: str
 
 
-class WsEvent(ApiModel):
+class WSEvent(APIModel):
     type: Literal[
         "scheduler.updated",
+        "scheduler.progress",
         "agent.log.updated",
         "reader.updated",
         "stt.updated",

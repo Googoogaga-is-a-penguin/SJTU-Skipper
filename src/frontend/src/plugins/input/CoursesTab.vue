@@ -127,8 +127,6 @@ function select(node: CourseClassNode): void {
 }
 function processingLabel(id: string): string {
   const phases = appStore.state.schedulerState.phases.filter((phase) => phase.class_id === id);
-  if (phases.some((phase) => phase.groups.some((group) => group.steps.some((step) => step.error))))
-    return "处理失败";
   if (phases.some((phase) => phase.state === "running")) return "进行中";
   if (phases.some((phase) => phase.state === "pending")) return "未开始";
   return phases.length ? "已完成" : "";

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ from core.scheduler import (
     StepContext,
 )
 from core.scheduler.models import CancellationEvent
-from plugins.input.plugin import InputPlugin
+from plugins.input.plugin import _INPUT_SETTINGS, InputPlugin
 from tests.support import FakeSettings
 
 
@@ -22,7 +23,9 @@ def make_plugin(tmp_path):
     plugin = InputPlugin()
     plugin._lock = threading.RLock()
     plugin._closed = False
-    plugin._settings = FakeSettings({"prepare.download_chunk_seconds": 5})
+    plugin._settings = FakeSettings(
+        {"prepare.download_chunk_seconds": 5}, specs=_INPUT_SETTINGS
+    )
     scheduler = SchedulerEngine(tmp_path)
     scheduler.register_pool("input", "download", "Download", default_limit=2)
     scheduler.register_pool("input", "ffmpeg", "Media", default_limit=2)
@@ -297,6 +300,160 @@ def test_lossless_chunks_keep_audio_and_video_boundaries(tmp_path, lanes):
                 assert [frame.timestamp for frame in actual] == [
                     frame.timestamp for frame in expected
                 ]
-                assert [frame.data for frame in actual] == [
-                    frame.data for frame in expected
-                ]
+                for frame, reference in zip(actual, expected):
+                    assert (frame.data == reference.data).all()
+
+
+def test_audio_decoding_continues_while_stt_is_busy(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path)
+    engine = plugin._ctx.scheduler
+    engine.set_pool_limit("ffmpeg", 1)
+    engine.register_pool("stt", "stt", "STT", default_limit=1)
+    decoded, finished = threading.Event(), threading.Event()
+    observed, requests = [], []
+    engine._on_state_change = lambda state: (
+        decoded.set()
+        if state.phases
+        and all(
+            group.state == "completed"
+            for group in state.phases[0].groups
+            if group.id.startswith("audio_")
+        )
+        and all(pool["used"] == 0 for pool in state.pools if pool["id"] == "ffmpeg")
+        else None,
+        finished.set()
+        if state.phases and state.phases[0].state == "completed"
+        else None,
+    )
+
+    def run_process(ctx, command):
+        Path(command[-1]).write_bytes(b"compressed")
+
+    def read_audio(path, start, duration, *, ctx):
+        requests.append((start, duration))
+        yield b"\x01\x00" * round(duration * 16000)
+
+    def transcribe(ctx, start, end):
+        assert decoded.wait(2)
+        pools = {pool["id"]: pool for pool in engine.snapshot().pools}
+        assert pools["ffmpeg"]["used"] == 0
+        assert pools["stt"]["used"] == 1
+        observed.append(ctx.workspace.path(f"audio/{ctx.step_id}.pcm").read_bytes())
+
+    monkeypatch.setattr(
+        "core.scheduler.models.ProgressContext.run_process", run_process
+    )
+    monkeypatch.setattr("plugins.input.sources.read_audio", read_audio)
+    meta = recording_meta()
+    meta["parts"][0]["url"] = str(tmp_path / "source.mp4")
+    meta.update(services=["stt"], stt_intervals=[(1, 6), (6, 9)])
+    groups = plugin._recording_groups(
+        meta, SimpleNamespace(run_stt_chunk=transcribe), None
+    )
+    engine.create_phase("class", "prepare", groups)
+    engine.start()
+    try:
+        assert finished.wait(2)
+        phase = engine.snapshot().phases[0]
+        assert not phase.meta.get("cancelled"), [
+            (step.id, step.error)
+            for group in phase.groups
+            for step in group.steps
+            if step.error
+        ]
+        assert observed == [b"\x01\x00" * 80000, b"\x01\x00" * 48000]
+        assert sorted(requests) == [(1, 4), (5, 1), (6, 3)]
+    finally:
+        engine.stop()
+
+
+def test_video_preparation_continues_while_model_is_busy(tmp_path, monkeypatch):
+    import numpy as np
+
+    from plugins.vlm.plugin import VideoFrame, VLMPlugin
+    from tests.support import FakeLLM, plugin_context
+
+    plugin = make_plugin(tmp_path)
+    engine = plugin._ctx.scheduler
+    engine.set_pool_limit("ffmpeg", 1)
+    engine.register_pool("llm", "llm", "LLM", default_limit=1)
+    prepared, finished = threading.Event(), threading.Event()
+    engine._on_state_change = lambda state: (
+        prepared.set()
+        if state.phases
+        and all(
+            group.state == "completed"
+            for group in state.phases[0].groups
+            if group.id.startswith("video_")
+        )
+        and all(pool["used"] == 0 for pool in state.pools if pool["id"] == "ffmpeg")
+        else None,
+        finished.set()
+        if state.phases and state.phases[0].state == "completed"
+        else None,
+    )
+    image = np.zeros((12, 16), dtype=np.uint8)
+    decoded, calls = [], []
+
+    def read_video(path, start, duration, *, offset, fps, ctx):
+        decoded.append((start, duration, offset))
+        for second in range(int(duration)):
+            yield VideoFrame(image, offset + second)
+
+    def recognize(params):
+        assert prepared.wait(2)
+        pools = {pool["id"]: pool for pool in engine.snapshot().pools}
+        assert pools["ffmpeg"]["used"] == 0
+        assert pools["llm"]["used"] == 1
+        calls.append(params)
+        return {"content": "", "finish_reason": "stop"}
+
+    vlm = VLMPlugin()
+    context = plugin_context(
+        tmp_path,
+        "vlm",
+        services={
+            "settings": FakeSettings({"vlm.fusion": False}),
+            "llm": FakeLLM([recognize] * 5),
+        },
+    )
+    context.scheduler = engine
+    vlm.setup(context)
+
+    def run_process(ctx, command):
+        Path(command[-1]).write_bytes(b"compressed")
+
+    monkeypatch.setattr(
+        "core.scheduler.models.ProgressContext.run_process", run_process
+    )
+    monkeypatch.setattr("plugins.input.sources.read_video", read_video)
+    meta = recording_meta()
+    meta["parts"][0]["url"] = str(tmp_path / "source.mp4")
+    meta.update(services=["vlm"], vlm_intervals=[(0, 6), (6, 9)], vlm_window_seconds=2)
+    service = SimpleNamespace(
+        prepare_vlm_chunk=vlm.prepare_vlm_chunk,
+        run_vlm_chunk=vlm.run_vlm_chunk,
+        merge_records=vlm.merge_records,
+    )
+    engine.create_phase(
+        "class", "prepare", plugin._recording_groups(meta, None, service)
+    )
+    engine.start()
+    try:
+        assert finished.wait(3)
+        phase = engine.snapshot().phases[0]
+        assert not phase.meta.get("cancelled"), [
+            (step.id, step.error)
+            for group in phase.groups
+            for step in group.steps
+            if step.error
+        ]
+        assert len(calls) == 5
+        assert sorted(decoded) == [(0, 5, 0), (5, 1, 5), (6, 3, 6)]
+        root = PhaseWorkspace(tmp_path, "class", "prepare")
+        assert np.load(
+            root.resolve("vlm/vlm_0000/0000.npy"), allow_pickle=False
+        ).shape == (12, 9)
+    finally:
+        engine.stop()
+        vlm.teardown()

@@ -7,11 +7,11 @@ from typing import Any, TypeVar
 T = TypeVar("T")
 
 
-class _EofType:
+class _EOFType:
     pass
 
 
-EOF = _EofType()
+EOF = _EOFType()
 
 
 class BoundedChannel[T]:
@@ -35,7 +35,7 @@ class BoundedChannel[T]:
             self._condition.notify_all()
             return True
 
-    def get(self, cancel_event: threading.Event | None = None) -> T | _EofType:
+    def get(self, cancel_event: threading.Event | None = None) -> T | _EOFType:
         with self._condition:
             while not self._items and not self._closed:
                 if cancel_event is not None and cancel_event.is_set():

@@ -18,12 +18,6 @@ export type SettingType =
   | "json"
   | "action";
 
-export interface CommandItem {
-  id: string;
-  title: string;
-  description: string;
-}
-
 export interface PoolInfo {
   id: string;
   title: string;
@@ -44,6 +38,11 @@ export interface ProgressValue {
   total?: number | null;
   unit?: string;
 }
+export type SchedulerProgress = PhaseKey & { progress: ProgressValue } & (
+    | { target: "step"; group_id: string; step_id: string }
+    | { target: "phase"; name: string }
+    | { target: "initialization" }
+  );
 export interface StepMetadata {
   start?: number;
   end?: number | null;
@@ -57,14 +56,12 @@ export interface PhaseMetadata {
   mode?: "live" | "recording";
   cancelled?: boolean;
   initialization?: { state: TaskState; stage?: string; progress?: ProgressValue; error?: string };
-  progress?: { download?: ProgressValue };
+  progress?: Record<string, ProgressValue>;
 }
 
 export interface ClassSummary {
   class_id: string;
   title: string;
-  state: string;
-  meta: PhaseMetadata;
 }
 
 export interface StepDetail {
@@ -101,11 +98,8 @@ export interface SchedulerState {
 
 export interface BootstrapResponse {
   plugins: string[];
-  commands: CommandItem[];
-  pools: PoolInfo[];
   classes: ClassSummary[];
   scheduler: SchedulerState;
-  settings: Record<string, JsonValue>;
 }
 
 export interface ReorderPhasesRequest {
@@ -166,7 +160,6 @@ export interface DocumentVideoRange {
 
 export interface DocEntry {
   key: string;
-  label: string;
   title: string;
   path: string;
   phase: string;
@@ -176,11 +169,6 @@ export interface DocEntry {
   end: number | null;
   video_ranges: DocumentVideoRange[];
 }
-export interface TocItem {
-  id: string;
-  title: string;
-  level: number;
-}
 export interface ClassDocumentsResponse {
   published: DocEntry[];
   chunks: DocEntry[];
@@ -188,9 +176,7 @@ export interface ClassDocumentsResponse {
 }
 
 export interface DocumentContentResponse {
-  content: string;
   markdown: string;
-  toc: TocItem[];
   qa_items: QaItem[];
   readonly: boolean;
 }
@@ -458,6 +444,7 @@ export interface AgentMessageRequest {
 
 export type WsEventType =
   | "scheduler.updated"
+  | "scheduler.progress"
   | "agent.log.updated"
   | "reader.updated"
   | "stt.updated"
@@ -472,5 +459,9 @@ interface ViewEventPayload {
 }
 export type WsEvent =
   | { type: "scheduler.updated"; payload: SchedulerState & ViewEventPayload }
+  | { type: "scheduler.progress"; payload: SchedulerProgress & ViewEventPayload }
   | { type: "toast"; payload: ViewEventPayload & { message: string; level?: "info" | "error" } }
-  | { type: Exclude<WsEventType, "scheduler.updated" | "toast">; payload: ViewEventPayload };
+  | {
+      type: Exclude<WsEventType, "scheduler.updated" | "scheduler.progress" | "toast">;
+      payload: ViewEventPayload;
+    };

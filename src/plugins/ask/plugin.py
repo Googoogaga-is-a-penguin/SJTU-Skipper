@@ -9,7 +9,7 @@ from typing import Any
 
 from core.agent_types import AgentProfile, AgentToolName
 from core.file_access import path_lock
-from core.note_document import AskIntensity, QaStatus
+from core.note_document import AskIntensity, QAStatus
 from core.plugin import Plugin, PluginContext
 from core.scheduler import (
     PhaseWorkspace,
@@ -73,7 +73,7 @@ class AskPlugin(Plugin):
             path = self._qa_path(phase["class_id"])
             with path_lock(path):
                 pending = any(
-                    item["status"] == QaStatus.PENDING for item in self._read(path)
+                    item["status"] == QAStatus.PENDING for item in self._read(path)
                 )
             if pending:
                 self._schedule(phase["class_id"])
@@ -146,19 +146,19 @@ class AskPlugin(Plugin):
             "target_path": target,
             "anchor_quote": str(payload.get("anchor_quote") or ""),
             "before": str(payload.get("before") or "")[
-                -max(0, int(self._settings.get("ask.before_chars", 2000))) :
+                -max(0, int(self._settings.get("ask.before_chars"))) :
             ]
-            if int(self._settings.get("ask.before_chars", 2000)) > 0
+            if int(self._settings.get("ask.before_chars")) > 0
             else "",
             "after": str(payload.get("after") or "")[
-                : max(0, int(self._settings.get("ask.after_chars", 2000)))
+                : max(0, int(self._settings.get("ask.after_chars")))
             ],
             "question": question,
             "answer": "",
             "intensity": str(
                 AskIntensity(payload.get("intensity") or AskIntensity.INSTANT)
             ),
-            "status": QaStatus.PENDING,
+            "status": QAStatus.PENDING,
             "collapsed": False,
         }
         with path_lock(path):
@@ -173,7 +173,7 @@ class AskPlugin(Plugin):
             self._write(path, items)
         self._schedule(class_id)
         self.ctx.events.emit("reader.updated", class_id=class_id)
-        return {"ok": True, "data": item, "qa_id": item["id"]}
+        return {"ok": True, "data": item}
 
     def _schedule(self, class_id: str) -> None:
         from core.scheduler import TaskState
@@ -194,7 +194,7 @@ class AskPlugin(Plugin):
                 pending = [
                     item
                     for item in self._read(path)
-                    if item["status"] == QaStatus.PENDING
+                    if item["status"] == QAStatus.PENDING
                 ]
             if not pending:
                 return
@@ -237,7 +237,7 @@ class AskPlugin(Plugin):
         path = self._qa_path(class_id)
         with path_lock(path):
             pending = [
-                item for item in self._read(path) if item["status"] == QaStatus.PENDING
+                item for item in self._read(path) if item["status"] == QAStatus.PENDING
             ]
         ids = {item["id"] for item in pending}
         return tuple(
@@ -267,7 +267,7 @@ class AskPlugin(Plugin):
                         q
                         for q in items
                         if f"ask_{q['id']}" == ctx.step_id
-                        and q["status"] == QaStatus.PENDING
+                        and q["status"] == QAStatus.PENDING
                     ),
                     None,
                 )
@@ -299,19 +299,15 @@ class AskPlugin(Plugin):
                         q
                         for q in items
                         if q["target_path"] == item["target_path"]
-                        and q["status"] == QaStatus.DONE
+                        and q["status"] == QAStatus.DONE
                     ]
                 )
                 history = "\n".join(
                     f"Q: {q['question']}\nA: {q['answer']}" for q in history_items
                 )
-                history_limit = max(
-                    0, int(self._settings.get("ask.history_chars", 1000))
-                )
+                history_limit = max(0, int(self._settings.get("ask.history_chars")))
                 history = history[-history_limit:] if history_limit else ""
-                selection_limit = max(
-                    0, int(self._settings.get("ask.selection_chars", 800))
-                )
+                selection_limit = max(0, int(self._settings.get("ask.selection_chars")))
                 selection = item["anchor_quote"][:selection_limit]
                 prompt = (
                     f"Document: {item['target_path']}\n\n"
@@ -358,15 +354,7 @@ class AskPlugin(Plugin):
                     role="ask_research" if research else "ask_instant",
                     system_prompt=str(
                         self._settings.get(
-                            "ask.research_prompt" if research else "ask.instant_prompt",
-                            RESEARCH_SYSTEM_PROMPT
-                            if research
-                            else INSTANT_SYSTEM_PROMPT,
-                        )
-                        or (
-                            RESEARCH_SYSTEM_PROMPT
-                            if research
-                            else INSTANT_SYSTEM_PROMPT
+                            "ask.research_prompt" if research else "ask.instant_prompt"
                         )
                     ),
                     tools=[AgentToolName.READ, AgentToolName.GREP, AgentToolName.GLOB]
@@ -402,7 +390,7 @@ class AskPlugin(Plugin):
                             ctx.class_id,
                             item["id"],
                             answer=result.final_message.strip(),
-                            status=QaStatus.DONE,
+                            status=QAStatus.DONE,
                             collapsed=True,
                         )
             except Exception as exc:
@@ -414,7 +402,7 @@ class AskPlugin(Plugin):
                                 ctx.class_id,
                                 item["id"],
                                 answer=str(exc),
-                                status=QaStatus.ERROR,
+                                status=QAStatus.ERROR,
                             )
             finally:
                 if session is not None:

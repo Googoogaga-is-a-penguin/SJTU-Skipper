@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from agent_runtime.client import RuntimeClient
-from core.agent_types import IpcMethod
+from core.agent_types import IPCMethod
 from plugins.settings.store import SettingsStore
 
 TRANSPORT_SCRIPT = """
@@ -68,7 +68,7 @@ def call_callback(client):
 
     def call():
         try:
-            result.put(client.call(IpcMethod.INFO, callback=True))
+            result.put(client.call(IPCMethod.INFO, callback=True))
         except Exception as exc:
             result.put(exc)
 
@@ -83,7 +83,7 @@ def test_callback_can_call_runtime(client):
     def callback(request):
         assert threading.current_thread() is not client._reader
         requests.append(request)
-        return client.call(IpcMethod.INFO)
+        return client.call(IPCMethod.INFO)
 
     client.set_callback_handler(callback)
     thread, result = call_callback(client)
@@ -119,7 +119,7 @@ def test_callback_errors_preserve_reader(client, handler):
     assert isinstance(error, RuntimeError)
     thread.join(3)
     assert not thread.is_alive()
-    assert client.call(IpcMethod.INFO) == {"nested": True}
+    assert client.call(IPCMethod.INFO) == {"nested": True}
 
 
 def test_close_unblocks_pending_callback(client):

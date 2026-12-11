@@ -90,7 +90,6 @@ def test_build_tree_course_and_class_nodes() -> None:
     maths = nodes[0]
     assert len(maths["children"]) == 1
     child = maths["children"][0]
-    assert not child.get("badge")
     value = child["action"]["value"]
     assert value["kind"] is SourceKind.RECORDING
     assert value["videos"] == ["a", "b"]
@@ -116,7 +115,6 @@ def test_build_tree_live_session() -> None:
     maths = nodes[0]
     assert maths["live"] is True
     live_child = next(child for child in maths["children"] if child.get("live"))
-    assert live_child["badge"] == LiveState.LIVE
     assert live_child["action"]["value"]["kind"] is SourceKind.LIVE
     assert live_child["action"]["value"]["live_id"] == "L1"
     assert live_child["action"]["value"]["class_begin"] == "2026-11-05 08:00:00"

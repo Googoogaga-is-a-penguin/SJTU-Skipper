@@ -19,10 +19,10 @@ from collections.abc import Callable
 from typing import Any
 
 from .client import STTClient
-from .errors import SttError
+from .errors import STTError
 from .google_cloud import GoogleProvider
 
-Settings = Callable[[str, Any], Any]
+Settings = Callable[[str], Any]
 
 PROVIDERS: tuple[type, ...] = (STTClient, GoogleProvider)
 
@@ -39,27 +39,27 @@ def provider_class(name: str) -> type:
     for provider in PROVIDERS:
         if provider.name == name:
             return provider
-    raise SttError(f"Unknown STT provider {name!r}.")
+    raise STTError(f"Unknown STT provider {name!r}.")
 
 
 def provider_label(name: str) -> str:
     try:
         return str(provider_class(name).label)
-    except SttError:
+    except STTError:
         return name
 
 
 def supports_stream(name: str) -> bool:
     try:
         return bool(provider_class(name).supports_stream)
-    except SttError:
+    except STTError:
         return False
 
 
 def configured(name: str, get: Settings) -> bool:
     try:
         return bool(provider_class(name).configured(get))
-    except SttError:
+    except STTError:
         return False
 
 
@@ -68,7 +68,7 @@ def describe(name: str, get: Settings) -> dict[str, Any]:
 
     try:
         return dict(provider_class(name).describe(get))
-    except SttError:
+    except STTError:
         return {}
 
 

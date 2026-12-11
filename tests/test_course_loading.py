@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +13,9 @@ from core.runtime import build_runtime
 from integrations.sjtu_canvas import InputError, SJTUCatalog
 from plugins.input import InputPlugin
 from plugins.input.catalog import Catalog
+from plugins.input.plugin import _INPUT_SETTINGS
 from plugins.settings import SettingsPlugin
+from tests.support import FakeSettings
 from ui.server import create_app
 
 
@@ -257,6 +259,9 @@ def test_class_navigation_after_restart(course_api, tmp_path, monkeypatch):
         saved.write_text(json.dumps(stored))
         assert "course_name" not in client.get(f"/api/input/classes/{class_id}").json()
         assert response.json()["sources"] == ["https://media.invalid/video-42"]
+        assert response.json()["stream_parts"] == [
+            {"main": "https://media.invalid/video-42"}
+        ]
         assert api.calls == [("courses",), ("recordings", "42"), ("lives",)]
         assert client.get(f"/api/input/classes/{class_id}").status_code == 200
         assert api.calls == [("courses",), ("recordings", "42"), ("lives",)]
@@ -391,3 +396,31 @@ def test_start_publishes_before_blocked_media_work(
             assert phase["groups"] == []
         finally:
             release.set()
+
+
+@pytest.mark.parametrize("kind", ["live", "recording", "local", "empty"])
+def test_media_parts_preserve_each_view(tmp_path, kind):
+    plugin = InputPlugin()
+    plugin._settings = FakeSettings(specs=_INPUT_SETTINGS)
+    plugin._catalog = SimpleNamespace(
+        get_live_devices=lambda live_id: [{"url": "live-main"}, {"url": "live-screen"}],
+        get_recording_streams=lambda course, video: {
+            "1": f"main-{video}",
+            "2": f"screen-{video}",
+        },
+    )
+    meta = {"class_id": "class", "kind": "recording"}
+    expected = []
+    if kind == "live":
+        meta.update(kind="live", live_id="live")
+        expected = [{"main": "live-main", "screen": "live-screen"}]
+    elif kind == "recording":
+        meta.update(course_id="course", videos=["a", "b"])
+        expected = [
+            {"main": "main-a", "screen": "screen-a"},
+            {"main": "main-b", "screen": "screen-b"},
+        ]
+    elif kind == "local":
+        meta.update(sources=[str(tmp_path / "local.mp4")])
+        expected = [{"main": "/api/input/classes/class/media?part=0"}]
+    assert plugin._resolve_media(meta)["stream_parts"] == expected

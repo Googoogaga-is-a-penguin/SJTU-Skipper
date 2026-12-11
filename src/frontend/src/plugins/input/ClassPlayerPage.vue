@@ -23,9 +23,7 @@ interface ClassMedia {
   kind?: string;
   source_kind?: string;
   mode?: string;
-  sources: string[];
-  streams: { main?: string; screen?: string };
-  stream_parts?: { main?: string; screen?: string }[];
+  stream_parts: { main?: string; screen?: string }[];
   recording_parts?: { begin?: string; end?: string }[];
 }
 const media = ref<ClassMedia | null>(null);
@@ -34,10 +32,8 @@ const part = ref(0);
 const parts = computed(() => {
   const value = media.value;
   if (!value) return [];
-  const count = Math.max(value.sources.length, value.stream_parts?.length ?? 0);
-  return Array.from({ length: count }, (_, index) => {
-    const streams = value.stream_parts?.[index] ?? (index === 0 ? value.streams : {});
-    const main = streams.main || value.sources[index];
+  return value.stream_parts.map((streams, index) => {
+    const main = streams.main;
     const screen = streams.screen;
     const time = value.recording_parts?.[index];
     const range =

@@ -17,7 +17,7 @@ from core.agent_types import (
     AgentProfile,
     AgentRole,
     AgentTool,
-    IpcMethod,
+    IPCMethod,
 )
 from core.plugin import Plugin
 from core.runtime import build_runtime
@@ -36,21 +36,21 @@ class ScriptedRuntime(FakeLLM):
         self.cancelled = {}
         self.closed = False
 
-    def call(self, method: IpcMethod, **params):
+    def call(self, method: IPCMethod, **params):
         self.calls.append((method, params))
-        if method == IpcMethod.CREATE_SESSION:
+        if method == IPCMethod.CREATE_SESSION:
             self.sessions[params["id"]] = params
             self.cancelled[params["id"]] = threading.Event()
             return {"model": "lecture/test"}
-        elif method == IpcMethod.CLOSE_SESSION:
+        elif method == IPCMethod.CLOSE_SESSION:
             self.sessions.pop(params["session_id"], None)
         return {}
 
     def cancel(self, session_id):
         self.cancelled[session_id].set()
 
-    def stream(self, method: IpcMethod, **params):
-        assert method == IpcMethod.RUN
+    def stream(self, method: IPCMethod, **params):
+        assert method == IPCMethod.RUN
         self.runs.append(params)
         if self.script:
             yield from self.script(self, params)
@@ -380,7 +380,7 @@ def test_incomplete_runtime_stream_is_failure(tmp_path):
         assert [
             params["id"]
             for method, params in sdk.calls
-            if method == IpcMethod.CREATE_SESSION
+            if method == IPCMethod.CREATE_SESSION
         ] == [session.id, session.id]
     finally:
         runtime.stop()
@@ -445,11 +445,11 @@ def test_runtime_json_survives_restart(tmp_path):
     client = RuntimeClient(tmp_path)
     client.register_role("ask", "ask_instant", "快速问答")
     try:
-        client.call(IpcMethod.INFO)
+        client.call(IPCMethod.INFO)
         directory = client.runtime_dir
-        client.call(IpcMethod.CREDENTIALS, provider="deepseek", key="test-key")
+        client.call(IPCMethod.CREDENTIALS, provider="deepseek", key="test-key")
         client.call(
-            IpcMethod.IMPORT_CREDENTIALS,
+            IPCMethod.IMPORT_CREDENTIALS,
             provider="opencode-go",
             credential={
                 "type": "oauth",
@@ -458,7 +458,7 @@ def test_runtime_json_survives_restart(tmp_path):
                 "expires": 9999999999999,
             },
         )
-        client.call(IpcMethod.ROLE_SET, role="ask_instant", selector="@default")
+        client.call(IPCMethod.ROLE_SET, role="ask_instant", selector="@default")
         saved = json.loads((tmp_path / "settings.json").read_text())
         assert saved["llm.roles"]["ask_instant"] == "@default"
         credentials = json.loads((tmp_path / "auth.json").read_text())
@@ -470,7 +470,7 @@ def test_runtime_json_survives_restart(tmp_path):
     replacement = RuntimeClient(tmp_path)
     replacement.register_role("ask", "ask_instant", "快速问答")
     try:
-        restored = replacement.call(IpcMethod.INFO)
+        restored = replacement.call(IPCMethod.INFO)
         assert replacement.runtime_dir != directory
         assert (
             json.loads((tmp_path / "settings.json").read_text())["llm.models"]
@@ -483,7 +483,7 @@ def test_runtime_json_survives_restart(tmp_path):
             ]
             == credentials["llm"]
         )
-        replacement.call(IpcMethod.LOGOUT, provider="opencode-go")
+        replacement.call(IPCMethod.LOGOUT, provider="opencode-go")
         assert (
             "opencode-go" not in json.loads((tmp_path / "auth.json").read_text())["llm"]
         )
@@ -498,17 +498,17 @@ def test_runtime_replaces_directory_after_child_exit(tmp_path):
         pytest.skip("Bun is required for the runtime")
     client = RuntimeClient(tmp_path)
     try:
-        client.call(IpcMethod.INFO)
+        client.call(IPCMethod.INFO)
         directory = client.runtime_dir
-        client.call(IpcMethod.CREATE_SESSION, id="writer")
+        client.call(IPCMethod.CREATE_SESSION, id="writer")
         assert (directory / "workspaces" / "writer").is_dir()
         client._process.terminate()
         client._process.wait(timeout=5)
-        client.call(IpcMethod.INFO)
+        client.call(IPCMethod.INFO)
         assert client.runtime_dir != directory
         assert not directory.exists()
         with pytest.raises(RuntimeError):
-            client.call(IpcMethod.RUN, session_id="writer", instruction="Continue")
+            client.call(IPCMethod.RUN, session_id="writer", instruction="Continue")
     finally:
         client.close()
 
@@ -523,7 +523,7 @@ def test_cleanup_does_not_start_runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(client, "_start", start)
     client.cancel("completed")
-    client.call(IpcMethod.CLOSE_SESSION, session_id="completed")
+    client.call(IPCMethod.CLOSE_SESSION, session_id="completed")
     assert client._process is None
 
 
@@ -565,7 +565,7 @@ def test_message_bypasses_run_lock(tmp_path):
     messages = []
 
     def call(method, **params):
-        if method == IpcMethod.MESSAGE:
+        if method == IPCMethod.MESSAGE:
             messages.append(params)
             release.set()
             return {"accepted": True}

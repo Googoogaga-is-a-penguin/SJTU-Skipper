@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-class SttError(RuntimeError):
+class STTError(RuntimeError):
     """The STT service or transport rejected a request."""
 
     def __init__(
@@ -16,4 +16,4 @@ class SttError(RuntimeError):
         self.connection_failed = connection_failed
 
 
-__all__ = ["SttError"]
+__all__ = ["STTError"]

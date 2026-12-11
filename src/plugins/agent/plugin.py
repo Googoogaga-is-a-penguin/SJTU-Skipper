@@ -22,7 +22,7 @@ from core.agent_types import (
     ExecutionBlockStatus,
     ExecutionStatus,
     FinishReason,
-    IpcMethod,
+    IPCMethod,
     RuntimeFrameType,
 )
 from core.file_access import publication_lock
@@ -116,8 +116,6 @@ class AgentService:
             class_id=session.class_id,
             phase=phase,
             step_id=step_id,
-            agent_id=agent_id,
-            block=block,
         )
 
     def list_roles(self) -> list[dict[str, Any]]:
@@ -320,7 +318,7 @@ class AgentService:
         if self._session(session_id) is None:
             return {"ok": False, "reason": "agent session is not live"}
         try:
-            result = self._runtime.call(IpcMethod.COMPACT, session_id=session_id)
+            result = self._runtime.call(IPCMethod.COMPACT, session_id=session_id)
             return result if isinstance(result, dict) else {"ok": True}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "reason": str(exc)}
@@ -337,7 +335,7 @@ class AgentService:
         # Bun owns reviewer sessions and checks admission for every exact ID.
         try:
             result = self._runtime.call(
-                IpcMethod.MESSAGE, session_id=session_id, message=message
+                IPCMethod.MESSAGE, session_id=session_id, message=message
             )
             if not isinstance(result, dict) or not isinstance(
                 result.get("accepted"), bool
@@ -350,7 +348,7 @@ class AgentService:
 
     def _create_runtime_session(self, session: AgentSession) -> None:
         result = self._runtime.call(
-            IpcMethod.CREATE_SESSION,
+            IPCMethod.CREATE_SESSION,
             id=session.id,
             role=session.role,
             prompt=session.system_prompt,
@@ -397,8 +395,6 @@ class AgentService:
             class_id=key[0],
             phase=key[1],
             step_id=key[2],
-            agent_id=session.id,
-            block=None,
         )
 
     def _require_session(self, session_id: str) -> AgentSession:
@@ -425,7 +421,7 @@ class AgentService:
         finally:
             try:
                 with session.lock:
-                    self._runtime.call(IpcMethod.CLOSE_SESSION, session_id=session_id)
+                    self._runtime.call(IPCMethod.CLOSE_SESSION, session_id=session_id)
             finally:
                 self._remove_session(session)
 
@@ -454,7 +450,7 @@ class AgentService:
             self._emit(AgentEventType.RUN_STARTED, session, 0, on_event)
             completed = False
             for frame in self._runtime.stream(
-                IpcMethod.RUN,
+                IPCMethod.RUN,
                 session_id=session_id,
                 instruction=user_input,
                 **({"follow_ups": list(follow_ups)} if follow_ups else {}),

@@ -42,11 +42,9 @@ class SettingsStore:
         self._values: dict[str, Any] = {}
         self._load()
 
-    def get(self, key: str, default: Any = None) -> Any:
+    def get(self, key: str) -> Any:
         with self._lock:
-            if key in self._values:
-                return self._values[key]
-            return default
+            return self._values.get(key)
 
     def has(self, key: str) -> bool:
         with self._lock:
@@ -359,17 +357,13 @@ class SettingsService:
             self._notify("unregister:" + ",".join(removed))
         return removed
 
-    def get(self, key: str, default: Any = None) -> Any:
-        """Return the effective value (stored > spec default > ``default``)."""
+    def get(self, key: str) -> Any:
+        """Return the stored value, the declared default, or ``None``."""
 
         if self._store.has(key):
             return self._store.get(key)
         spec = self.get_spec(key)
-        if spec is not None:
-            if spec.default is None:
-                return default
-            return spec.default
-        return default
+        return spec.default if spec is not None else None
 
     def _public_value(self, key: str) -> Any:
         return self.get(key)

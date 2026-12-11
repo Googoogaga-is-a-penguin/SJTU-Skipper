@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from core.agent_types import IpcMethod, RuntimeFrameType
+from core.agent_types import IPCMethod, RuntimeFrameType
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +171,7 @@ class RuntimeClient:
         # The reader persists settings before it delivers the result.
         # Do not hold either state lock while this call waits for the reader.
         try:
-            self.call(IpcMethod.ROLES_SYNC, roles=roles, selectors=selectors)
+            self.call(IPCMethod.ROLES_SYNC, roles=roles, selectors=selectors)
         finally:
             with self._roles_lock:
                 self._registry_persistence = False
@@ -292,7 +292,7 @@ class RuntimeClient:
             and self._process.poll() is None
             and not self._closed
         ):
-            self.call(IpcMethod.TELEMETRY_CONFIGURE, **config)
+            self.call(IPCMethod.TELEMETRY_CONFIGURE, **config)
 
     def _persist(self, message):
         if "settings" in message:
@@ -456,15 +456,15 @@ class RuntimeClient:
                     target.put({"type": RuntimeFrameType.ERROR, "error": reason})
         self._roles_ready.set()
 
-    def stream(self, method: IpcMethod, *, on_sent=None, **params):
+    def stream(self, method: IPCMethod, *, on_sent=None, **params):
         with self._lock:
-            if method in (IpcMethod.CANCEL, IpcMethod.CLOSE_SESSION, IpcMethod.MESSAGE):
+            if method in (IPCMethod.CANCEL, IPCMethod.CLOSE_SESSION, IPCMethod.MESSAGE):
                 if (
                     self._closed
                     or self._process is None
                     or self._process.poll() is not None
                 ):
-                    if method == IpcMethod.MESSAGE:
+                    if method == IPCMethod.MESSAGE:
                         raise RuntimeError("Agent runtime is closed")
                     return
             else:
@@ -500,16 +500,16 @@ class RuntimeClient:
             with self._pending_lock:
                 self._pending.pop(request_id, None)
 
-    def call(self, method: IpcMethod, **params) -> dict[str, Any]:
+    def call(self, method: IPCMethod, **params) -> dict[str, Any]:
         for message in self.stream(method, **params):
             if message["type"] == RuntimeFrameType.RESULT:
                 return message["result"]
-        if method in (IpcMethod.CANCEL, IpcMethod.CLOSE_SESSION):
+        if method in (IPCMethod.CANCEL, IPCMethod.CLOSE_SESSION):
             return {}
         raise RuntimeError("Agent runtime returned no result")
 
     def cancel(self, session_id: str):
-        return self.call(IpcMethod.CANCEL, session_id=session_id)
+        return self.call(IPCMethod.CANCEL, session_id=session_id)
 
     def close(self):
         with self._lock:

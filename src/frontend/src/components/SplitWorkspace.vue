@@ -186,7 +186,7 @@ onUnmounted(() => {
                 :is="pageComponent(page.kind)"
                 v-if="pageComponent(page.kind)"
                 v-show="page.id === appStore.state.activePageId"
-                v-bind="page.props"
+                v-bind="page.kind === 'reader' ? { ...page.props, pageId: page.id } : page.props"
               />
             </ViewContainer>
           </template>

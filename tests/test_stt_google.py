@@ -12,16 +12,15 @@ import pytest
 
 from plugins.stt import google_cloud
 from plugins.stt.credentials import GoogleTokenProvider
-from plugins.stt.errors import SttError
+from plugins.stt.errors import STTError
 from plugins.stt.google_cloud import GoogleProvider
+from plugins.stt.plugin import _SETTING_SPECS
+from tests.support import FakeSettings
 from tests.test_stt import observe_retry_wait
 
 
 def getter(values: dict[str, Any]):
-    def get(key: str, default: Any = None) -> Any:
-        return values.get(key, default)
-
-    return get
+    return FakeSettings(values, specs=_SETTING_SPECS).get
 
 
 def make_wav(seconds: float, *, rate: int = 16000) -> bytes:
@@ -215,7 +214,7 @@ def test_google_retries_only_temporary_failures(
     delays: list[float] = []
     monkeypatch.setattr(speech._cancel, "wait", delays.append)
     try:
-        with pytest.raises(SttError) as error:
+        with pytest.raises(STTError) as error:
             provider.transcribe(make_wav(0.1), language="cmn-Hans-CN", context="")
         if isinstance(failure, int):
             assert error.value.status_code == failure
@@ -249,7 +248,7 @@ def test_google_fallback_shares_budget(
     speech = provider._speech_client("cmn-Hans-CN")
     monkeypatch.setattr(speech._cancel, "wait", lambda _delay: False)
     try:
-        with pytest.raises(SttError) as error:
+        with pytest.raises(STTError) as error:
             provider.transcribe(make_wav(0.1), language="cmn-Hans-CN", context="")
         assert error.value.status_code == 503
         assert hosts == ["speech.googleapis.com", *["us-speech.googleapis.com"] * 4]
@@ -277,7 +276,7 @@ def test_google_close_interrupts_retry_wait(monkeypatch: pytest.MonkeyPatch) -> 
             assert entered.wait(2)
         finally:
             provider.close()
-        with pytest.raises(SttError):
+        with pytest.raises(STTError):
             result.result(timeout=2)
     assert calls == 1
 
@@ -291,7 +290,7 @@ def test_google_provider_rejects_non_wav_payload() -> None:
         transport=httpx2.MockTransport(unexpected_request),
     )
     try:
-        with pytest.raises(SttError):
+        with pytest.raises(STTError):
             provider.transcribe(b"not a wav", language="cmn-Hans-CN", context="")
     finally:
         provider.close()

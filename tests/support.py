@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from core.agent_types import IpcMethod, RuntimeFrameType
+from core.agent_types import IPCMethod, RuntimeFrameType
 from core.settings_spec import SettingsSpec
 
 ScriptItem = dict[str, Any] | str | Callable[[dict[str, Any]], dict[str, Any]]
@@ -12,7 +12,7 @@ ScriptItem = dict[str, Any] | str | Callable[[dict[str, Any]], dict[str, Any]]
 class FakeLLM:
     def __init__(self, script: Iterable[ScriptItem] | None = None) -> None:
         self.script: list[ScriptItem] = list(script or [])
-        self.calls: list[tuple[IpcMethod, dict[str, Any]]] = []
+        self.calls: list[tuple[IPCMethod, dict[str, Any]]] = []
         self.closed = False
         self._roles = {
             role: (
@@ -54,41 +54,48 @@ class FakeLLM:
             return {"content": item, "finish_reason": "stop", "model": "fake"}
         return item
 
-    def stream(self, method: IpcMethod, *, on_sent=None, **params: Any):
+    def stream(self, method: IPCMethod, *, on_sent=None, **params: Any):
         self.calls.append((method, params))
         if on_sent is not None:
             on_sent()
-        if method == IpcMethod.GENERATE:
+        if method == IPCMethod.GENERATE:
             result = self._next(params)
             yield {
                 "type": RuntimeFrameType.EVENT,
                 "name": "llm.delta",
                 "data": {"text": result.get("content", "")},
             }
-        elif method == IpcMethod.INFO:
+        elif method == IPCMethod.INFO:
             result = {"provider": "fake", "calls": len(self.calls)}
         else:
             result = {}
         yield {"type": RuntimeFrameType.RESULT, "result": result}
 
-    def call(self, method: IpcMethod, **params: Any) -> dict[str, Any]:
+    def call(self, method: IPCMethod, **params: Any) -> dict[str, Any]:
         for message in self.stream(method, **params):
             if message["type"] == RuntimeFrameType.RESULT:
                 return message["result"]
         raise RuntimeError("Fake runtime returned no result")
 
     def cancel(self, session_id: str) -> dict[str, Any]:
-        return self.call(IpcMethod.CANCEL, session_id=session_id)
+        return self.call(IPCMethod.CANCEL, session_id=session_id)
 
     def close(self) -> None:
         self.closed = True
 
 
 class FakeSettings:
-    def __init__(self, values: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        values: dict[str, Any] | None = None,
+        *,
+        specs: Iterable[SettingsSpec] = (),
+    ) -> None:
         self.values = dict(values or {})
         self.specs_map: dict[str, SettingsSpec] = {}
         self.changes: list[tuple[str, Any, Any]] = []
+        for spec in specs:
+            self.register(spec)
 
     def register(self, spec: SettingsSpec, *, plugin_id: str = "") -> SettingsSpec:
         self.specs_map[spec.key] = spec
@@ -96,11 +103,11 @@ class FakeSettings:
             self.values[spec.key] = spec.default
         return spec
 
-    def get(self, key: str, default: Any = None) -> Any:
+    def get(self, key: str) -> Any:
         if key in self.values:
             return self.values[key]
         spec = self.specs_map.get(key)
-        return spec.default if spec is not None else default
+        return spec.default if spec is not None else None
 
     def set(self, key: str, value: Any) -> Any:
         old = self.get(key)

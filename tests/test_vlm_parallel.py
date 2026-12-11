@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import io
 import json
-import shutil
-import subprocess
 import threading
 from itertools import count
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,8 +12,8 @@ from PIL import Image
 
 from core.scheduler import GroupChannel, PhaseWorkspace, StepContext, StepWorkspace
 from core.scheduler.models import CancellationEvent
-from plugins.vlm.plugin import VideoFrame, VlmPlugin
-from tests.support import FakeSettings, plugin_context
+from plugins.vlm.plugin import VideoFrame, VLMPlugin
+from tests.support import FakeLLM, FakeSettings, plugin_context
 
 
 @pytest.fixture(autouse=True)
@@ -86,33 +83,26 @@ def test_recording_uses_reserved_requests_and_commits_in_time_order(
             pass
 
     llm = LLM()
-    plugin = VlmPlugin()
+    plugin = VLMPlugin()
     ctx = plugin_context(
         tmp_path,
         "vlm",
         services={"settings": FakeSettings(), "llm": llm},
     )
-    step = SimpleNamespace(id="vlm_0000", quota={"llm": quota})
-    ctx.scheduler.snapshot = lambda: SimpleNamespace(
-        phases=[
-            SimpleNamespace(
-                class_id="lecture",
-                phase="prepare",
-                groups=[
-                    SimpleNamespace(steps=[step]),
-                ],
-            ),
-        ]
-    )
     plugin.setup(ctx)
     jpeg = image_bytes()
-    monkeypatch.setattr(
-        plugin, "_prepare", lambda ctx, frames, name: (jpeg, None, name)
-    )
+
+    def prepare(ctx, frames, name):
+        target = ctx.workspace.path(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(jpeg)
+        return jpeg, np.zeros((3, 4, 8), dtype=np.float32), name
+
+    monkeypatch.setattr(plugin, "_prepare", prepare)
 
     def read_video(*args, **kwargs):
         for second in range(8):
-            yield VideoFrame(jpeg, second)
+            yield VideoFrame(np.zeros((12, 16), dtype=np.uint8), second)
 
     monkeypatch.setattr("plugins.input.sources.read_video", read_video)
     progress = []
@@ -134,6 +124,9 @@ def test_recording_uses_reserved_requests_and_commits_in_time_order(
                 )
             )
             step_ctx = context(workspace)
+            plugin.prepare_vlm_chunk(step_ctx, 0, 8)
+            step_ctx = context(workspace)
+            step_ctx.quota = {"llm": quota}
             step_ctx.progress_reporter = progress.append
             plugin.run_vlm_chunk(step_ctx, 0, 8)
             records = [
@@ -144,25 +137,12 @@ def test_recording_uses_reserved_requests_and_commits_in_time_order(
             ]
         assert maximum == quota
         assert len(set(requests)) == 8
-        if shutil.which("bun") is None:
-            pytest.skip("Bun is required for IPC validation")
-        subprocess.run(
-            [
-                "bun",
-                "-e",
-                (
-                    "import {ipcRequestSchema,validate} from './src/agent_runtime/schemas.ts';"
-                    "for(const request of await Bun.stdin.json()){"
-                    "validate(ipcRequestSchema,request,'VLM request');"
-                    "validate(ipcRequestSchema,{id:'cancel',method:'cancel',params:{session_id:request.params.session_id}},'cancel');}"
-                ),
-            ],
-            input=json.dumps(payloads),
-            text=True,
-            capture_output=True,
-            check=True,
-            cwd=Path(__file__).resolve().parents[1],
-        )
+        for payload in payloads:
+            assert payload["method"] == "generate"
+            assert payload["id"] == payload["params"]["session_id"]
+            assert payload["params"]["role"] == "board_recognition"
+            assert payload["params"]["class_id"] == "lecture"
+            assert payload["params"]["temperature"] == 0.1
         assert [row["start"] for row in records] == list(range(8))
         assert [row["text"] for row in records] == [f"Theorem {i}" for i in range(8)]
         assert plugin._requests == set()
@@ -184,7 +164,7 @@ def test_live_images_keep_each_window_and_local_deduplication(tmp_path):
         def cancel(self, request):
             pass
 
-    plugin = VlmPlugin()
+    plugin = VLMPlugin()
     plugin_ctx = plugin_context(
         tmp_path,
         "vlm",
@@ -212,10 +192,10 @@ def test_live_images_keep_each_window_and_local_deduplication(tmp_path):
             ctx = context(workspace)
             ctx.progress_reporter = progress.append
             channel = ctx.channel.channel("video", maxsize=2)
-            jpeg = image_bytes()
+            image = np.zeros((12, 16), dtype=np.uint8)
             for start in range(2):
                 channel.put(
-                    {"start": start, "end": start + 1, "frames": [(start, jpeg)]}
+                    {"start": start, "end": start + 1, "frames": [(start, image)]}
                 )
             channel.close()
             plugin.run_vlm_live(ctx)
@@ -246,8 +226,11 @@ def test_live_images_keep_each_window_and_local_deduplication(tmp_path):
 
 
 def test_merge_removes_cross_chunk_duplicates_in_time_order():
-    plugin = VlmPlugin()
-    plugin._setting = lambda key, default=None: default
+    plugin = VLMPlugin()
+    from plugins.vlm.plugin import _VLM_SETTINGS
+
+    settings = FakeSettings(specs=_VLM_SETTINGS)
+    plugin._setting = settings.get
     rows = [
         {
             "start": 20,
@@ -261,14 +244,12 @@ def test_merge_removes_cross_chunk_duplicates_in_time_order():
         {"start": 0, "end": 10, "text": "Shared theorem", "image_path": "a.jpg"},
         {"start": 20, "end": 30, "text": "New theorem", "image_path": "b.jpg"},
     ]
-    plugin._setting = lambda key, default=None: (
-        0 if key == "vlm.history_windows" else default
-    )
+    settings.set("vlm.history_windows", 0)
     assert plugin.merge_records(rows)[1]["text"] == rows[0]["text"]
 
 
 def test_live_empty_eof_commits_log_before_final_readiness(tmp_path):
-    plugin = VlmPlugin()
+    plugin = VLMPlugin()
     updates = []
 
     def emit(kind, **payload):
@@ -304,7 +285,7 @@ def test_recording_empty_windows_advance_processed_time(tmp_path, monkeypatch, b
         def cancel(self, request):
             pass
 
-    plugin = VlmPlugin()
+    plugin = VLMPlugin()
     plugin.setup(
         plugin_context(
             tmp_path,
@@ -315,24 +296,130 @@ def test_recording_empty_windows_advance_processed_time(tmp_path, monkeypatch, b
             },
         )
     )
-    jpeg = image_bytes()
+    image = np.zeros((12, 16), dtype=np.uint8)
 
     def windows(*args):
         for start, end in ((10, 11), (11, 11.5)):
-            yield start, end, [VideoFrame(jpeg, start)] if blank else []
+            yield start, end, [VideoFrame(image, start)] if blank else []
 
     monkeypatch.setattr(plugin, "_windows", windows)
+    requested = []
+    request = plugin._request
+
+    def recognize(ctx, start, end, prepared, board):
+        requested.append((start, end))
+        return request(ctx, start, end, prepared, board)
+
+    monkeypatch.setattr(plugin, "_request", recognize)
     progress = []
     try:
         with StepWorkspace(tmp_path, "lecture", "prepare", "vlm_0000") as workspace:
-            workspace.path("media.json").write_text("{}")
+            workspace.path("media.json").write_text('{"window_seconds": 1}')
+            ctx = context(workspace)
+            plugin.prepare_vlm_chunk(ctx, 10, 11.5)
             ctx = context(workspace)
             ctx.progress_reporter = progress.append
             plugin.run_vlm_chunk(ctx, 10, 11.5)
             assert workspace.path("vlm/vlm_0000.jsonl").read_text() == ""
+        assert requested == ([(10, 11), (11, 11.5)] if blank else [])
         assert progress == [
             {"completed": value, "total": 1.5, "unit": "seconds"}
             for value in (0, 1, 1.5)
         ]
     finally:
         plugin.teardown()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_thinking_loop_skips_window_and_continues(tmp_path, monkeypatch, live):
+    llm = FakeLLM(
+        [
+            {
+                "error": {"code": "thinking_loop", "message": "Repeated reasoning"},
+                "content": "Incomplete theorem",
+                "finish_reason": "error",
+            },
+            {"content": "Next theorem", "finish_reason": "stop"},
+        ]
+    )
+    plugin = VLMPlugin()
+    plugin.setup(
+        plugin_context(
+            tmp_path,
+            "vlm",
+            services={"settings": FakeSettings({"vlm.fusion": False}), "llm": llm},
+        )
+    )
+    image = np.zeros((12, 16), dtype=np.uint8)
+
+    def windows(*args):
+        for start in range(2):
+            yield start, start + 1, [VideoFrame(image, start)]
+
+    monkeypatch.setattr(plugin, "_windows", windows)
+    progress = []
+    try:
+        with StepWorkspace(tmp_path, "lecture", "prepare", "vlm_0000") as workspace:
+            ctx = context(workspace)
+            ctx.progress_reporter = progress.append
+            if live:
+                channel = ctx.channel.channel("video", maxsize=2)
+                for start in range(2):
+                    channel.put(
+                        {"start": start, "end": start + 1, "frames": [(start, image)]}
+                    )
+                channel.close()
+                plugin.run_vlm_live(ctx)
+                name = "visual.jsonl"
+            else:
+                workspace.path("media.json").write_text('{"window_seconds": 1}')
+                plugin.prepare_vlm_chunk(ctx, 0, 2)
+                progress.clear()
+                ctx = context(workspace)
+                ctx.progress_reporter = progress.append
+                plugin.run_vlm_chunk(ctx, 0, 2)
+                name = "vlm/vlm_0000.jsonl"
+            records = [
+                json.loads(line)
+                for line in workspace.path(name).read_text().splitlines()
+            ]
+            assert [(row["start"], row["end"], row["text"]) for row in records] == [
+                (1, 2, "Next theorem")
+            ]
+            assert not ctx.is_cancelled()
+        assert plugin._requests == set()
+        assert [row["completed"] for row in progress] == (
+            [0, 0, 1, 1, 2] if live else [0, 1, 2]
+        )
+        assert progress[-1] == {"completed": 2, "total": 2, "unit": "seconds"}
+        if live:
+            records = [
+                json.loads(line)
+                for line in PhaseWorkspace(tmp_path, "lecture", "prepare")
+                .resolve("visual.jsonl")
+                .read_text()
+                .splitlines()
+            ]
+            assert [row["text"] for row in records] == ["Next theorem"]
+    finally:
+        plugin.teardown()
+
+
+def test_preparation_uses_lossless_last_frame_for_features_and_final_jpeg(tmp_path):
+    from plugins.vlm.fusion import extract_chalk_grid_features
+
+    plugin = VLMPlugin()
+    plugin._setting = FakeSettings({"vlm.fusion": False}).get
+    image = np.random.default_rng(73).integers(0, 256, (67, 91), dtype=np.uint8)
+    frames = [VideoFrame(np.zeros_like(image), 0), VideoFrame(image, 1)]
+    ctx = SimpleNamespace(workspace=SimpleNamespace(path=lambda name: tmp_path / name))
+
+    data, features, name = plugin._prepare(ctx, frames, "board.jpg")
+
+    np.testing.assert_array_equal(
+        features, extract_chalk_grid_features(image, is_binary_mask=False)
+    )
+    expected = io.BytesIO()
+    Image.fromarray(image).save(expected, format="JPEG", quality=92)
+    assert data == expected.getvalue()
+    assert (tmp_path / name).read_bytes() == data

@@ -1,6 +1,6 @@
 import { computed, reactive, watch } from "vue";
 import { requestJson } from "../api/client";
-import type { BootstrapResponse, SchedulerState, WsEvent } from "../api/schemas";
+import type { BootstrapResponse, SchedulerProgress, SchedulerState, WsEvent } from "../api/schemas";
 import { WsClient } from "../api/ws";
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -21,7 +21,6 @@ export interface ToastItem {
 const emptyScheduler = (): SchedulerState => ({ pools: [], phase_order: [], phases: [] });
 
 const state = reactive({
-  bootstrap: null as BootstrapResponse | null,
   schedulerState: emptyScheduler(),
   selectedClassId: "",
   openPages: [] as OpenPage[],
@@ -34,6 +33,7 @@ const state = reactive({
 
 let nextToastId = 1;
 let ws: WsClient | null = null;
+let defaultClassId = "";
 let stopNavigation: (() => void) | undefined;
 let restoreNavigation: (() => void) | undefined;
 let restoringNavigation = false;
@@ -72,9 +72,29 @@ function toast(message: string, level: ToastItem["level"] = "info"): void {
   }, 4_000);
 }
 
+function applySchedulerProgress(scheduler: SchedulerState, update: SchedulerProgress): void {
+  const phase = scheduler.phases.find(
+    (item) => item.class_id === update.class_id && item.phase === update.phase,
+  );
+  if (!phase || phase.state === "completed" || phase.meta.cancelled) return;
+  if (update.target === "step") {
+    const step = phase.groups
+      .find((group) => group.id === update.group_id)
+      ?.steps.find((item) => item.id === update.step_id);
+    if (step?.state === "running") step.meta.progress = update.progress;
+  } else if (update.target === "phase") {
+    phase.meta.progress ??= {};
+    phase.meta.progress[update.name] = update.progress;
+  } else if (phase.meta.initialization?.state === "running") {
+    phase.meta.initialization.progress = update.progress;
+  }
+}
+
 function handleWs(event: WsEvent): void {
   if (event.type === "scheduler.updated") {
     state.schedulerState = event.payload;
+  } else if (event.type === "scheduler.progress") {
+    applySchedulerProgress(state.schedulerState, event.payload);
   }
   if (event.type === "toast") {
     toast(event.payload.message, event.payload.level ?? "info");
@@ -88,9 +108,9 @@ export const appStore = {
   ),
   async loadBootstrap(): Promise<BootstrapResponse> {
     const data = await requestJson<BootstrapResponse>("GET", "/api/bootstrap");
-    state.bootstrap = data;
+    defaultClassId = data.classes[0]?.class_id ?? "";
     state.schedulerState = data.scheduler;
-    if (!state.selectedClassId) state.selectedClassId = data.classes[0]?.class_id ?? "";
+    if (!state.selectedClassId) state.selectedClassId = defaultClassId;
     return data;
   },
   connectWebSocket(): void {
@@ -120,7 +140,7 @@ export const appStore = {
       const active = params.get("page");
       state.activePageId =
         restored.find((page) => page.id === active)?.id ?? restored.at(-1)?.id ?? "";
-      state.selectedClassId = params.get("class") ?? state.bootstrap?.classes[0]?.class_id ?? "";
+      state.selectedClassId = params.get("class") ?? defaultClassId;
       queueMicrotask(() => {
         restoringNavigation = false;
       });

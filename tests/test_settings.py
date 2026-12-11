@@ -32,13 +32,12 @@ def test_rejects_unsupported_setting_type() -> None:
         SettingsSpec(key="k", label="K", type="secret")
 
 
-def test_get_default_fallback(tmp_path: Path) -> None:
+def test_get_declared_default(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     spec = SettingsSpec(key="llm.model", label="模型", default="deepseek-flash")
     service.register(spec)
     assert service.get("llm.model") == "deepseek-flash"
     assert service.get("unknown.key") is None
-    assert service.get("unknown.key", "fallback") == "fallback"
     assert not (tmp_path / "settings.json").exists()
 
 

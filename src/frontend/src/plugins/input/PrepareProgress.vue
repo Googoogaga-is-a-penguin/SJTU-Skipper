@@ -45,8 +45,9 @@ function measure(steps: StepDetail[]): ProgressValue {
 const rows = computed(() => {
   const steps = props.phase.groups.flatMap((group) => group.steps);
   const result: { id: string; label: string; value: ProgressValue }[] = [];
-  const recognition: ProgressValue[] = [];
   for (const [id, label, prefix] of [
+    ["video", "视频处理进度", "video_"],
+    ["audio", "音频处理进度", "audio_"],
     ["stt", "STT 进度", "stt"],
     ["vlm", "VLM 进度", "vlm"],
     ["note", "分段笔记进度", "chunk_note"],
@@ -60,23 +61,25 @@ const rows = computed(() => {
     if (!selected.length) continue;
     const value = measure(selected);
     result.push({ id, label, value });
-    if (id !== "note") recognition.push(value);
   }
   const download = props.phase.meta.progress?.download;
   if (download) result.unshift({ id: "download", label: "下载进度", value: download });
-  if (recognition.length) {
-    const completed = Math.min(...recognition.map((value) => value.completed));
-    const totals = recognition.map((value) => value.total);
-    const total = totals.every((value): value is number => value != null)
-      ? Math.max(...totals)
-      : undefined;
+  if (result.length) {
+    let completed = 100;
+    let known = true;
+    for (const { value } of result) {
+      if (value.total == null || value.total <= 0) {
+        known = false;
+        completed = 0;
+        break;
+      }
+      completed = Math.min(completed, Math.max(0, value.completed / value.total) * 100);
+    }
     result.unshift({
       id: "total",
       label: "总进度",
-      value: { completed, ...(total !== undefined ? { total } : {}), unit: "seconds" },
+      value: { completed, ...(known ? { total: 100 } : {}), unit: "percent" },
     });
-  } else if (download) {
-    result.unshift({ id: "total", label: "总进度", value: download });
   }
   return result;
 });
@@ -86,6 +89,7 @@ function amount(value: number, unit?: string): string {
     if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MiB`;
     return `${Math.round(value / 1024)} KiB`;
   }
+  if (unit === "percent") return `${Math.floor(value)}%`;
   if (unit === "seconds")
     return `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, "0")}`;
   return String(Math.floor(value));
@@ -116,16 +120,20 @@ function amount(value: number, unit?: string): string {
         <span>{{ row.label }}</span
         ><small
           >{{ amount(row.value.completed, row.value.unit)
-          }}<template v-if="row.value.total">
+          }}<template v-if="row.value.total && row.value.unit !== 'percent'">
             / {{ amount(row.value.total, row.value.unit) }}</template
           >
-          <template v-if="row.value.total && phase.meta.mode !== 'live'"
+          <template
+            v-if="row.value.total && row.value.unit !== 'percent' && phase.meta.mode !== 'live'"
             >（{{
               Math.min(100, Math.floor((row.value.completed / row.value.total) * 100))
             }}%）</template
           >
         </small>
-        <small v-if="phase.meta.mode === 'live' && row.value.total != null"
+        <small
+          v-if="
+            phase.meta.mode === 'live' && row.value.unit === 'seconds' && row.value.total != null
+          "
           >落后
           {{ amount(Math.max(0, row.value.total - row.value.completed), row.value.unit) }}</small
         >

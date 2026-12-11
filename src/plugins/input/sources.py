@@ -5,6 +5,9 @@ import threading
 from contextlib import closing
 from dataclasses import dataclass, field
 
+import numpy as np
+
+from core.media import FrameSampler
 from core.scheduler import StepContext
 
 from .ffmpeg import build_audio_cmd, build_video_cmd
@@ -13,11 +16,10 @@ from .ffmpeg import build_audio_cmd, build_video_cmd
 @dataclass(slots=True)
 class SourceSpec:
     url: str
-    title: str = ""
     headers: dict[str, str] = field(default_factory=dict)
 
 
-def _decode(command: list[str], ctx: StepContext):
+def _decode(command: list[str], ctx: StepContext, *, video=False):
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     )
@@ -28,11 +30,14 @@ def _decode(command: list[str], ctx: StepContext):
 
     remove = ctx.on_cancel(stop)
     try:
-        while not ctx.is_cancelled():
-            data = process.stdout.read1(65536)
-            if not data:
-                break
-            yield data
+        if video:
+            yield from _video_frames(process.stdout, ctx)
+        else:
+            while not ctx.is_cancelled():
+                data = process.stdout.read1(65536)
+                if not data:
+                    break
+                yield data
         code = process.wait()
         if code and not ctx.is_cancelled():
             raise OSError(f"Media decoder exited with status {code}")
@@ -61,22 +66,9 @@ def read_video(
         "-ss",
         str(start),
     ]
-    buffer = bytearray()
-    index = 0
-    for data in _decode(command, ctx):
-        buffer.extend(data)
-        while True:
-            begin = buffer.find(b"\xff\xd8")
-            if begin < 0:
-                del buffer[:-1]
-                break
-            end = buffer.find(b"\xff\xd9", begin + 2)
-            if end < 0:
-                del buffer[:begin]
-                break
-            yield VideoFrame(bytes(buffer[begin : end + 2]), offset + index / fps)
-            del buffer[: end + 2]
-            index += 1
+    with closing(_decode(command, ctx, video=True)) as decoded:
+        for index, image in enumerate(decoded):
+            yield VideoFrame(image, offset + index / fps)
 
 
 def read_audio(path: str, start: float, duration: float, *, ctx: StepContext):
@@ -100,17 +92,27 @@ def read_audio(path: str, start: float, duration: float, *, ctx: StepContext):
             pending = data[end:]
 
 
-def _frames(data: bytes):
-    position = 0
-    while True:
-        begin = data.find(b"\xff\xd8", position)
-        if begin < 0:
+def _video_frames(stream, ctx):
+    while not ctx.is_cancelled():
+        header = stream.readline()
+        if not header:
             return
-        end = data.find(b"\xff\xd9", begin + 2)
-        if end < 0:
-            return
-        yield data[begin : end + 2]
-        position = end + 2
+        if header != b"P5\n":
+            raise OSError("The video decoder returned an invalid PGM header.")
+        width, height = map(int, stream.readline().split())
+        if stream.readline() != b"255\n":
+            raise OSError("The video decoder returned an invalid grayscale depth.")
+        image = np.empty((height, width), dtype=np.uint8)
+        target = memoryview(image).cast("B")
+        offset = 0
+        while offset < len(target):
+            count = stream.readinto(target[offset:])
+            if not count:
+                if ctx.is_cancelled():
+                    return
+                raise OSError("The video decoder returned an incomplete frame.")
+            offset += count
+        yield image
 
 
 class FFmpegSource:
@@ -126,6 +128,8 @@ class FFmpegSource:
         audio_seconds: float = 30,
         video_seconds: float = 300,
         fps: float = 4,
+        max_frames: int = 12,
+        fusion: bool = True,
     ):
         self.spec = spec
         self.ctx = ctx
@@ -134,6 +138,8 @@ class FFmpegSource:
         self.audio_seconds = min(0.2, max(1 / 16000, audio_seconds))
         self.video_seconds = max(1.0, video_seconds)
         self.fps = max(0.1, fps)
+        self.max_frames = max_frames
+        self.fusion = fusion
         self._lock = threading.Lock()
         self._processes: list[subprocess.Popen] = []
 
@@ -290,42 +296,41 @@ class FFmpegSource:
                 live=True,
             )
         )
-        buffer = bytearray()
-        batch: list[tuple[float, bytes]] = []
+        samples = FrameSampler(
+            0,
+            self.video_seconds,
+            self.max_frames,
+            last_only=not self.fusion or self.max_frames in (1, 2),
+        )
         index = 0
         start = 0.0
         try:
-            while not self.ctx.is_cancelled():
-                data = process.stdout.read1(65536)
-                if not data:
-                    break
-                buffer.extend(data)
-                while True:
-                    begin = buffer.find(b"\xff\xd8")
-                    end = buffer.find(b"\xff\xd9", max(0, begin) + 2)
-                    if begin < 0:
-                        del buffer[:-1]
-                        break
-                    if end < 0:
-                        del buffer[:begin]
-                        break
-                    stamp = index / self.fps
-                    batch.append((stamp, bytes(buffer[begin : end + 2])))
-                    del buffer[: end + 2]
-                    index += 1
-                    self._report_received(index / self.fps)
-                    if index / self.fps - start >= self.video_seconds:
-                        if not channel.put(
-                            {"frames": batch, "start": start, "end": index / self.fps},
-                            self.ctx.cancel_event,
-                        ):
-                            self.stop()
-                            return
-                        batch = []
-                        start = index / self.fps
-            if batch and not self.ctx.is_cancelled():
+            for image in _video_frames(process.stdout, self.ctx):
+                stamp = index / self.fps
+                samples.add(stamp, image)
+                index += 1
+                self._report_received(index / self.fps)
+                if index / self.fps - start >= self.video_seconds:
+                    if not channel.put(
+                        {
+                            "frames": samples.frames,
+                            "start": start,
+                            "end": index / self.fps,
+                        },
+                        self.ctx.cancel_event,
+                    ):
+                        self.stop()
+                        return
+                    start = index / self.fps
+                    samples = FrameSampler(
+                        start,
+                        start + self.video_seconds,
+                        self.max_frames,
+                        last_only=not self.fusion or self.max_frames in (1, 2),
+                    )
+            if samples.frames and not self.ctx.is_cancelled():
                 channel.put(
-                    {"frames": batch, "start": start, "end": index / self.fps},
+                    {"frames": samples.frames, "start": start, "end": index / self.fps},
                     self.ctx.cancel_event,
                 )
             code = process.wait()

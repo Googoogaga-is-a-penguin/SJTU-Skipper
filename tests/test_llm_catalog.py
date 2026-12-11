@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from config import load_config
-from core.agent_types import IpcMethod
+from core.agent_types import IPCMethod
 from core.runtime import build_runtime
 from plugins.settings import SettingsPlugin
 
@@ -21,7 +21,7 @@ class ConfigurationRuntime:
 
     def __init__(self, directory: Path, *, settings=None, telemetry=None) -> None:
         self.directory = directory
-        self.calls: list[tuple[IpcMethod, dict]] = []
+        self.calls: list[tuple[IPCMethod, dict]] = []
         self.closed = False
         self.role_definitions = deepcopy(REGISTERED_ROLES)
         self.providers = {
@@ -188,16 +188,16 @@ class ConfigurationRuntime:
     def list_roles(self):
         return self.role_definitions
 
-    def call(self, method: IpcMethod, **params):
+    def call(self, method: IPCMethod, **params):
         self.calls.append((method, params))
-        if method == IpcMethod.CONFIGURE:
+        if method == IPCMethod.CONFIGURE:
             self.providers = deepcopy(params["models"]["providers"])
             self.selectors = dict(params["roles"])
-        elif method == IpcMethod.CATALOG or method == IpcMethod.INFO:
+        elif method == IPCMethod.CATALOG or method == IPCMethod.INFO:
             return self._catalog()
-        elif method == IpcMethod.DISCOVER:
+        elif method == IPCMethod.DISCOVER:
             return {"base_url": "", "models": [dict(m) for m in self.discovered]}
-        elif method == IpcMethod.PROVIDER_SET:
+        elif method == IPCMethod.PROVIDER_SET:
             if "definition" in params:
                 self.providers[params["id"]] = {
                     "configured": False,
@@ -217,14 +217,14 @@ class ConfigurationRuntime:
             provider["baseUrl"] = params["base_url"]
             if not provider["models"]:
                 provider["models"] = [dict(m) for m in self.discovered]
-        elif method == IpcMethod.PROVIDER_REMOVE:
+        elif method == IPCMethod.PROVIDER_REMOVE:
             self.providers.pop(params["provider"], None)
-        elif method == IpcMethod.MODELS_SET:
+        elif method == IPCMethod.MODELS_SET:
             if not params["models"]:
                 raise ValueError("至少保留一个模型")
             provider = self.providers[params["provider"]]
             provider["models"] = [dict(m) for m in params["models"]]
-        elif method == IpcMethod.ROLE_SET:
+        elif method == IPCMethod.ROLE_SET:
             definition = next(
                 role for role in self.role_definitions if role["id"] == params["role"]
             )
@@ -242,9 +242,9 @@ class ConfigurationRuntime:
                         f"{params['role']} requires {', '.join(sorted(missing))} input"
                     )
             self.selectors[params["role"]] = params["selector"]
-        elif method in (IpcMethod.CREDENTIALS, IpcMethod.IMPORT_CREDENTIALS):
+        elif method in (IPCMethod.CREDENTIALS, IPCMethod.IMPORT_CREDENTIALS):
             self.providers[params["provider"]]["configured"] = True
-        elif method == IpcMethod.LOGOUT:
+        elif method == IPCMethod.LOGOUT:
             self.providers[params["provider"]]["configured"] = False
         return self._catalog()
 
@@ -345,8 +345,8 @@ def test_configuration_preserves_complete_definitions(catalog):
     assert saved["definitions"] == definitions
     assert saved["roles"]["compaction"] == saved["roles"]["note_writer"]
     assert catalog._runtime().calls[-2:] == [
-        (IpcMethod.CONFIGURE, definitions),
-        (IpcMethod.CATALOG, {}),
+        (IPCMethod.CONFIGURE, definitions),
+        (IPCMethod.CATALOG, {}),
     ]
     catalog.set_provider("lecture", headers={"X-Route": "updated"})
     expected = deepcopy(definitions)

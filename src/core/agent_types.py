@@ -57,7 +57,7 @@ class AgentEventType(StrEnum):
     ERROR = "agent.error"
 
 
-class IpcMethod(StrEnum):
+class IPCMethod(StrEnum):
     PING = "ping"
     INFO = "info"
     CONFIGURE = "configure"
@@ -178,6 +178,6 @@ __all__ = [
     "ExecutionStatus",
     "FinishReason",
     "GenerationErrorCode",
-    "IpcMethod",
+    "IPCMethod",
     "RuntimeFrameType",
 ]

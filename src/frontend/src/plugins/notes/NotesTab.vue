@@ -4,7 +4,6 @@ import { computed, ref, shallowRef, watch } from "vue";
 import type {
   ClassDocumentsResponse,
   DocEntry,
-  DocumentVideoRange,
   NoteGenerateRequest,
   JsonPrimitive,
   SettingDefinition,
@@ -20,6 +19,7 @@ import AgentLogButton from "../../components/AgentLogButton.vue";
 import AppDropdown from "../../components/AppDropdown.vue";
 import AppSplitButton from "../../components/AppSplitButton.vue";
 
+import { documentTitle, groupDocuments } from "../reader/documents";
 type Doc = DocEntry;
 const classId = computed(() => appStore.state.selectedClassId);
 const logSteps = computed(() =>
@@ -40,74 +40,13 @@ const logSteps = computed(() =>
     ),
 );
 const docs = ref<Doc[]>([]);
-function clock(seconds: number): string {
-  const value = Math.max(0, Math.floor(seconds));
-  return [Math.floor(value / 3600), Math.floor(value / 60) % 60, value % 60]
-    .map((part) => String(part).padStart(2, "0"))
-    .join(":");
-}
-function videoRange(ranges: readonly DocumentVideoRange[]): string {
-  return ranges
-    .map((range) => `${range.video_number}，${clock(range.start)}-${clock(range.end)}`)
-    .join("；");
-}
-const documentGroups = computed(() => {
-  const groups = new Map<
-    string,
-    {
-      doc: Doc;
-      title: string;
-      chunk: boolean;
-      index: number;
-      stepId: string;
-      priority: number;
-      start: number;
-    }
-  >();
-  for (const doc of docs.value) {
-    const chunk = doc.source_kind === "chunk" || doc.phase === "prepare";
-    const directory = doc.path.slice(0, doc.path.lastIndexOf("/") + 1);
-    const key = `${doc.source_kind}:${doc.phase}:${directory}`;
-    const existing = groups.get(key);
-    if (existing) {
-      if (doc.path.endsWith("note_knowledge.md")) existing.doc = doc;
-      continue;
-    }
-    const index = Number(
-      directory.match(/(?:^|\/)chunks\/(\d+)\/$/)?.[1] ?? doc.step_id?.match(/_(\d+)$/)?.[1] ?? -1,
-    );
-    const phase = appStore.state.schedulerState.phases.find(
-      (item) => item.class_id === classId.value && item.phase === doc.phase,
-    );
-    const step = phase?.groups
-      .flatMap((group) => group.steps)
-      .find((item) =>
-        doc.step_id
-          ? item.id === doc.step_id
-          : item.writes.includes(doc.path) ||
-            item.writes.some((path) => doc.path.startsWith(`${path}/`)),
-      );
-    const stepId =
-      doc.step_id ??
-      step?.id ??
-      (chunk && index >= 0 ? `chunk_note_${String(index).padStart(4, "0")}` : "write");
-    const start = doc.start ?? index;
-    const draft = doc.source_kind === "draft";
-    const priority = chunk ? (draft ? 3 : 2) : draft ? 1 : 0;
-    const title = chunk
-      ? draft
-        ? `打开分段笔记草稿（${stepId}）`
-        : `打开分段笔记（${videoRange(doc.video_ranges)}）`
-      : draft
-        ? `打开笔记草稿（${stepId}）`
-        : "打开笔记";
-    groups.set(key, { doc, title, chunk, index, stepId, priority, start });
-  }
-  return [...groups.values()].sort(
-    (left, right) =>
-      left.priority - right.priority || right.start - left.start || right.index - left.index,
-  );
-});
+const documentGroups = computed(() =>
+  groupDocuments(docs.value).map((group) => ({
+    ...group,
+    doc: group.documents[0],
+    title: `打开${group.title}`,
+  })),
+);
 const defaultDocument = computed(() => documentGroups.value[0]);
 const loading = ref(false);
 const busy = ref(false);
@@ -160,11 +99,11 @@ async function refresh(): Promise<void> {
     loading.value = false;
   }
 }
-function openDoc(doc: Doc, title: string): void {
+function openDoc(doc: Doc): void {
   const directory = doc.path.slice(0, doc.path.lastIndexOf("/") + 1);
   appStore.openPage({
     id: `reader:${classId.value}:${doc.source_kind}:${doc.phase}:${directory}`,
-    title,
+    title: documentTitle(doc),
     kind: "reader",
     props: { classId: classId.value, activeKey: doc.key },
   });
@@ -294,17 +233,14 @@ watch(classId, schedule, { immediate: true });
               : FileText
         "
         :disabled="!documentGroups.length"
-        @click="
-          defaultDocument &&
-            openDoc(defaultDocument.doc, defaultDocument.title.replace(/^打开/, ''))
-        "
+        @click="defaultDocument && openDoc(defaultDocument.doc)"
       >
         <AppButton
           v-for="group in documentGroups"
           :key="group.doc.key"
           :icon="group.chunk ? Files : group.doc.source_kind === 'draft' ? FilePenLine : FileText"
           type="button"
-          @click="openDoc(group.doc, group.title.replace(/^打开/, ''))"
+          @click="openDoc(group.doc)"
         >
           {{ group.title }}
         </AppButton>

@@ -60,7 +60,7 @@ class NotesPipeline:
                 "chunks_enabled",
                 True,
                 SettingType.BOOL,
-                "自动生成分段笔记",
+                "生成分段笔记",
                 (),
                 "分段笔记",
                 0,
@@ -173,8 +173,8 @@ class NotesPipeline:
             )[0],
         )
 
-    def setting(self, key, default=None):
-        return self.settings.get(key, default)
+    def setting(self, key):
+        return self.settings.get(key)
 
     def _phase(self, class_id):
         return next(
@@ -326,18 +326,12 @@ class NotesPipeline:
     def _live(self, ctx, meta):
         seconds = max(
             1.0,
-            float(
-                meta.get(
-                    "notes_chunk_seconds", self.setting("notes.chunk_seconds", 600)
-                )
-            ),
+            float(meta.get("notes_chunk_seconds", self.setting("notes.chunk_seconds"))),
         )
         overlap = max(
             0.0,
             float(
-                meta.get(
-                    "notes_overlap_seconds", self.setting("notes.overlap_seconds", 60)
-                )
+                meta.get("notes_overlap_seconds", self.setting("notes.overlap_seconds"))
             ),
         )
         published = PhaseWorkspace(self.ctx.data_dir, ctx.class_id, ctx.phase)
@@ -557,7 +551,7 @@ class NotesPipeline:
                 ctx,
                 FileWorkspace(files, readonly=readonly),
                 "note_chunk",
-                self.setting("notes.chunk_system_prompt", CHUNK_SYSTEM) or CHUNK_SYSTEM,
+                self.setting("notes.chunk_system_prompt"),
                 CHUNK,
             )
             self._validate(files)
@@ -577,18 +571,16 @@ class NotesPipeline:
             files[name] = ctx.workspace.path(name)
             if not files[name].is_file():
                 files[name].write_text(header, encoding="utf-8")
-        scope = note_scope(str(self.setting("notes.generation_mode", NoteMode.DEFAULT)))
-        supplement = supplement_scope(
-            str(self.setting("notes.supplement_level", SupplementLevel.NONE))
-        )
+        scope = note_scope(str(self.setting("notes.generation_mode")))
+        supplement = supplement_scope(str(self.setting("notes.supplement_level")))
         requirements = f"{scope}\n\n{supplement}"
         review = None
-        if self.setting("notes.review_enabled", True):
+        if self.setting("notes.review_enabled"):
             review = {
                 "prompt": REVIEW,
                 "role": "note_review",
-                "system": f"{self.setting('notes.reviewer_prompt', REVIEW_SYSTEM) or REVIEW_SYSTEM}\n\n{requirements}",
-                "maxRounds": int(self.setting("notes.review_max_rounds", 0)),
+                "system": f"{self.setting('notes.reviewer_prompt')}\n\n{requirements}",
+                "maxRounds": int(self.setting("notes.review_max_rounds")),
                 "targets": list(NOTE_HEADERS),
                 "sources": ["lecture_source.md"],
             }
@@ -601,7 +593,7 @@ class NotesPipeline:
             ctx,
             FileWorkspace(files, readonly=readonly),
             "note_writer",
-            f"{self.setting('notes.system_prompt', SYSTEM) or SYSTEM}\n\n{requirements}",
+            f"{self.setting('notes.system_prompt')}\n\n{requirements}",
             prompt,
             review,
         )

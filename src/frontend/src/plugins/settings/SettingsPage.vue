@@ -16,6 +16,7 @@ import AppPanel from "../../components/AppPanel.vue";
 import AppSelect from "../../components/AppSelect.vue";
 import AppFormField from "../../components/AppFormField.vue";
 
+import { useViewUpdates } from "../../core/viewUpdates";
 const schema = shallowRef<SettingsGroup[]>([]);
 const values = reactive<JsonObject>({});
 const busy = ref(false);
@@ -105,6 +106,14 @@ onMounted(() => {
     error.value = cause instanceof Error ? cause.message : String(cause);
   });
 });
+useViewUpdates(
+  async () => {
+    const response = await requestJson<SettingsResponse>("GET", "/api/settings");
+    if ("notes.chunks_enabled" in response.values)
+      values["notes.chunks_enabled"] = response.values["notes.chunks_enabled"];
+  },
+  (event) => event.type === "settings.updated",
+);
 </script>
 
 <template>

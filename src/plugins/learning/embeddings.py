@@ -90,7 +90,7 @@ class EmbeddingSettings:
         return EmbeddingConfig(
             base_url,
             self._service.get("learning.embedding_model"),
-            self._service.get("learning.embedding_api_key") or "",
+            self._service.get("learning.embedding_api_key"),
         )
 
 

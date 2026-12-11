@@ -1,6 +1,6 @@
 """Blackboard frame fusion and illumination-invariant chalk-grid descriptors.
 
-Given a list of JPEG-encoded video frames, produces a single fused
+Given a list of grayscale video frames, produces a single fused
 grayscale image that suppresses teacher occlusion, camera PTZ drift
 ghosting, and transient eraser lines while preserving persistent chalk,
 along with local 4x3 chalk-stroke orientation grid descriptors for
@@ -9,7 +9,6 @@ lighting-invariant and partial-erasure-tolerant graphical board matching.
 
 from __future__ import annotations
 
-import io as _io
 import logging
 from collections.abc import Sequence
 from typing import Protocol
@@ -26,7 +25,7 @@ ORIENTATION_BINS = 8
 
 class VideoFrame(Protocol):
     @property
-    def data(self) -> bytes: ...
+    def data(self) -> np.ndarray: ...
 
 
 def fuse_frames(
@@ -37,7 +36,7 @@ def fuse_frames(
     align: bool = True,
     min_persistence: int | None = None,
 ) -> np.ndarray:
-    """Fuse a window of JPEG video frames into one clean blackboard image."""
+    """Fuse a window of grayscale video frames into one clean blackboard image."""
     fused, _ = fuse_frames_with_features(
         frames,
         crop=crop,
@@ -77,53 +76,87 @@ def _fuse_impl(
     align: bool,
     min_persistence: int | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    decoded = [_decode_jpeg(f.data) for f in frames]
-    decoded = [_apply_crop(d, crop) for d in decoded]
-    decoded = [_resize_width(d, max_width) for d in decoded]
-    board_frames = np.stack(decoded, axis=0).astype(np.float32)
+    board_frames = np.stack(
+        [_resize_width(_apply_crop(f.data, crop), max_width) for f in frames], axis=0
+    )
 
     if align:
         board_frames = _fft_align(board_frames)
 
-    bg = np.percentile(board_frames, 30, axis=0).astype(np.float32)
-
-    temp_diff = np.abs(board_frames[1:] - board_frames[:-1])
-    temp_diff = np.pad(temp_diff, ((1, 0), (0, 0), (0, 0)), mode="edge")
-    d_pad = np.pad(temp_diff, ((2, 2), (0, 0), (0, 0)), mode="edge")
-    mov_activity = (
-        d_pad[0:-4] + d_pad[1:-3] + d_pad[2:-2] + d_pad[3:-1] + d_pad[4:]
-    ) / 5.0
-    is_static = mov_activity < 12.0
-
-    grad_y = np.abs(board_frames[:, 1:, :] - board_frames[:, :-1, :])
-    grad_y = np.pad(grad_y, ((0, 0), (1, 0), (0, 0)))
-    grad_x = np.abs(board_frames[:, :, 1:] - board_frames[:, :, :-1])
-    grad_x = np.pad(grad_x, ((0, 0), (0, 0), (1, 0)))
-    spatial_grad = grad_y + grad_x
-
-    is_chalk = (board_frames - bg > 22.0) & (spatial_grad > 14.0) & is_static
-
+    count, height, width = board_frames.shape
+    fused = np.empty((height, width), dtype=np.uint8)
+    valid_chalk = np.empty((height, width), dtype=bool)
     persistence = min_persistence if min_persistence is not None else 5
-    total_count = np.sum(is_chalk, axis=0)
-    cond_persistent = total_count >= persistence
-    cond_fresh_write = is_chalk[-1] & is_chalk[-2] & is_chalk[-3]
-    cond_fresh_erase = is_chalk[0] & is_chalk[1] & is_chalk[2]
-    valid_chalk = cond_persistent | cond_fresh_write | cond_fresh_erase
+    # Bound temporal scratch arrays independently of the image resolution.
+    tile_rows = max(1, 262144 // (count * width))
+    rank = 0.3 * (count - 1)
+    lower = int(rank)
+    fraction = rank - lower
+    for y0 in range(0, height, tile_rows):
+        y1 = min(height, y0 + tile_rows)
+        tile = np.array(
+            np.moveaxis(board_frames[:, y0:y1, :], 0, -1),
+            dtype=np.float32,
+            order="C",
+        )
+        # Contiguous short sorts avoid percentile's strided multi-index partition.
+        ordered = np.sort(tile, axis=-1)
+        low = ordered[..., lower]
+        high = ordered[..., lower + 1]
+        if fraction >= 0.5:
+            bg = high - (high - low) * (1.0 - fraction)
+        else:
+            bg = low + (high - low) * fraction
+        del ordered, low, high
 
-    # np.nanmedian is very slow on full-resolution stacks; sorting once and
-    # taking the two middle valid values gives exactly the same result.
-    counts = np.sum(is_chalk, axis=0)
-    chalk_vals = np.where(is_chalk, board_frames, np.nan)
-    ordered = np.sort(chalk_vals, axis=0)
-    lo = np.maximum(0, (counts - 1) // 2)
-    hi = np.maximum(0, counts // 2)
-    low = np.take_along_axis(ordered, lo[None, ...], axis=0)[0]
-    high = np.take_along_axis(ordered, hi[None, ...], axis=0)[0]
-    chalk_robust = (low + high) / 2.0
-    chalk_robust = np.where(counts == 0, np.nan, chalk_robust)
-    chalk_robust = np.where(np.isnan(chalk_robust), bg, chalk_robust)
+        # The first difference repeats once before the five-frame edge padding.
+        diff = np.abs(np.diff(tile, axis=-1))
+        padded = np.pad(diff, ((0, 0), (0, 0), (3, 2)), mode="edge")
+        activity = (
+            padded[..., :-4]
+            + padded[..., 1:-3]
+            + padded[..., 2:-2]
+            + padded[..., 3:-1]
+            + padded[..., 4:]
+        ) / 5.0
+        is_chalk = activity < 12.0
+        del diff, padded
 
-    fused = np.where(valid_chalk, np.maximum(bg, chalk_robust), bg).astype(np.uint8)
+        # Reuse the activity buffer for vertical and horizontal gradients.
+        np.subtract(tile[1:], tile[:-1], out=activity[1:])
+        if y0:
+            np.subtract(tile[0], board_frames[:, y0 - 1, :].T, out=activity[0])
+        else:
+            activity[0] = 0
+        np.abs(activity, out=activity)
+        grad_x = np.empty_like(tile)
+        np.subtract(tile[:, 1:], tile[:, :-1], out=grad_x[:, 1:])
+        grad_x[:, 0] = 0
+        np.abs(grad_x, out=grad_x)
+        activity += grad_x
+        is_chalk &= activity > 14.0
+        is_chalk &= tile - bg[..., None] > 22.0
+
+        counts = np.sum(is_chalk, axis=-1)
+        valid = (
+            (counts >= persistence)
+            | (is_chalk[..., -1] & is_chalk[..., -2] & is_chalk[..., -3])
+            | (is_chalk[..., 0] & is_chalk[..., 1] & is_chalk[..., 2])
+        )
+        valid_chalk[y0:y1] = valid
+
+        # Only accepted pixels need a chalk median. Zero-count pixels retain bg.
+        selected = valid & (counts > 0)
+        values = tile[selected]
+        values[~is_chalk[selected]] = np.inf
+        values.sort(axis=-1)
+        selected_counts = counts[selected]
+        indices = np.arange(len(selected_counts))
+        low = values[indices, (selected_counts - 1) // 2]
+        high = values[indices, selected_counts // 2]
+        bg[selected] = np.maximum(bg[selected], (low + high) / 2.0)
+        fused[y0:y1] = bg
+
     features = extract_chalk_grid_features(valid_chalk, is_binary_mask=True)
     return fused, features
 
@@ -280,13 +313,6 @@ def chalk_grid_similarity(
     return float(np.mean(patch_scores[:keep]))
 
 
-def _decode_jpeg(data: bytes) -> np.ndarray:
-    img = Image.open(io_bytes(data))
-    if img.mode != "L":
-        img = img.convert("L")
-    return np.asarray(img, dtype=np.uint8)
-
-
 def _apply_crop(arr: np.ndarray, crop: tuple[float, float, float, float]) -> np.ndarray:
     x0, y0, x1, y1 = crop
     h, w = arr.shape
@@ -322,14 +348,19 @@ def _fft_align(frames: np.ndarray, *, estimate_width: int = 640) -> np.ndarray:
     else:
         small = frames
     _n, ah, aw = small.shape
-    ref = small[ref_idx].astype(np.float32)
+    ref = small[ref_idx].astype(np.float32, copy=False)
     win = np.outer(np.hanning(ah), np.hanning(aw)).astype(np.float32)
     F_ref = np.fft.fft2(ref * win)
 
     aligned = np.empty_like(frames)
     for i in range(N):
-        F_cur = np.fft.fft2(small[i].astype(np.float32) * win)
-        cp = (F_ref * np.conj(F_cur)) / (np.abs(F_ref * np.conj(F_cur)) + 1e-12)
+        F_cur = (
+            F_ref
+            if i == ref_idx
+            else np.fft.fft2(small[i].astype(np.float32, copy=False) * win)
+        )
+        cross = F_ref * np.conj(F_cur)
+        cp = cross / (np.abs(cross) + 1e-12)
         r = np.fft.ifft2(cp).real
         r = np.fft.fftshift(r)
         py, px = np.unravel_index(np.argmax(r), r.shape)
@@ -338,7 +369,3 @@ def _fft_align(frames: np.ndarray, *, estimate_width: int = 640) -> np.ndarray:
         aligned[i] = np.roll(frames[i], shift=(dy, dx), axis=(0, 1))
 
     return aligned
-
-
-def io_bytes(data: bytes):
-    return _io.BytesIO(data)

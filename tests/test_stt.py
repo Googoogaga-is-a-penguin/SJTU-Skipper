@@ -7,7 +7,9 @@ import httpx2
 import pytest
 
 from plugins.stt.client import STTClient
-from plugins.stt.errors import SttError
+from plugins.stt.errors import STTError
+from plugins.stt.plugin import _SETTING_SPECS
+from tests.support import FakeSettings
 
 
 def observe_retry_wait(
@@ -71,11 +73,14 @@ def test_bounded_structured_retry(
         settings["stt.max_attempts"] = limit
         if attempts > 1:
             attempts = limit
-    client = STTClient.create(settings.get, transport=httpx2.MockTransport(handler))
+    client = STTClient.create(
+        FakeSettings(settings, specs=_SETTING_SPECS).get,
+        transport=httpx2.MockTransport(handler),
+    )
     delays: list[float] = []
     monkeypatch.setattr(client._cancel, "wait", delays.append)
     try:
-        with pytest.raises(SttError) as error:
+        with pytest.raises(STTError) as error:
             client.transcribe(b"wav", language="Chinese", context="")
         assert error.value.status_code == status
         assert len(calls) == attempts
@@ -118,7 +123,7 @@ def test_http_transport_error_retries(
     client = STTClient("http://test", transport=httpx2.MockTransport(handler))
     monkeypatch.setattr(client._cancel, "wait", lambda _delay: False)
     try:
-        with pytest.raises(SttError) as error:
+        with pytest.raises(STTError) as error:
             client.transcribe(b"wav", language="Chinese", context="")
         assert calls == attempts
         assert isinstance(error.value.__cause__, failure or ValueError)
@@ -144,7 +149,7 @@ def test_http_close_interrupts_retry_wait(monkeypatch: pytest.MonkeyPatch) -> No
             assert entered.wait(2)
         finally:
             client.close()
-        with pytest.raises(SttError):
+        with pytest.raises(STTError):
             result.result(timeout=2)
     assert calls == 1
 
@@ -198,7 +203,7 @@ def test_step_transcription_offsets_tail_and_rejects_incomplete_upload(
             CancellationEvent(),
         )
         if duration_ms == 400:
-            with pytest.raises(SttError):
+            with pytest.raises(STTError):
                 plugin._transcribe(ctx, b"\x00\x00" * 8000, 12, 16000)
         else:
             assert plugin._transcribe(ctx, b"\x00\x00" * 8000, 12, 16000) == [

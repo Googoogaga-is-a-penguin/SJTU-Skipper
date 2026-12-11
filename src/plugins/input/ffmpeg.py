@@ -1,59 +1,5 @@
 from __future__ import annotations
 
-import logging
-
-_log = logging.getLogger("lecture_agent.plugins.input.ffmpeg")
-
-_SOI = bytes([0xFF, 0xD8])
-_EOI = bytes([0xFF, 0xD9])
-
-
-class JPEGParseError(ValueError):
-    """Raised when JPEG frame parsing fails on corrupted data."""
-
-
-def split_jpeg_frames(data: bytes) -> list[bytes]:
-    """Extract complete JPEG frames from a raw byte stream.
-
-    A JPEG frame starts with SOI (``FF D8``) and ends with EOI (``FF D9``).
-    Data between EOI and the next SOI is discarded (padding/partial frames).
-    Any leading bytes before the first SOI are silently dropped.
-
-    Handles sticky/half-frame scenarios: if the stream ends without EOI after
-    the last SOI, that trailing data is buffered for the next call (not
-    returned).
-
-    Returns the list of complete JPEG frames found.
-    """
-    frames: list[bytes] = []
-    offset = 0
-    n = len(data)
-
-    while offset < n:
-        soi_pos = data.find(_SOI, offset)
-        if soi_pos < 0:
-            break
-        eoi_pos = data.find(_EOI, soi_pos + 2)
-        if eoi_pos < 0:
-            break
-        frames.append(data[soi_pos : eoi_pos + 2])
-        offset = eoi_pos + 2
-
-    return frames
-
-
-def iter_jpeg_frames(data: bytes) -> list[bytes]:
-    """Alias for split_jpeg_frames; returns complete frames, drops garbage."""
-    return split_jpeg_frames(data)
-
-
-def has_complete_frame(data: bytes) -> bool:
-    """Return True if *data* contains at least one SOI-EOI pair."""
-    soi = data.find(_SOI)
-    if soi < 0:
-        return False
-    return data.find(_EOI, soi + 2) >= 0
-
 
 def _append_http_headers(cmd: list[str], headers: dict[str, str] | None) -> None:
     """Append HTTP-only ffmpeg options as a single ``-headers`` blob."""
@@ -100,6 +46,10 @@ def build_audio_cmd(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
             "-i",
             url,
             "-vn",
@@ -128,23 +78,8 @@ def build_video_cmd(
     headers: dict[str, str] | None = None,
     live: bool = False,
 ) -> list[str]:
-    """Build an ffmpeg command that outputs MJPEG frames on stdout.
+    """Build an ffmpeg command that outputs lossless grayscale PGM frames."""
 
-    Parameters
-    ----------
-    url:
-        Input URL (FLV for live, mp4 for VOD).
-    fps:
-        Output frame rate.
-    width:
-        Output frame width (height is auto-scaled).
-    extra_args:
-        Additional ffmpeg arguments.
-    headers:
-        HTTP headers.
-    live:
-        If True, add low-latency flags for live streaming.
-    """
     cmd = ["ffmpeg"]
     _append_http_headers(cmd, headers)
     if live:
@@ -162,7 +97,19 @@ def build_video_cmd(
                 "0",
             ]
         )
-    cmd.extend(["-hide_banner", "-loglevel", "error", "-i", url])
+    cmd.extend(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-i",
+            url,
+        ]
+    )
     video_filter = f"fps={fps}"
     if width > 0:
         video_filter += f",scale={width}:-1"
@@ -172,9 +119,11 @@ def build_video_cmd(
             "-vf",
             video_filter,
             "-c:v",
-            "mjpeg",
-            "-q:v",
-            "3",
+            "pgm",
+            "-threads",
+            "1",
+            "-pix_fmt",
+            "gray",
             "-f",
             "image2pipe",
         ]

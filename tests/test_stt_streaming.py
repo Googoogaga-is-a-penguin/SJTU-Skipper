@@ -12,7 +12,7 @@ import pytest
 
 from core.scheduler import GroupChannel, StepContext, StepWorkspace
 from core.scheduler.models import CancellationEvent
-from plugins.stt.errors import SttError
+from plugins.stt.errors import STTError
 from plugins.stt.plugin import STTPlugin
 from tests.support import FakeSettings, plugin_context
 
@@ -103,22 +103,13 @@ class StreamingProvider:
 
 
 @pytest.mark.parametrize("short", [False, True])
-def test_recording_stream_keeps_contiguous_audio_across_parts(
-    tmp_path, monkeypatch, short
-):
+def test_recording_stream_reads_prepared_audio(tmp_path, monkeypatch, short):
     provider = StreamingProvider(short)
     monkeypatch.setattr(
         "plugins.stt.plugin.providers.create_provider", lambda *args, **kwargs: provider
     )
-    decoded = []
     pcm = b"\x01\x00" * 8000
 
-    def read_audio(path, start, duration, *, ctx):
-        decoded.append((path, start, duration))
-        yield pcm[:7000]
-        yield pcm[7000:]
-
-    monkeypatch.setattr("plugins.input.sources.read_audio", read_audio)
     plugin = STTPlugin()
     plugin.setup(plugin_context(tmp_path, "stt", services={"settings": FakeSettings()}))
     progress = []
@@ -136,20 +127,12 @@ def test_recording_stream_keeps_contiguous_audio_across_parts(
     provider.socket.send = send_with_progress
     try:
         with StepWorkspace(tmp_path, "lecture", "prepare", "stt_0000") as workspace:
-            workspace.path("media.json").write_text(
-                json.dumps(
-                    {
-                        "parts": [
-                            {"path": "a", "start": 0, "end": 0.5, "media_start": 0},
-                            {"path": "b", "start": 0.5, "end": 1, "media_start": 0},
-                        ]
-                    }
-                )
-            )
+            workspace.path("audio").mkdir()
+            workspace.path("audio/stt_0000.pcm").write_bytes(pcm + pcm)
             ctx = context(workspace)
             ctx.progress_reporter = progress.append
             if short:
-                with pytest.raises(SttError):
+                with pytest.raises(STTError):
                     plugin.run_stt_chunk(ctx, 0, 1)
                 assert not workspace.path("stt/stt_0000.jsonl").exists()
             else:
@@ -164,7 +147,6 @@ def test_recording_stream_keeps_contiguous_audio_across_parts(
                 assert progress[0] == {"completed": 0, "total": 1, "unit": "seconds"}
                 assert progress[-1] == {"completed": 1, "total": 1, "unit": "seconds"}
                 assert any(0 < item["completed"] < 1 for item in progress)
-        assert decoded == [("a", 0, 0.5), ("b", 0, 0.5)]
         assert provider.socket.sent == pcm + pcm
         assert max(provider.socket.frames) <= 6400
         assert provider.options == [
@@ -175,9 +157,97 @@ def test_recording_stream_keeps_contiguous_audio_across_parts(
         plugin.teardown()
 
 
-def test_batch_provider_reuses_connection_and_joins_decoder_boundaries(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("stalled", [False, True])
+def test_finish_wait_respects_stream_mode(tmp_path, monkeypatch, stalled, offline):
+    provider = StreamingProvider()
+    clock = [0.0]
+    updates = iter(
+        [{"type": "progress", "processed_ms": 50}]
+        if stalled
+        else [
+            {"type": "progress", "processed_ms": 50},
+            {"type": "progress", "processed_ms": 100},
+            {"type": "progress", "processed_ms": 150},
+            {"type": "final", "start_ms": 0, "end_ms": 200, "text": "Words"},
+            {"type": "done", "processed_ms": 200},
+        ]
+    )
+
+    class Condition(threading.Condition):
+        def wait(self, timeout=None):
+            clock[0] += 0.6
+            event = next(updates, None)
+            if event is None:
+                return super().wait(0.001)
+            provider.socket.events.put(event)
+            assert super().wait(1), "The receiver did not handle the scheduled event"
+            return True
+
+    monkeypatch.setattr(
+        "plugins.stt.plugin.threading",
+        SimpleNamespace(
+            Condition=Condition,
+            Event=threading.Event,
+            Thread=threading.Thread,
+            Lock=threading.Lock,
+        ),
+    )
+    monkeypatch.setattr(
+        "plugins.stt.plugin.time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    monkeypatch.setattr(provider.socket, "send", provider.socket.sent.extend)
+    monkeypatch.setattr(provider.socket, "finish", lambda: None)
+    monkeypatch.setattr(
+        "plugins.stt.plugin.providers.create_provider", lambda *args, **kwargs: provider
+    )
+    plugin = STTPlugin()
+    plugin.setup(
+        plugin_context(
+            tmp_path, "stt", services={"settings": FakeSettings({"stt.timeout": 1})}
+        )
+    )
+    progress = []
+    try:
+        with StepWorkspace(tmp_path, "lecture", "prepare", "stt_0000") as workspace:
+            workspace.path("audio").mkdir()
+            workspace.path("audio/stt_0000.pcm").write_bytes(b"\x01\x00" * 3200)
+            ctx = context(workspace)
+            ctx.progress_reporter = progress.append
+            if stalled:
+                with pytest.raises(STTError) as raised:
+                    plugin._stream(
+                        ctx,
+                        provider,
+                        [b"\x01\x00" * 3200],
+                        0,
+                        offline=offline,
+                        publish=lambda records: None,
+                        stop_input=lambda: None,
+                        progress=lambda value: None,
+                    )
+                assert not raised.value.connection_failed
+                assert not workspace.path("stt/stt_0000.jsonl").exists()
+            else:
+                records = []
+                plugin._stream(
+                    ctx,
+                    provider,
+                    [b"\x01\x00" * 3200],
+                    0,
+                    offline=offline,
+                    publish=records.extend,
+                    stop_input=lambda: None,
+                    progress=lambda value: progress.append(value),
+                )
+                assert records == [{"start": 0, "end": 0.2, "text": "Words"}]
+                assert progress[-1] == 0.2
+            assert clock[0] > 1
+    finally:
+        plugin.teardown()
+
+
+def test_batch_provider_reuses_connection_for_prepared_audio(tmp_path, monkeypatch):
     calls = []
     closed = []
 
@@ -210,25 +280,13 @@ def test_batch_provider_reuses_connection_and_joins_decoder_boundaries(
 
     monkeypatch.setattr("plugins.stt.plugin.providers.create_provider", create)
 
-    def read_audio(path, start, duration, *, ctx):
-        yield b"\x01\x00" * round(duration * 16000)
-
-    monkeypatch.setattr("plugins.input.sources.read_audio", read_audio)
     plugin = STTPlugin()
     plugin.setup(plugin_context(tmp_path, "stt", services={"settings": FakeSettings()}))
     progress = []
     try:
         with StepWorkspace(tmp_path, "lecture", "prepare", "stt_0000") as workspace:
-            workspace.path("media.json").write_text(
-                json.dumps(
-                    {
-                        "parts": [
-                            {"path": "a", "start": 10, "end": 10.5, "media_start": 0},
-                            {"path": "b", "start": 10.5, "end": 11.5, "media_start": 0},
-                        ]
-                    }
-                )
-            )
+            workspace.path("audio").mkdir()
+            workspace.path("audio/stt_0000.pcm").write_bytes(b"\x01\x00" * 24000)
             ctx = context(workspace)
             ctx.progress_reporter = progress.append
             plugin.run_stt_chunk(ctx, 10, 11.5)

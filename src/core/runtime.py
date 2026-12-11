@@ -11,7 +11,7 @@ from typing import Any
 
 from config import AppConfig
 
-from .agent_types import IpcMethod
+from .agent_types import IPCMethod
 from .events import Clock, EventBus
 from .meta import MetaRegistry
 from .plugin import Plugin, PluginContext, PluginManager, resolve_plugin_spec
@@ -47,10 +47,10 @@ class LLMProxy:
     def list_roles(self) -> list[dict[str, Any]]:
         return self._service().list_roles()
 
-    def call(self, method: IpcMethod, **params: Any) -> dict[str, Any]:
+    def call(self, method: IPCMethod, **params: Any) -> dict[str, Any]:
         return self._service().call(method, **params)
 
-    def stream(self, method: IpcMethod, **params: Any):
+    def stream(self, method: IPCMethod, **params: Any):
         return self._service().stream(method, **params)
 
     def cancel(self, session_id: str):
@@ -205,6 +205,9 @@ def build_runtime(
     scheduler = SchedulerEngine(
         config.data_dir,
         on_state_change=on_state_change,
+        on_progress=lambda update: bus.emit(
+            "scheduler.progress", **update.model_dump(exclude_none=True)
+        ),
         on_error=lambda message: bus.emit("toast", level="error", message=message),
     )
 

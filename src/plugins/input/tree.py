@@ -23,12 +23,6 @@ class LiveState(StrEnum):
     ENDED = "已结束"
 
 
-class TreeBadge(StrEnum):
-    LIVE = "live"
-    UPCOMING = "upcoming"
-    ENDED = "ended"
-
-
 _TIME_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%dT%H:%M:%S",
@@ -266,12 +260,7 @@ def _live_group_child(
     states = [live_state(part.get("begin"), part.get("end"), now=now) for part in parts]
     if not any(states):
         return None
-    if LiveState.LIVE in states:
-        state = LiveState.LIVE
-    elif LiveState.UPCOMING in states:
-        state = LiveState.UPCOMING
-    else:
-        state = LiveState.ENDED
+    live = LiveState.LIVE in states
 
     # Open the part that is live now, else the next upcoming one, else the last.
     active = None
@@ -307,13 +296,7 @@ def _live_group_child(
         "id": child_id,
         "label": label,
         "subtitle": subtitle,
-        "badge": state,
-        "badge_class": TreeBadge.LIVE
-        if state == LiveState.LIVE
-        else TreeBadge.ENDED
-        if state == LiveState.ENDED
-        else TreeBadge.UPCOMING,
-        "live": state == LiveState.LIVE,
+        "live": live,
         "action": {
             "action": "input.open_class",
             "value": {

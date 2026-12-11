@@ -106,7 +106,7 @@ def test_ask_persists_separate_answer_and_fold(ask_env, tmp_path, intensity):
     run_answers(plugin, ctx, tmp_path)
     items = json.loads(plugin._qa_path("lecture").read_text())
     (item,) = items
-    assert item["id"] == result["qa_id"]
+    assert item["id"] == result["data"]["id"]
     assert item["answer"] == agent.results[0].final_message
     assert item["status"] == "done"
     assert item["collapsed"] is True
@@ -134,7 +134,7 @@ def test_delete_question_removes_descendants_only(ask_env):
                 "question": question,
                 "parent_qa_id": parent,
             },
-        )["qa_id"]
+        )["data"]["id"]
 
     parent = ask("Parent")
     child = ask("Child", parent)
@@ -194,7 +194,7 @@ def test_followup_keeps_parent_relation_with_unrelated_latest_answer(ask_env, tm
             "target_path": "note_knowledge.md",
             "question": "Parent question",
         },
-    )["qa_id"]
+    )["data"]["id"]
     plugin.update_qa("lecture", parent, answer="Essential parent answer", status="done")
     unrelated = ctx.require("ask").ask(
         "lecture",
@@ -202,7 +202,7 @@ def test_followup_keeps_parent_relation_with_unrelated_latest_answer(ask_env, tm
             "target_path": "note_knowledge.md",
             "question": "Unrelated",
         },
-    )["qa_id"]
+    )["data"]["id"]
     plugin.update_qa("lecture", unrelated, answer="Unrelated text" * 100, status="done")
     child = ctx.require("ask").ask(
         "lecture",
@@ -211,7 +211,7 @@ def test_followup_keeps_parent_relation_with_unrelated_latest_answer(ask_env, tm
             "parent_qa_id": parent,
             "question": "Explain that",
         },
-    )["qa_id"]
+    )["data"]["id"]
     run_answers(plugin, ctx, tmp_path)
     items = {item["id"]: item for item in plugin._read(plugin._qa_path("lecture"))}
     assert items[child]["parent_qa_id"] == parent
@@ -227,7 +227,7 @@ def test_question_dag_is_fixed_and_parent_ordered(ask_env):
             "target_path": "note_knowledge.md",
             "question": "Parent",
         },
-    )["qa_id"]
+    )["data"]["id"]
     original = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
     child = ctx.require("ask").ask(
         "lecture",
@@ -236,7 +236,7 @@ def test_question_dag_is_fixed_and_parent_ordered(ask_env):
             "question": "Child",
             "parent_qa_id": first,
         },
-    )["qa_id"]
+    )["data"]["id"]
     unchanged = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
     assert unchanged == original
     groups = {group.id: group for group in plugin._groups("lecture")}
@@ -261,7 +261,7 @@ def test_concurrent_answers_preserve_other_answers_and_new_questions(
                 "target_path": "note_knowledge.md",
                 "question": question,
             },
-        )["qa_id"]
+        )["data"]["id"]
 
     first, second = ask("One"), ask("Two")
     barrier = Barrier(2)
@@ -309,7 +309,7 @@ def test_cancelled_question_does_not_replace_completed_answer(
     def ask(question):
         return ctx.require("ask").ask(
             "lecture", {"target_path": "note_knowledge.md", "question": question}
-        )["qa_id"]
+        )["data"]["id"]
 
     first, second = ask("Done"), ask("Cancel")
     preserved = "Preserved answer"
@@ -345,14 +345,14 @@ def test_completed_batch_schedules_only_new_pending_questions(ask_env, tmp_path)
             "target_path": "note_knowledge.md",
             "question": "First batch",
         },
-    )["qa_id"]
+    )["data"]["id"]
     next_question = ctx.require("ask").ask(
         "lecture",
         {
             "target_path": "note_knowledge.md",
             "question": "Next batch",
         },
-    )["qa_id"]
+    )["data"]["id"]
     phase = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
     for group in plugin._groups("lecture", phase):
         (step,) = group.steps

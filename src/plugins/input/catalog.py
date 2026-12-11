@@ -76,20 +76,15 @@ class Catalog:
     def _cat(self) -> SJTUCatalog:
         with self._lock:
             if self._sjt_cat is None:
-                token = str(self._settings.get("input.canvas_token", "") or "")
-                base_url = str(
-                    self._settings.get(
-                        "input.canvas_base_url", "https://oc.sjtu.edu.cn"
-                    )
-                    or "https://oc.sjtu.edu.cn"
-                )
+                token = str(self._settings.get("input.canvas_token") or "")
+                base_url = str(self._settings.get("input.canvas_base_url"))
                 # The settings service is the single source of truth; do not fall
                 # back to a hidden environment read here.
                 self._sjt_cat = SJTUCatalog(token=token, base_url=base_url)
             return self._sjt_cat
 
     def has_token(self) -> bool:
-        return bool(self._settings.get("input.canvas_token", ""))
+        return bool(self._settings.get("input.canvas_token"))
 
     def list_courses(self) -> list[dict[str, Any]]:
         return self._cached(

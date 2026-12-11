@@ -2,7 +2,7 @@
 import { FolderOpen, Play, Trash2, X } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
 import { requestJson } from "../../api/client";
-import type { StartClassRequest } from "../../api/schemas";
+import type { SettingsResponse, StartClassRequest } from "../../api/schemas";
 import { appStore } from "../../stores/app";
 import AppButton from "../../components/AppButton.vue";
 import AppPanel from "../../components/AppPanel.vue";
@@ -13,6 +13,26 @@ const selection = ref<{ title?: string } | null>(null);
 const busy = ref(false);
 const error = ref("");
 const autoNote = ref(true);
+const chunksEnabled = ref<boolean | null>(null);
+const savingChunks = ref(false);
+async function loadChunkSetting(): Promise<void> {
+  const settings = await requestJson<SettingsResponse>("GET", "/api/settings");
+  chunksEnabled.value = (settings.values["notes.chunks_enabled"] as boolean | undefined) ?? null;
+}
+async function setChunksEnabled(event: Event): Promise<void> {
+  savingChunks.value = true;
+  try {
+    const settings = await requestJson<SettingsResponse>("PUT", "/api/settings", {
+      values: { "notes.chunks_enabled": (event.target as HTMLInputElement).checked },
+    });
+    chunksEnabled.value = settings.values["notes.chunks_enabled"] as boolean;
+  } catch (cause) {
+    appStore.toast(cause instanceof Error ? cause.message : String(cause), "error");
+    (event.target as HTMLInputElement).checked = chunksEnabled.value === true;
+  } finally {
+    savingChunks.value = false;
+  }
+}
 const classId = computed(() => appStore.state.selectedClassId);
 const title = computed(
   () => selection.value?.title ?? String(prepare.value?.meta.title ?? classId.value),
@@ -22,12 +42,7 @@ const prepare = computed(() =>
     (phase) => phase.class_id === classId.value && phase.phase === "prepare",
   ),
 );
-const running = computed(
-  () =>
-    !!prepare.value &&
-    prepare.value.state !== "completed" &&
-    !prepare.value.groups.some((group) => group.steps.some((step) => step.error)),
-);
+const running = computed(() => !!prepare.value && prepare.value.state !== "completed");
 async function load(): Promise<void> {
   const id = classId.value;
   selection.value = null;
@@ -96,6 +111,11 @@ async function clearPrepare(): Promise<void> {
 }
 const { schedule } = useViewUpdates(load, () => false);
 watch(classId, schedule, { immediate: true });
+const { schedule: scheduleChunkSetting } = useViewUpdates(
+  loadChunkSetting,
+  (event) => event.type === "settings.updated",
+);
+scheduleChunkSetting();
 </script>
 
 <template>
@@ -113,6 +133,15 @@ watch(classId, schedule, { immediate: true });
         }}
       </p>
       <PrepareProgress v-if="prepare" :phase="prepare" />
+      <AppFormField id="chunks-enabled" label="生成分段笔记" checkbox>
+        <input
+          id="chunks-enabled"
+          type="checkbox"
+          :checked="chunksEnabled === true"
+          :disabled="chunksEnabled === null || savingChunks"
+          @change="setChunksEnabled"
+        >
+      </AppFormField>
       <AppFormField id="auto-note" label="预处理后自动生成笔记" checkbox>
         <input id="auto-note" v-model="autoNote" type="checkbox" :disabled="busy || running">
       </AppFormField>

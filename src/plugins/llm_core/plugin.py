@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Any
 
 from agent_runtime.client import RuntimeClient
-from core.agent_types import IpcMethod
+from core.agent_types import IPCMethod
 from core.plugin import Plugin, PluginContext
 from integrations.opencode_go import (
     OpenCodeGoError,
@@ -59,10 +59,10 @@ class LLMService:
             raise RuntimeError("The LLM runtime is unavailable")
         return runtime
 
-    def call(self, method: IpcMethod, **params: Any) -> dict[str, Any]:
+    def call(self, method: IPCMethod, **params: Any) -> dict[str, Any]:
         return self._plugin._call(method, **params)
 
-    def stream(self, method: IpcMethod, **params: Any):
+    def stream(self, method: IPCMethod, **params: Any):
         return self._runtime().stream(method, **params)
 
     def register_role(self, owner, role, title, *, input=("text",)):
@@ -90,7 +90,7 @@ class LLMService:
         return self._plugin.catalog()
 
     def configure(self, models, roles):
-        self._plugin._call(IpcMethod.CONFIGURE, models=models, roles=roles)
+        self._plugin._call(IPCMethod.CONFIGURE, models=models, roles=roles)
         return self.catalog()
 
     def discover(self, provider):
@@ -141,7 +141,7 @@ class LLMPlugin(Plugin):
 
     def setup(self, ctx: PluginContext) -> None:
         self._settings = ctx.require("settings")
-        ctx.scheduler.register_pool(self.id, "llm", "LLM", default_limit=8)
+        ctx.scheduler.register_pool(self.id, "llm", "LLM", default_limit=32)
         self._telemetry = ctx.service("telemetry")
         runtime = RuntimeClient(
             ctx.data_dir, settings=self._settings, telemetry=self._telemetry
@@ -156,14 +156,14 @@ class LLMPlugin(Plugin):
         ctx.register_service("llm", service)
 
     def catalog(self) -> dict[str, Any]:
-        result = self._call(IpcMethod.CATALOG)
+        result = self._call(IPCMethod.CATALOG)
         with self._login_lock:
             result["login"] = self._login_state()
             result["login_status"] = self._login_status
         return result
 
     def discover(self, provider: str) -> dict[str, Any]:
-        return self._call(IpcMethod.DISCOVER, provider=provider)
+        return self._call(IPCMethod.DISCOVER, provider=provider)
 
     def named_provider(self, provider: str) -> dict[str, Any]:
         return next(
@@ -178,33 +178,33 @@ class LLMPlugin(Plugin):
         if set(definition) <= {"baseUrl", "api", "auth"}:
             if "baseUrl" in definition:
                 definition["base_url"] = definition.pop("baseUrl")
-            return self._call(IpcMethod.PROVIDER_SET, id=provider, **definition)
-        catalog = self._call(IpcMethod.CATALOG)
+            return self._call(IPCMethod.PROVIDER_SET, id=provider, **definition)
+        catalog = self._call(IPCMethod.CATALOG)
         current = catalog["definitions"]["models"]["providers"].get(provider, {})
         return self._call(
-            IpcMethod.PROVIDER_SET, id=provider, definition={**current, **definition}
+            IPCMethod.PROVIDER_SET, id=provider, definition={**current, **definition}
         )
 
     def remove_provider(self, provider: str) -> dict[str, Any]:
-        return self._call(IpcMethod.PROVIDER_REMOVE, provider=provider)
+        return self._call(IPCMethod.PROVIDER_REMOVE, provider=provider)
 
     def set_models(
         self, provider: str, models: list[Mapping[str, Any]]
     ) -> dict[str, Any]:
-        return self._call(IpcMethod.MODELS_SET, provider=provider, models=models)
+        return self._call(IPCMethod.MODELS_SET, provider=provider, models=models)
 
     def set_role(self, role: str, selector: str) -> dict[str, Any]:
-        return self._call(IpcMethod.ROLE_SET, role=role, selector=selector)
+        return self._call(IPCMethod.ROLE_SET, role=role, selector=selector)
 
     def set_credentials(self, provider: str, key: str) -> dict[str, Any]:
         return (
-            self._call(IpcMethod.CREDENTIALS, provider=provider, key=key)
+            self._call(IPCMethod.CREDENTIALS, provider=provider, key=key)
             if key.strip()
             else self.delete_credentials(provider)
         )
 
     def delete_credentials(self, provider: str) -> dict[str, Any]:
-        return self._call(IpcMethod.LOGOUT, provider=provider)
+        return self._call(IPCMethod.LOGOUT, provider=provider)
 
     def opencode_login(self, provider: str, *, force: bool = False) -> dict[str, Any]:
         result = self._start_login(provider, force=force)
@@ -235,11 +235,11 @@ class LLMPlugin(Plugin):
             self._runtime.close()
         self._runtime = None
 
-    def _call(self, method: IpcMethod, **params: Any) -> dict[str, Any]:
+    def _call(self, method: IPCMethod, **params: Any) -> dict[str, Any]:
         if self._runtime is None:
             raise RuntimeError("The LLM runtime is unavailable")
         result = self._runtime.call(method, **params)
-        if method == IpcMethod.INFO:
+        if method == IPCMethod.INFO:
             result["roles"] = {
                 role: resolved for role, resolved in result.get("roles", {}).items()
             }
@@ -279,7 +279,7 @@ class LLMPlugin(Plugin):
         try:
             providers_by_id = {
                 item["id"]: item
-                for item in self._call(IpcMethod.INFO).get("providers", [])
+                for item in self._call(IPCMethod.INFO).get("providers", [])
             }
             item = providers_by_id.get(provider, {})
             if item.get("configured"):
@@ -357,7 +357,7 @@ class LLMPlugin(Plugin):
                         if login.cancel.is_set():
                             return
                         self._call(
-                            IpcMethod.IMPORT_CREDENTIALS,
+                            IPCMethod.IMPORT_CREDENTIALS,
                             provider=login.provider,
                             credential={
                                 "type": CredentialType.OAUTH,
