@@ -95,13 +95,14 @@ def test_check_gate_targets_note(stc_runtime, tmp_path):
     assert (tmp_path / "note.md").read_text(encoding="utf-8") == "显著。\n"
 
 
-def test_disable_preserves_live_callback(stc_runtime, tmp_path):
+@pytest.mark.parametrize("role", ["note_writer", "ask_instant", "ask_research"])
+def test_disable_preserves_live_callback(stc_runtime, tmp_path, role):
     runtime, agent, sdk = stc_runtime
     session, workspace = review_session(agent, tmp_path)
     settings = runtime.services.require("settings")
     settings.set("document_stc.enabled", False)
     assert runtime.bus.flush()
-    fresh = agent.create_session("disabled", role="note_writer")
+    fresh = agent.create_session("disabled", role=role)
     assert sdk.sessions[fresh.id]["extensions"]["prompts"] == []
     result = callback(
         sdk,
@@ -123,13 +124,14 @@ def test_disable_preserves_live_callback(stc_runtime, tmp_path):
     assert sdk.sessions[plain.id]["extensions"]["tools"] == []
 
 
-def test_tool_is_review_only(stc_runtime, tmp_path):
+@pytest.mark.parametrize("role", ["note_chunk", "ask_instant", "ask_research"])
+def test_tool_is_review_only(stc_runtime, tmp_path, role):
     _, agent, sdk = stc_runtime
     session, _ = review_session(agent, tmp_path)
     writer = sdk.sessions[session.id]["extensions"]
     assert writer["tools"] == []
     assert [tool["name"] for tool in writer["reviewer"]["tools"]] == ["check_stc"]
-    chunk = agent.create_session("chunk", role="note_chunk")
+    chunk = agent.create_session("chunk", role=role)
     assert sdk.sessions[chunk.id]["extensions"]["tools"] == []
     plain = agent.create_session("plain")
     assert sdk.sessions[plain.id]["extensions"]["prompts"] == []

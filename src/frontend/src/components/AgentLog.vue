@@ -90,6 +90,10 @@ function blockIcon(block: ExecutionBlock) {
   return block.kind === "user" ? MessageSquare : Bot;
 }
 function preview(block: ExecutionBlock) {
+  if (block.status === "streaming" || block.status === "running") {
+    const text = blockText(block).trimEnd();
+    return text.slice(text.lastIndexOf("\n") + 1);
+  }
   return (
     blockText(block)
       .trim()
@@ -231,7 +235,9 @@ watch([classId, phase, stepId], schedule, { immediate: true });
               <ChevronRight class="disclosure-icon" :size="14" aria-hidden="true" />
               <component :is="blockIcon(block)" :size="16" aria-hidden="true" />
               <span class="block-label">{{ blockLabel(block) }}</span>
-              <span v-if="preview(block)" class="execution-preview">{{ preview(block) }}</span>
+              <span v-if="preview(block)" class="execution-preview"
+                ><span>{{ preview(block) }}</span></span
+              >
               <span
                 v-if="block.status && block.status !== 'completed'"
                 class="status"
@@ -301,7 +307,7 @@ watch([classId, phase, stepId], schedule, { immediate: true });
   overflow: hidden;
 }
 .agent-log.inline {
-  height: min(28rem, 60vh);
+  height: auto;
   padding: 0.75rem;
 }
 .agent-toolbar {
@@ -316,6 +322,10 @@ watch([classId, phase, stepId], schedule, { immediate: true });
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+}
+.agent-log.inline .entries {
+  flex: none;
+  height: clamp(24rem, 60vh, 48rem);
 }
 .agent-toolbar {
   flex-shrink: 0;
@@ -395,6 +405,14 @@ summary > svg {
   overflow: hidden;
   color: var(--muted);
   font-size: 0.8rem;
+}
+.execution-block:is([data-status="streaming"], [data-status="running"]) .execution-preview {
+  display: flex;
+  justify-content: flex-end;
+}
+.execution-block:is([data-status="streaming"], [data-status="running"]) .execution-preview > span {
+  flex-shrink: 0;
+  min-width: 100%;
 }
 .execution-block[open] .execution-preview {
   visibility: hidden;
