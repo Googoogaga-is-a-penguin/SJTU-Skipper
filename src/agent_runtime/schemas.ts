@@ -9,6 +9,7 @@ export enum AgentRole {
   NOTE_REVISION = "note_revision",
   ASK_INSTANT = "ask_instant",
   ASK_RESEARCH = "ask_research",
+  MANIM_VIDEO = "manim_video",
   COMPACTION = "compaction",
 }
 
@@ -137,6 +138,9 @@ export const generateInputSchema = type({
   "max_tokens?": type("number.integer > 0").or("null"),
   "temperature?": finiteNumber.atLeast(0).or("null"),
   "loop_max_attempts?": "number.integer > 0",
+  "timeout_ms?": "0 < number.integer <= 2147483647",
+  "expected_model?": nonemptyString,
+  "expected_reasoning?": "string | null",
   "reasoning?": type
     .enumerated(Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max)
     .or(type.enumerated(...Object.values(ReasoningMode))),

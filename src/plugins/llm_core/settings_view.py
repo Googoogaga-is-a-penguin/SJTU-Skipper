@@ -73,6 +73,7 @@ ROLE_TITLES: dict[str, str] = {
     "note_review": "笔记审阅",
     "note_revision": "笔记修订",
     "board_recognition": "板书识别",
+    "manim_video": "Manim 视频",
     "compaction": "上下文压缩",
 }
 
@@ -815,6 +816,10 @@ class SettingsView:
             if name == "board_recognition":
                 status = (
                     "图像可用" if image_ok(self.catalog, name) else "缺少 image 输入"
+                )
+            if name == "manim_video":
+                status = (
+                    "图像可用" if image_ok(self.catalog, name) else "仅文本 · 画面审阅不可用"
                 )
             rows.append(
                 {

@@ -74,6 +74,67 @@ test("generation honors disabled thinking", async () => {
   }
 });
 
+test("Manim inherits an existing role, then uses its saved model and credentials", async () => {
+  let auth: string | null = null;
+  let calls = 0;
+  const server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      ++calls;
+      auth = request.headers.get("authorization");
+      const body = await request.json();
+      if (JSON.stringify(body).includes("Slow Manim request")) await Bun.sleep(500);
+      return sse(modelText("Manim screenplay"));
+    },
+  });
+  const root = await mkdtemp(path.join(tmpdir(), "runtime-manim-"));
+  const runtime = new Runtime(root);
+  const emit = () => {};
+  try {
+    await runtime.dispatch(IpcMethod.CONFIGURE, {
+      models: JSON.stringify({
+        providers: {
+          deepseek: {
+            api: "openai-completions",
+            auth: "apiKey",
+            baseUrl: "http://127.0.0.1:" + server.port + "/v1",
+            models: [{ id: "deepseek-flash", reasoning: true, input: ["text", "image"] }],
+          },
+        },
+      }),
+      roles: "default: deepseek/deepseek-flash:off",
+    }, emit);
+    const inherited = await runtime.dispatch(IpcMethod.CATALOG, {}, emit);
+    expect(inherited).toHaveProperty("selectors.manim_video", "@default");
+    await runtime.dispatch(IpcMethod.CREDENTIALS, { provider: "deepseek", key: "test-project-key" }, emit);
+    const configured = await runtime.dispatch(IpcMethod.ROLE_SET, {
+      role: AgentRole.MANIM_VIDEO,
+      selector: "deepseek/deepseek-flash:high",
+    }, emit);
+    expect(configured).toHaveProperty("selectors.manim_video", "deepseek/deepseek-flash:high");
+    const request = {
+      role: AgentRole.MANIM_VIDEO,
+      messages: [{ role: "user", content: "Plan the video" }],
+      expected_model: "deepseek/deepseek-flash",
+      expected_reasoning: "high",
+      timeout_ms: 3000,
+    };
+    await expect(runtime.dispatch(IpcMethod.GENERATE, request, emit))
+      .resolves.toHaveProperty("content", "Manim screenplay");
+    expect(auth).toBe("Bearer test-project-key");
+    await expect(runtime.dispatch(IpcMethod.GENERATE, { ...request, expected_reasoning: "off" }, emit))
+      .rejects.toThrow("模型或思考级别已变更");
+    expect(calls).toBe(1);
+    await expect(runtime.dispatch(IpcMethod.GENERATE, {
+      ...request, messages: [{ role: "user", content: "Slow Manim request" }], timeout_ms: 100,
+    }, emit)).resolves.toEqual({ error: { code: "generation_timeout" } });
+  } finally {
+    await runtime.close();
+    server.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("cancel after generation cleanup is idempotent", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "runtime-cancel-"));
   const runtime = new Runtime(root);

@@ -327,7 +327,7 @@ def create_app(runtime: Runtime) -> FastAPI:
     @app.get("/api/artifacts/{session_id}/{subpath:path}")
     def artifact(session_id: str, subpath: str, request: Request) -> FileResponse:
         path = _safe_artifact(runtime.data_dir, session_id, subpath)
-        return FileResponse(path)
+        return FileResponse(path, media_type="text/vtt" if path.suffix == ".vtt" else None)
 
     @app.api_route("/api/media", methods=["GET", "HEAD"])
     async def media(src: str, request: Request) -> StreamingResponse:

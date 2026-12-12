@@ -2206,6 +2206,11 @@
     }
     if (type === BLOCK_TYPE.VIDEO) {
       const video = el("video", { controls: "controls", src: block.src });
+      if (block.subtitles) {
+        video.appendChild(el("track", {
+          kind: "subtitles", src: block.subtitles, srclang: "zh", label: "中文字幕", default: "default",
+        }));
+      }
       return el("div", { class: "block" }, [video]);
     }
     if (type === BLOCK_TYPE.TABS) return el("div", { class: "block" }, [renderTabs(block)]);

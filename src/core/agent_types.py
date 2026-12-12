@@ -16,6 +16,7 @@ class AgentRole(StrEnum):
     NOTE_REVIEW = "note_review"
     NOTE_REVISION = "note_revision"
     BOARD_RECOGNITION = "board_recognition"
+    MANIM_VIDEO = "manim_video"
     COMPACTION = "compaction"
 
 

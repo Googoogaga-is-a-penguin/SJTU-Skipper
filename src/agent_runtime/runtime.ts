@@ -392,7 +392,7 @@ export class Runtime {
     }));
     return {
       providers,
-      selectors: config.selectors,
+      selectors: { ...config.selectors, [AgentRole.MANIM_VIDEO]: config.selectors[AgentRole.MANIM_VIDEO] ?? "@default" },
       roles: Object.fromEntries(
         ROLE_NAMES.map((role) => {
           const resolved = this.resolve(config, role);
@@ -525,15 +525,34 @@ export class Runtime {
           "agent role",
         );
         const resolved = this.resolve(config, role);
-        const response = await generate(
-          await this.requestModel(resolved.model!, id),
-          config.registry.resolver(resolved.model!, id),
-          { ...params, ...(resolved.thinkingLevel ? { reasoning: resolved.thinkingLevel } : {}) },
-          emit,
-          controller.signal,
-        );
-        this.recordUsage(response.provider, response.model, response.usage);
-        return response;
+        const model = resolved.model!;
+        if (
+          (params.expected_model !== undefined && params.expected_model !== model.provider + "/" + model.id) ||
+          (params.expected_reasoning !== undefined &&
+            params.expected_reasoning !== (resolved.thinkingLevel ?? null))
+        ) {
+          throw new Error("该任务的模型或思考级别已变更，请重新发起。");
+        }
+        const deadline = typeof params.timeout_ms === "number"
+          ? AbortSignal.timeout(params.timeout_ms)
+          : undefined;
+        const signal = deadline ? AbortSignal.any([controller.signal, deadline]) : controller.signal;
+        try {
+          const response = await generate(
+            await this.requestModel(model, id),
+            config.registry.resolver(model, id),
+            { ...params, ...(resolved.thinkingLevel ? { reasoning: resolved.thinkingLevel } : {}) },
+            emit,
+            signal,
+          );
+          this.recordUsage(response.provider, response.model, response.usage);
+          return response;
+        } catch (error) {
+          if (deadline?.aborted && !controller.signal.aborted) {
+            return { error: { code: "generation_timeout" } };
+          }
+          throw error;
+        }
       } finally {
         this.generations.delete(id);
       }

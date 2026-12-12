@@ -33,6 +33,7 @@ ui-test = ["playwright>=1.40,<2.0"]
 
 [project.scripts]
 sjtu-skipper = "cli:main"
+lecture-video = "integrations.manim.lecture_video.cli:main"
 
 [tool.setuptools]
 py-modules = ["app", "applog", "cli", "config"]
@@ -42,6 +43,7 @@ where = ["src"]
 include = ["agent_runtime*", "core*", "plugins*", "ui*", "integrations*"]
 
 [tool.setuptools.package-data]
+"integrations.manim.lecture_video" = ["contracts.md", "render-config.json", "prompts/*.md", "skills/*/SKILL.md", "components/*.py", "scripts/*.py"]
 ui = ["static/*"]
 agent_runtime = ["*.ts", "prompts/*.md"]
 
