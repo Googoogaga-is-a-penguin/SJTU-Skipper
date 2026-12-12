@@ -695,36 +695,63 @@ export class Runtime {
         controller.signal.throwIfAborted();
         const role = params.role ?? AgentRole.DEFAULT;
         const resolved = this.resolve(config, role);
-        const classId = params.class_id ?? null;
-        return await generate(
-          await this.requestModel(resolved.model, id),
-          config.registry.resolver(resolved.model, id),
-          {
-            ...params,
-            ...(resolved.thinkingLevel
-              ? {
-                  reasoning:
-                    resolved.thinkingLevel === "off"
-                      ? ReasoningMode.OFF
-                      : resolved.thinkingLevel === "auto" || resolved.thinkingLevel === "inherit"
-                        ? ReasoningMode.AUTO
-                        : resolved.thinkingLevel,
-                }
-              : {}),
-          },
-          emit,
-          controller.signal,
-          (message, durationMs) =>
-            recordModelCall({
-              operation: "chat",
-              role,
-              classId,
-              requestedModel: resolved.model.id,
-              message,
-              durationMs,
-              priced: hasModelPricing(resolved.model),
-            }),
-        );
+        if (
+          (params.expected_model !== undefined &&
+            params.expected_model !== resolved.model.provider + "/" + resolved.model.id) ||
+          (params.expected_reasoning !== undefined &&
+            params.expected_reasoning !== (resolved.thinkingLevel ?? null))
+        ) {
+          throw new Error("该任务的模型或思考级别已变更，请重新发起。");
+        }
+        const deadline = params.timeout_ms ? AbortSignal.timeout(params.timeout_ms) : undefined;
+        const signal = deadline ? AbortSignal.any([controller.signal, deadline]) : controller.signal;
+        try {
+          const classId = params.class_id ?? null;
+          return await generate(
+            await this.requestModel(resolved.model, id),
+            config.registry.resolver(resolved.model, id),
+            {
+              ...params,
+              ...(resolved.thinkingLevel
+                ? {
+                    reasoning:
+                      resolved.thinkingLevel === "off"
+                        ? ReasoningMode.OFF
+                        : resolved.thinkingLevel === "auto" || resolved.thinkingLevel === "inherit"
+                          ? ReasoningMode.AUTO
+                          : resolved.thinkingLevel,
+                  }
+                : {}),
+            },
+            emit,
+            signal,
+            (message, durationMs) =>
+              recordModelCall({
+                operation: "chat",
+                role,
+                classId,
+                requestedModel: resolved.model.id,
+                message,
+                durationMs,
+                priced: hasModelPricing(resolved.model),
+              }),
+          );
+        } catch (error) {
+          if (deadline?.aborted && !controller.signal.aborted) {
+            return {
+              content: "",
+              provider: resolved.model.provider,
+              model: resolved.model.id,
+              finish_reason: "aborted",
+              usage: {
+                input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              error: { code: "generation_timeout", message: "Model request deadline exceeded" },
+            };
+          }
+          throw error;
+        }
       } finally {
         this.generations.delete(id);
       }

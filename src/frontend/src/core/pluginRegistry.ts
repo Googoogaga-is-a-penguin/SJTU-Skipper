@@ -74,6 +74,7 @@ const pluginLoaders: Record<string, () => Promise<{ default: FrontendPlugin }>> 
   ask: () => import("../plugins/ask"),
   agent: () => import("../plugins/agent"),
   stt: () => import("../plugins/stt"),
+  "manim-video": () => import("../plugins/manim"),
   vlm: () => import("../plugins/vlm"),
   settings: () => import("../plugins/settings"),
   llm: () => import("../plugins/llm"),

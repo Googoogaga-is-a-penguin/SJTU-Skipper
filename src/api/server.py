@@ -343,6 +343,20 @@ def create_app(runtime: Runtime) -> FastAPI:
             )
         )
 
+    @app.get("/api/manim")
+    def manim_lectures() -> Any:
+        return _json(_call(_service(runtime, "manim-video"), "list_lectures"))
+
+    @app.post("/api/manim/{lecture_id}/generate")
+    def manim_generate(lecture_id: str) -> Any:
+        return _json(_call(_service(runtime, "manim-video"), "start", lecture_id))
+
+    @app.get("/api/manim/{lecture_id}/media/{name}")
+    def manim_media(lecture_id: str, name: str) -> FileResponse:
+        path = _call(_service(runtime, "manim-video"), "media", lecture_id, name)
+        media_type = "text/vtt" if name == "subtitles.vtt" else "video/mp4"
+        return FileResponse(path, media_type=media_type)
+
     @app.post("/api/notes/{class_id}/generate")
     def generate_notes(class_id: str, req: NoteGenerateRequest) -> Any:
         return _json(

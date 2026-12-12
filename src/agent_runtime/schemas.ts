@@ -187,6 +187,9 @@ export const generateInputSchema = type({
   "session_id?": "string | null",
   "system_prompt?": "string",
   "max_tokens?": type("number.integer > 0").or("null"),
+  "timeout_ms?": "0 < number.integer <= 2147483647",
+  "expected_model?": nonemptyString,
+  "expected_reasoning?": "string | null",
   "temperature?": finiteNumber.atLeast(0).or("null"),
   "reasoning?": type
     .enumerated(Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max)

@@ -15,6 +15,8 @@ def builtin_plugins(config: AppConfig) -> list[Plugin]:
     can still run isolated plugin tests.
     """
 
+    from integrations.manim.web import ManimVideoPlugin
+
     from .agent.plugin import AgentPlugin
     from .ask.plugin import AskPlugin
     from .document_stc import DocumentSTCPlugin
@@ -36,6 +38,7 @@ def builtin_plugins(config: AppConfig) -> list[Plugin]:
         AgentPlugin(),
         ReaderPlugin(),
         AskPlugin(),
+        ManimVideoPlugin(),
     ]
     if config.enable_input:
         plugins.append(InputPlugin())
