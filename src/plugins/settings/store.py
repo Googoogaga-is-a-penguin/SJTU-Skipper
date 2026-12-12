@@ -14,14 +14,13 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 
-from core.settings_spec import SECRET_MASK, SettingsSpec
+from core.settings_spec import SettingsSpec
 
 logger = logging.getLogger("lecture_agent.plugins.settings")
-
-CHANGED_EVENT = "settings.changed"
 
 Listener = Callable[[str], None]
 
@@ -43,11 +42,9 @@ class SettingsStore:
         self._values: dict[str, Any] = {}
         self._load()
 
-    def get(self, key: str, default: Any = None) -> Any:
+    def get(self, key: str) -> Any:
         with self._lock:
-            if key in self._values:
-                return self._values[key]
-            return default
+            return self._values.get(key)
 
     def has(self, key: str) -> bool:
         with self._lock:
@@ -71,7 +68,7 @@ class SettingsStore:
     def set(self, key: str, value: Any) -> Any:
 
         with self._lock:
-            if key in self._values and self._values[key] == value:
+            if key in self._values and _values_equal(self._values[key], value):
                 return value
             updated = dict(self._values)
             updated[key] = value
@@ -79,13 +76,17 @@ class SettingsStore:
             self._values = updated
             return value
 
-    def update(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        """Persist several values in one atomic write."""
+    def update(
+        self, values: Mapping[str, Any], *, delete_keys: Iterable[str] = ()
+    ) -> dict[str, Any]:
+        """Persist values and remove selected keys in one atomic write."""
 
         with self._lock:
             updated = dict(self._values)
             updated.update(values)
-            if updated == self._values:
+            for key in delete_keys:
+                updated.pop(key, None)
+            if _values_equal(updated, self._values):
                 return dict(values)
             self._write(updated)
             self._values = updated
@@ -109,7 +110,7 @@ class SettingsStore:
             text = self.path.read_text(encoding="utf-8")
             data = json.loads(text) if text.strip() else {}
             if not isinstance(data, dict):
-                raise ValueError("settings.json must contain a JSON object")
+                raise TypeError("settings.json must contain a JSON object")
         except Exception as exc:  # noqa: BLE001 - any damage falls back
             backup = self._backup_corrupt()
             self.logger.warning(
@@ -172,12 +173,8 @@ class SettingsStore:
 class SettingsService:
     """Spec registry + typed access to :class:`SettingsStore`.
 
-    Deliberately narrow (10 public methods): other plugins must not reach into
-    the store or the listener list.  ``get`` returns real values (including
-    secrets); ``all(public=True)`` masks them.  Every accepted change emits
-    ``settings.changed`` with ``key`` / ``old`` / ``new`` when an ``emit``
-    callable was supplied. External plugins observe changes through that
-    event, never by registering listeners here.
+    Other plugins access settings through this service. Accepted changes emit
+    ``settings.changed`` with the key and its previous and current values.
     """
 
     def __init__(
@@ -200,6 +197,37 @@ class SettingsService:
     def specs(self) -> list[SettingsSpec]:
         with self._lock:
             return sorted(self._specs.values(), key=lambda s: (s.group, s.order, s.key))
+
+    def schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "type": spec.type.value,
+                "default": spec.default,
+                "nullable": spec.nullable,
+                "group": spec.group,
+                "section": spec.section,
+                "description": spec.description,
+                "options": [
+                    {"value": value, "label": label}
+                    for value, label in spec.option_pairs()
+                ],
+                "order": spec.order,
+                "placeholder": spec.placeholder,
+                "hidden": spec.hidden,
+                "readonly": spec.readonly,
+                "visible_when": (
+                    {"key": spec.visible_when[0], "values": list(spec.visible_when[1])}
+                    if spec.visible_when is not None
+                    else None
+                ),
+            }
+            for spec in self.specs()
+        ]
+
+    def update_values(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        return self.set_many(values)
 
     def get_spec(self, key: str) -> SettingsSpec | None:
         with self._lock:
@@ -246,16 +274,16 @@ class SettingsService:
         for listener in listeners:
             try:
                 listener(reason)
-            except Exception:  # noqa: BLE001 - listeners are plugin code
+            except Exception:
                 self._logger.exception("settings listener failed: %s", reason)
 
     def _emit_changed(self, key: str, old: Any, new: Any) -> None:
         if self._emit is None:
             return
         try:
-            self._emit(CHANGED_EVENT, key=key, old=old, new=new)
-        except Exception:  # noqa: BLE001 - bus must not break saving
-            self._logger.exception("failed to emit %s", CHANGED_EVENT)
+            self._emit("settings.changed", key=key, old=old, new=new)
+        except Exception:
+            self._logger.exception("failed to emit %s", "settings.changed")
 
     def register(self, spec: SettingsSpec, *, plugin_id: str = "") -> SettingsSpec:
         """Declare a setting (idempotent per key) and return the spec.
@@ -279,7 +307,9 @@ class SettingsService:
                 if raw in (None, ""):
                     continue
                 try:
-                    self._store.set(spec.key, spec.coerce(raw))
+                    value = spec.coerce(raw)
+                    if not _values_equal(value, spec.default):
+                        self._store.set(spec.key, value)
                 except (TypeError, ValueError):
                     self._logger.warning(
                         "ignoring invalid %s value from environment", spec.key
@@ -313,9 +343,11 @@ class SettingsService:
             if plugin_id:
                 prefix = f"{plugin_id}."
                 for existing in self._specs:
-                    if self._owners.get(existing) == plugin_id:
-                        targets.add(existing)
-                    elif existing not in self._owners and existing.startswith(prefix):
+                    if (
+                        self._owners.get(existing) == plugin_id
+                        or existing not in self._owners
+                        and existing.startswith(prefix)
+                    ):
                         targets.add(existing)
             for existing in sorted(targets):
                 if self._specs.pop(existing, None) is not None:
@@ -325,47 +357,24 @@ class SettingsService:
             self._notify("unregister:" + ",".join(removed))
         return removed
 
-    def get(self, key: str, default: Any = None) -> Any:
-        """Return the effective value (stored > spec default > ``default``)."""
+    def get(self, key: str) -> Any:
+        """Return the stored value, the declared default, or ``None``."""
 
         if self._store.has(key):
             return self._store.get(key)
         spec = self.get_spec(key)
-        if spec is not None:
-            if spec.default is None:
-                return default
-            return spec.default
-        return default
+        return spec.default if spec is not None else None
 
     def _public_value(self, key: str) -> Any:
-        """Return the value safe for the UI (secrets masked)."""
-
-        value = self.get(key)
-        spec = self.get_spec(key)
-        if spec is None:
-            return value
-        return spec.mask(value)
+        return self.get(key)
 
     def set(self, key: str, value: Any) -> Any:
-        """Validate, persist and announce one value; returns the stored value."""
+        """Validate and save one effective value."""
 
-        spec = self.get_spec(key)
-        coerced = (
-            spec.coerce(value) if spec is not None else _ensure_jsonable(key, value)
-        )
-        old = self.get(key)
-        self._store.set(key, coerced)
-        if old != coerced:
-            self._emit_changed(key, old, coerced)
-        self._notify(f"set:{key}")
-        return coerced
+        return self.set_many({key: value})[key]
 
     def set_many(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        """Validate every value first, then persist them in one write.
-
-        Secret entries that are empty or equal to the mask are skipped, which
-        lets a form round-trip without leaking or clobbering the real secret.
-        """
+        """Validate every value, then persist all values in one write."""
 
         if not isinstance(values, Mapping):
             raise TypeError("set_many() expects a mapping")
@@ -375,19 +384,24 @@ class SettingsService:
             specs = dict(self._specs)
         for key, value in values.items():
             spec = specs.get(key)
-            if spec is not None and spec.is_secret_value(value):
-                continue
-            coerced = (
+            pending[key] = (
                 spec.coerce(value) if spec is not None else _ensure_jsonable(key, value)
             )
-            pending[key] = coerced
             old_values[key] = self.get(key)
         if not pending:
             return {}
-        self._store.update(pending)
+        defaults = {
+            key
+            for key, value in pending.items()
+            if key in specs and _values_equal(value, specs[key].default)
+        }
+        self._store.update(
+            {key: value for key, value in pending.items() if key not in defaults},
+            delete_keys=defaults,
+        )
         for key, new in pending.items():
-            old = old_values.get(key)
-            if old != new:
+            old = old_values[key]
+            if not _values_equal(old, new):
                 self._emit_changed(key, old, new)
             self._notify(f"set:{key}")
         return dict(pending)
@@ -410,27 +424,37 @@ class SettingsService:
         return out
 
     def describe(self) -> list[dict[str, Any]]:
-        """UI-friendly spec list including masked values and ``is_set``."""
+        return [
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "type": spec.type.value,
+                "group": spec.group,
+                "description": spec.description,
+                "options": list(spec.options),
+                "order": spec.order,
+                "placeholder": spec.placeholder,
+                "value": self.get(spec.key),
+                "is_set": self.get(spec.key) not in (None, ""),
+            }
+            for spec in self.specs()
+        ]
 
-        out: list[dict[str, Any]] = []
-        for spec in self.specs():
-            value = self.get(spec.key)
-            out.append(
-                {
-                    "key": spec.key,
-                    "label": spec.label,
-                    "type": spec.type,
-                    "group": spec.group,
-                    "description": spec.description,
-                    "options": list(spec.options),
-                    "order": spec.order,
-                    "secret": spec.secret,
-                    "placeholder": spec.placeholder,
-                    "value": spec.mask(value),
-                    "is_set": value not in (None, ""),
-                }
-            )
-        return out
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values without treating booleans as numbers."""
+
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _values_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    return left == right
 
 
 def _ensure_jsonable(key: str, value: Any) -> Any:
@@ -442,9 +466,4 @@ def _ensure_jsonable(key: str, value: Any) -> Any:
         raise ValueError(f"设置项 {key!r} 的值无法序列化为 JSON：{value!r}") from exc
 
 
-__all__ = [
-    "CHANGED_EVENT",
-    "SECRET_MASK",
-    "SettingsService",
-    "SettingsStore",
-]
+__all__ = ["SettingsService", "SettingsStore"]

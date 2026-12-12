@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from pathlib import Path
 
-from config import AppConfig, SHUTDOWN_TIMEOUT, load_config
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from config import SHUTDOWN_TIMEOUT, AppConfig, load_config
 from core.runtime import Runtime, build_runtime
 from plugins.builtin import builtin_plugins
 
@@ -17,11 +21,25 @@ def build_default_runtime(config: AppConfig | None = None) -> Runtime:
 
 
 def create_app(runtime: Runtime | None = None, *, config: AppConfig | None = None):
-    from ui.server import create_app as _create_app
+    from api.server import create_app as create_api_app
 
     if runtime is None:
         runtime = build_default_runtime(config)
-    return _create_app(runtime)
+    app = create_api_app(runtime)
+    frontend_dir = Path(__file__).with_name("frontend") / "dist"
+    if frontend_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=frontend_dir), name="static")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def frontend(path: str) -> FileResponse:
+        if path == "api" or path.startswith(("api/", "static/")):
+            raise HTTPException(status_code=404, detail="not found")
+        index = frontend_dir / "index.html"
+        if not index.is_file():
+            raise HTTPException(status_code=503, detail="Frontend build is missing")
+        return FileResponse(index)
+
+    return app
 
 
 def run_server(

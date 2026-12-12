@@ -84,7 +84,9 @@ def test_build_tree_course_and_class_nodes() -> None:
         "2": [],
     }
     nodes = build_tree(COURSES, recordings, [], now=datetime(2026, 11, 6, 12, 0))
-    assert [node["label"] for node in nodes] == ["高等数学（A）", "线性代数"]
+    assert [node["id"] for node in nodes] == [
+        f"course:{course['id']}" for course in COURSES
+    ]
     maths = nodes[0]
     assert len(maths["children"]) == 1
     child = maths["children"][0]
@@ -94,7 +96,7 @@ def test_build_tree_course_and_class_nodes() -> None:
     assert nodes[1]["children"] == []
 
 
-def test_build_tree_live_session_is_marked() -> None:
+def test_build_tree_live_session() -> None:
     recordings = {
         "1": [_rec("a", "2026-11-04 08:00:00", "2026-11-04 09:35:00")],
         "2": [],
@@ -115,9 +117,11 @@ def test_build_tree_live_session_is_marked() -> None:
     live_child = next(child for child in maths["children"] if child.get("live"))
     assert live_child["action"]["value"]["kind"] is SourceKind.LIVE
     assert live_child["action"]["value"]["live_id"] == "L1"
+    assert live_child["action"]["value"]["class_begin"] == "2026-11-05 08:00:00"
+    assert live_child["action"]["value"]["class_end"] == "2026-11-05 09:35:00"
 
 
-def test_build_tree_does_not_duplicate_recorded_live() -> None:
+def test_build_tree_dedupes_recorded_live() -> None:
     recordings = {
         "1": [_rec("a", "2026-11-05 08:00:00", "2026-11-05 09:35:00")],
         "2": [],
@@ -135,7 +139,7 @@ def test_build_tree_does_not_duplicate_recorded_live() -> None:
     assert nodes[0]["children"][0]["action"]["value"]["kind"] is SourceKind.RECORDING
 
 
-def test_build_tree_unmatched_live_goes_to_other_node() -> None:
+def test_build_tree_unmatched_live() -> None:
     nodes = build_tree(
         COURSES,
         {"1": [], "2": []},
@@ -153,33 +157,21 @@ def test_build_tree_unmatched_live_goes_to_other_node() -> None:
     assert nodes[-1]["children"][0]["action"]["value"]["live_id"] == "L9"
 
 
-def test_build_tree_current_class_is_active_and_expanded() -> None:
-    recordings = {
-        "1": [_rec("a", "2026-11-05 08:00:00", "2026-11-05 09:35:00")],
-        "2": [],
-    }
-    nodes = build_tree(
-        COURSES,
-        recordings,
-        [],
-        now=datetime(2026, 11, 6, 12, 0),
-        expanded={"1"},
-        current_class_id="class:1:rec:a",
-    )
-    assert nodes[0]["expanded"] is True
-    assert nodes[0]["children"][0]["active"] is True
-
-
 def test_live_state_tracks_time() -> None:
     now = datetime(2026, 11, 5, 8, 30)
-    states = {
-        live_state("2026-11-05 08:00:00", "2026-11-05 09:00:00", now=now),
-        live_state("2026-11-05 10:00:00", "2026-11-05 11:00:00", now=now),
-        live_state("2026-11-05 06:00:00", "2026-11-05 07:00:00", now=now),
-    }
-    assert states == {LiveState.LIVE, LiveState.UPCOMING, LiveState.ENDED}
-    assert all(isinstance(state, LiveState) for state in states)
-    assert live_state("", "") is LiveState.UNKNOWN
+    assert (
+        live_state("2026-11-05 08:00:00", "2026-11-05 09:00:00", now=now)
+        is LiveState.LIVE
+    )
+    assert (
+        live_state("2026-11-05 10:00:00", "2026-11-05 11:00:00", now=now)
+        is LiveState.UPCOMING
+    )
+    assert (
+        live_state("2026-11-05 06:00:00", "2026-11-05 07:00:00", now=now)
+        is LiveState.ENDED
+    )
+    assert live_state("", "", now=now) is LiveState.UNKNOWN
 
 
 def _live(live_id: str, begin: str, end: str, name: str = "高等数学（A）") -> dict:
@@ -192,7 +184,7 @@ def _live(live_id: str, begin: str, end: str, name: str = "高等数学（A）")
     }
 
 
-def test_two_upcoming_live_periods_merge_into_one_class() -> None:
+def test_merge_upcoming_live_periods() -> None:
     lives = [
         _live("L9", "2026-11-05 15:55:00", "2026-11-05 16:50:00"),
         _live("L10", "2026-11-05 16:50:20", "2026-11-05 17:45:00"),
@@ -207,7 +199,7 @@ def test_two_upcoming_live_periods_merge_into_one_class() -> None:
     assert child["action"]["value"]["parts"] == 2
 
 
-def test_three_live_periods_merge_and_follow_the_active_part() -> None:
+def test_merged_live_follows_active_part() -> None:
     lives = [
         _live("L9", "2026-11-05 13:55:00", "2026-11-05 14:50:00"),
         _live("L10", "2026-11-05 14:50:20", "2026-11-05 15:45:00"),
@@ -222,7 +214,7 @@ def test_three_live_periods_merge_and_follow_the_active_part() -> None:
     assert "13:55" in child["label"] and "16:50" in child["label"]
 
 
-def test_a_recorded_part_does_not_hide_the_remaining_live_part() -> None:
+def test_partial_recording_keeps_live_part() -> None:
     recordings = {
         "1": [_rec("a", "2026-11-05 15:55:00", "2026-11-05 16:50:00")],
         "2": [],
@@ -239,6 +231,19 @@ def test_a_recorded_part_does_not_hide_the_remaining_live_part() -> None:
     assert len(live_children) == 1
     assert live_children[0]["action"]["value"]["live_id"] == "L10"
     assert live_children[0]["action"]["value"]["parts"] == 1
+    assert len(children) == 1
+    assert live_children[0]["id"] == "1-20261105-1555"
+    recorded = build_tree(
+        COURSES,
+        {
+            "1": recordings["1"]
+            + [_rec("b", "2026-11-05 16:50:20", "2026-11-05 17:45:00")],
+            "2": [],
+        },
+        [],
+        now=datetime(2026, 11, 5, 18, 0),
+    )
+    assert recorded[0]["children"][0]["id"] == live_children[0]["id"]
 
 
 def test_recording_overlap_preserves_both_parts() -> None:

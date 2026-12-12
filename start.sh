@@ -31,6 +31,10 @@ elif [[ ${1#-} != "$1" ]]; then
   set -- serve "$@"
 fi
 
+if [[ $1 == serve ]]; then
+  (cd "$ROOT" && bun run build:ui)
+fi
+
 # Put the source tree ahead of any installed copy so edits take effect at once.
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 exec "$PY" -m src "$@"

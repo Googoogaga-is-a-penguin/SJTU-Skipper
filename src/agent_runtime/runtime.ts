@@ -1,12 +1,16 @@
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { mkdir, writeFile, rename } from "node:fs/promises";
 import path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { AuthStorage, completeSimple, type AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createAgentSession, Settings, SessionManager } from "@oh-my-pi/pi-coding-agent";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+  resolveExplicitModelRole,
+  resolveModelRoleValue,
+  type ResolvedModelRoleValue,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { getModelsConfigSchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema-bundle";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { Model, Api } from "@oh-my-pi/pi-ai";
 import { Workspace } from "./workspace";
 import { resolveEditMode } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -14,53 +18,152 @@ import { registerOpenCode } from "./opencode";
 import { generate } from "./generate";
 import { compact as compactContext } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ReviewGate, parseReviewReport, type ReviewOptions } from "./review";
+import { ReviewGate } from "./review";
+import {
+  extensionTools,
+  completionHooks,
+  type RuntimeCallback,
+  type ToolCallRecord,
+  type ExtensionToolResult,
+  type CompletionHookResult,
+} from "./extensions";
 import { observeExecution } from "./execution";
 import { providerView } from "./provider-view";
+import {
+  createSessionTelemetry,
+  configureTelemetry,
+  flushTelemetry,
+  hasModelPricing,
+  recordModelCall,
+} from "./telemetry";
 import {
   validate,
   AgentRole,
   IpcMethod,
   RuntimeEvent,
   ProviderSource,
+  ReasoningMode,
   WorkspaceTool,
-  workspaceToolSchema,
   agentRoleSchema,
   type Emit,
-  type ModelSettings,
   type ModelsConfiguration,
+  type RuntimePersistence,
   modelsConfigurationSchema,
   rolesConfigurationSchema,
-  credentialSchema,
+  type RoleDefinition,
+  type SessionExtensions,
+  type IpcParams,
+  type IpcOperation,
+  type RuntimeEventData,
+  type ProviderDefinition,
 } from "./schemas";
-import { normalizeModels } from "./discovery";
+import { normalizeModels, type DiscoveredModel } from "./discovery";
 
 enum MessageRejectionReason {
   EMPTY = "Message is empty",
   INACTIVE = "Session has no active run",
 }
 
-const ROLE_NAMES = Object.values(AgentRole);
-const DEFAULT_API = "openai-completions";
+const BUILTIN_ROLES: RoleDefinition[] = [
+  { id: AgentRole.DEFAULT, title: "默认", input: ["text"] },
+  { id: AgentRole.COMPACTION, title: "上下文压缩", input: ["text"] },
+];
 const DISCOVERY_TIMEOUT_MS = 30_000;
+interface RuntimeInfo {
+  providers: {
+    id: string;
+    auth: NonNullable<ProviderDefinition["auth"]>;
+    configured: boolean;
+    source: ProviderSource;
+  }[];
+  role_definitions: RoleDefinition[];
+  roles: Record<
+    string,
+    { provider: string; model: string; thinkingLevel?: ResolvedModelRoleValue["thinkingLevel"] }
+  >;
+  role_errors: Record<string, { selector: string; error: string }>;
+}
+interface RuntimeCatalog extends RuntimeInfo {
+  providers: (RuntimeInfo["providers"][number] & {
+    api: string;
+    baseUrl: string;
+    models: ProviderDefinition["models"];
+  })[];
+  definitions: { models: ModelsConfiguration; roles: Record<string, string> };
+  definition_schema: object;
+  selectors: Record<string, string>;
+}
+export interface RunResult {
+  session_id: string;
+  final_message: string;
+  final_message_block_ids: string[];
+  steps: number;
+  error: string;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_miss_tokens: number;
+  review_passed: boolean;
+}
+interface GenerationResult {
+  content: string;
+  model: string;
+  provider: string;
+  finish_reason: AssistantMessage["stopReason"];
+  usage: AssistantMessage["usage"];
+  error?: { code: string; message: string };
+}
+export interface IpcResults {
+  [IpcMethod.PING]: { bun: string };
+  [IpcMethod.INFO]: RuntimeInfo;
+  [IpcMethod.CONFIGURE]: RuntimeInfo;
+  [IpcMethod.CATALOG]: RuntimeCatalog;
+  [IpcMethod.ROLES_SYNC]: RuntimeCatalog;
+  [IpcMethod.MODELS_SET]: RuntimeCatalog;
+  [IpcMethod.PROVIDER_SET]: RuntimeCatalog;
+  [IpcMethod.PROVIDER_REMOVE]: RuntimeCatalog;
+  [IpcMethod.ROLE_SET]: RuntimeCatalog;
+  [IpcMethod.DISCOVER]: DiscoveryResult;
+  [IpcMethod.GENERATE]: GenerationResult;
+  [IpcMethod.CREATE_SESSION]: { id: string; model: string };
+  [IpcMethod.RUN]: RunResult;
+  [IpcMethod.MESSAGE]: { accepted: boolean; reason?: MessageRejectionReason };
+  [IpcMethod.TELEMETRY_CONFIGURE]: { ok: boolean };
+  [IpcMethod.CANCEL]: { ok: boolean };
+  [IpcMethod.CLOSE_SESSION]: { ok: boolean };
+  [IpcMethod.COMPACT]: { ok: boolean };
+  [IpcMethod.LOGOUT]: { ok: boolean };
+  [IpcMethod.CREDENTIALS]: { ok: boolean };
+  [IpcMethod.IMPORT_CREDENTIALS]: { ok: boolean };
+}
+interface DiscoveryResult {
+  base_url: string;
+  models: DiscoveredModel[];
+}
 interface Configuration {
   models: string;
   roles: string;
+  definitions: ModelsConfiguration;
   registry: ModelRegistry;
   allowed: Model<Api>[];
   selectors: Record<string, string>;
 }
+type RoleInspection = { error: string } | (ResolvedModelRoleValue & { model: Model<Api> });
 interface Conversation {
   run?: RunControl;
   closing?: Promise<void>;
   session: AgentSession;
   steps: number;
-  role: AgentRole;
+  role: string;
+  compactionError?: string;
   workspace: Workspace;
   emit: Emit;
   review?: ReviewGate;
   reviewerId?: string;
   taskPrompt?: string;
+  extensions: SessionExtensions;
+  reviewTargets?: string[];
 }
 interface RunControl {
   acceptingMessages: boolean;
@@ -71,6 +174,7 @@ interface RunControl {
   termination?: Promise<void>;
   abortError?: unknown;
   cancelled: boolean;
+  controller: AbortController;
   notification: PromiseWithResolvers<void>;
   done: PromiseWithResolvers<void>;
 }
@@ -78,21 +182,43 @@ interface RunControl {
 export class Runtime {
   private auth?: AuthStorage;
   private initialization?: Promise<void>;
+  private persistenceError?: Error;
   private config?: Configuration;
   private sessions = new Map<string, Conversation>();
   private generations = new Map<string, AbortController>();
   private opening = new Set<string>();
-  private usage: Record<
-    string,
-    { input: number; output: number; cacheRead: number; totalTokens: number }
-  > = {};
-  constructor(private root: string) {}
-  private async message(params: Record<string, unknown>) {
-    const conversation = this.sessions.get(String(params.session_id));
+  private roleDefinitions = new Map<string, RoleDefinition>();
+  constructor(
+    private root: string,
+    private persistence?: RuntimePersistence,
+    private callback?: RuntimeCallback,
+    registeredRoles: RoleDefinition[] = BUILTIN_ROLES,
+  ) {
+    this.setRoles(registeredRoles);
+  }
+  private setRoles(definitions: RoleDefinition[]) {
+    const roles = new Map<string, RoleDefinition>();
+    for (const definition of definitions) {
+      if (roles.has(definition.id)) throw new Error(`Duplicate role: ${definition.id}`);
+      roles.set(definition.id, definition);
+    }
+    for (const definition of BUILTIN_ROLES) roles.set(definition.id, definition);
+    this.roleDefinitions = roles;
+  }
+  private finalText(conversation: Conversation): string {
+    const last = conversation.session.messages.findLast((message) => message.role === "assistant");
+    return last?.role === "assistant"
+      ? last.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n")
+      : "";
+  }
+  private async message(params: IpcParams[IpcMethod.MESSAGE]) {
+    const conversation = this.sessions.get(params.session_id);
     const control = conversation?.run;
     const text = params.message;
-    if (typeof text !== "string" || !text.trim())
-      return { accepted: false, reason: MessageRejectionReason.EMPTY };
+    if (!text.trim()) return { accepted: false, reason: MessageRejectionReason.EMPTY };
     if (!conversation || !control?.acceptingMessages || control.cancelled || conversation.closing)
       return { accepted: false, reason: MessageRejectionReason.INACTIVE };
     ++control.generation;
@@ -162,6 +288,7 @@ export class Runtime {
     control.acceptingMessages = false;
     control.cancelled = true;
     control.inbox.length = 0;
+    control.controller.abort();
     control.notification.resolve();
     // Withdraw input already claimed by the loop before abort can restore it.
     conversation.session.clearQueue({ forInterrupt: true });
@@ -193,51 +320,63 @@ export class Runtime {
 
   private async initialize() {
     this.initialization ??= (async () => {
-      await mkdir(this.root, { recursive: true });
-      for (const [name, text] of [
-        [
-          "models.yml",
-          "providers:\n  deepseek:\n    baseUrl: https://api.deepseek.com\n    api: openai-completions\n    auth: apiKey\n    models:\n      - id: deepseek-flash\n        input:\n          - text\n          - image\n        reasoning: true\n        contextWindow: 1000000\n        maxTokens: 384000\n",
-        ],
-        [
-          "roles.yml",
-          ROLE_NAMES.map(
-            (role) =>
-              `${role}: deepseek/deepseek-flash:${role === AgentRole.BOARD_RECOGNITION ? "off" : "xhigh"}\n`,
-          ).join(""),
-        ],
-      ]) {
-        try {
-          await writeFile(path.join(this.root, name), text, { flag: "wx", mode: 0o600 });
-        } catch (error) {
-          if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-        }
-      }
+      await mkdir(this.root, { recursive: true, mode: 0o700 });
       this.auth = await AuthStorage.create(path.join(this.root, "credentials.db"));
       await this.auth.credentials.reload();
+      for (const [provider, credential] of Object.entries(this.persistence?.credentials ?? {})) {
+        await this.auth.credentials.set(provider, credential);
+      }
+      if (this.persistence) {
+        const persistence = this.persistence;
+        const auth = this.auth;
+        // Keep this listener for the pool lifetime: close can finish after an OAuth exchange.
+        this.auth.credentials.onGeneration(() => {
+          try {
+            persistence.save({ credentials: auth.credentials.all() });
+          } catch (error) {
+            // The SDK isolates listener errors. Fail IPC requests instead of losing a saved token.
+            this.persistenceError ??= new Error("Credential persistence failed", { cause: error });
+          }
+        });
+      }
+      const models = this.persistence?.models ?? {
+        providers: {
+          deepseek: {
+            baseUrl: "https://api.deepseek.com",
+            api: "openai-completions",
+            auth: "apiKey",
+            models: [
+              {
+                id: "deepseek-flash",
+                input: ["text", "image"],
+                reasoning: true,
+                contextWindow: 1000000,
+                maxTokens: 384000,
+              },
+            ],
+          },
+        },
+      };
+      const roles = this.persistence?.roles ?? { default: "deepseek/deepseek-flash:high" };
+      const config = await this.configuration(
+        Bun.YAML.stringify(models),
+        Bun.YAML.stringify(roles),
+      );
+      const savedRoles = this.persistence?.roles;
+      const changedRoles =
+        !savedRoles ||
+        Object.keys(savedRoles).length !== this.roleDefinitions.size ||
+        [...this.roleDefinitions.keys()].some(
+          (role) => savedRoles[role] !== config.selectors[role],
+        );
+      await this.storeConfiguration(config, !this.persistence?.models || changedRoles);
     })();
     await this.initialization;
   }
 
-  private recordUsage(
-    provider: string,
-    model: string,
-    usage: { input: number; output: number; cacheRead: number; totalTokens: number },
-  ) {
-    const total = (this.usage[`${provider}/${model}`] ??= {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      totalTokens: 0,
-    });
-    total.input += usage.input;
-    total.output += usage.output;
-    total.cacheRead += usage.cacheRead;
-    total.totalTokens += usage.totalTokens;
-  }
-
   private async requestModel(model: Model<Api>, sessionId: string): Promise<Model<Api>> {
     if (!model.baseUrl.startsWith("https://opencode.ai/inference/go/")) return model;
+    // biome-ignore lint/style/noNonNullAssertion: Initialization opens auth before model requests.
     const credential = await this.auth!.oauth.access(model.provider, sessionId);
     if (!credential?.orgId) throw new Error("OpenCode organization is missing; sign in again");
     return {
@@ -254,9 +393,13 @@ export class Runtime {
   }
 
   private async configuration(models: string, roles: string): Promise<Configuration> {
-    await this.initialize();
     const parsed = validate(modelsConfigurationSchema, Bun.YAML.parse(models), "models.yml");
-    const selectors = validate(rolesConfigurationSchema, Bun.YAML.parse(roles), "roles.yml");
+    const supplied = validate(rolesConfigurationSchema, Bun.YAML.parse(roles), "roles.yml");
+    const selectors: Record<string, string> = {};
+    for (const role of this.roleDefinitions.keys()) {
+      const value = Object.hasOwn(supplied, role) ? supplied[role] : "@default";
+      selectors[role] = validate(agentRoleSchema, value, `role ${role}`);
+    }
     for (const [provider, value] of Object.entries(parsed.providers)) {
       if (!value.models?.length) throw new Error(`Provider ${provider} requires models`);
       if (
@@ -265,25 +408,48 @@ export class Runtime {
       )
         registerOpenCode(provider);
     }
-    for (const role of ROLE_NAMES) {
-      const seen = new Set<string>();
-      let value = selectors[role] ?? selectors.default;
-      while (value.startsWith("@")) {
-        const target = value.slice(1);
-        if (seen.has(target) || !(target in selectors))
-          throw new Error(`Invalid role alias: ${role}`);
-        seen.add(target);
-        value = selectors[target];
+    const roleLookup = { getModelRole: (role: string) => selectors[role] };
+    const aliases = new Map<string, string[]>();
+    const modelPatterns = new Map<string, string>();
+    for (const [role, selector] of Object.entries(selectors)) {
+      const targets: string[] = [];
+      for (const part of selector.split(",")) {
+        const pattern = part.trim();
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: Reject control characters in selectors.
+        if (!pattern || /^\/|\/$|[\u0000-\u001f\u007f]/.test(pattern))
+          throw new Error(`Invalid selector for ${role}: ${JSON.stringify(selector)}`);
+        if (/^(?:@|pi\/|\*(?::|$))/.test(pattern)) {
+          const target = resolveExplicitModelRole(pattern, roleLookup);
+          if (!target || !this.roleDefinitions.has(target))
+            throw new Error(`Invalid role alias for ${role}: ${pattern}`);
+          targets.push(target);
+        } else if (pattern.includes(":")) {
+          modelPatterns.set(pattern, role);
+        }
       }
+      aliases.set(role, targets);
     }
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const visitRole = (role: string) => {
+      if (visiting.has(role))
+        throw new Error(`Invalid role alias cycle: ${[...visiting, role].join(" -> ")}`);
+      if (visited.has(role)) return;
+      visiting.add(role);
+      for (const target of aliases.get(role) ?? []) visitRole(target);
+      visiting.delete(role);
+      visited.add(role);
+    };
+    for (const role of aliases.keys()) visitRole(role);
     const candidate = path.join(this.root, `models-${crypto.randomUUID()}.yml`);
     const registryInput = structuredClone(parsed);
-    for (const provider of Object.values(registryInput.providers!)) {
+    for (const provider of Object.values(registryInput.providers)) {
       // The SDK requires an inline key for apiKey mode. Project storage resolves it per request.
       if ((provider.auth ?? "apiKey") === "apiKey" && !provider.apiKey) provider.auth = "oauth";
     }
     await writeFile(candidate, Bun.YAML.stringify(registryInput), { mode: 0o600 });
     const settings = Settings.isolated({ modelRoles: selectors });
+    // biome-ignore lint/style/noNonNullAssertion: Initialization opens auth before configuration.
     const registry = new ModelRegistry(this.auth!, candidate, {
       settings,
       cacheDbPath: path.join(this.root, "models.db"),
@@ -291,44 +457,84 @@ export class Runtime {
     if (registry.getError())
       throw new Error("Invalid models.yml: provider or model configuration failed validation");
     const allowed = Object.entries(parsed.providers).flatMap(([provider, value]) =>
-      value.models!.map((m) => {
+      value.models.map((m) => {
         const model = registry.find(provider, m.id);
         if (!model) throw new Error(`Invalid model: ${provider}/${m.id}`);
         return model;
       }),
     );
-    const config = {
+    for (const [pattern, role] of modelPatterns) {
+      const { warning } = resolveModelRoleValue(pattern, allowed);
+      if (warning) throw new Error(`Invalid selector for ${role}: ${warning}`);
+    }
+    return {
       models: Bun.YAML.stringify(parsed, null, 2),
       roles: Bun.YAML.stringify(selectors, null, 2),
+      definitions: parsed,
       registry,
       allowed,
       selectors,
     };
-    for (const role of ROLE_NAMES) this.resolve(config, role);
-    return config;
   }
 
-  private resolve(config: Configuration, role: AgentRole) {
-    const result = resolveModelRoleValue(config.selectors[role] ?? "@default", config.allowed, {
+  private inspectRole(config: Configuration, role: string): RoleInspection {
+    const definition = this.roleDefinitions.get(role);
+    if (!definition) return { error: `Unknown role: ${role}` };
+    if (!config.allowed.length)
+      return { error: "No providers configured. Add a provider in LLM settings." };
+    const result = resolveModelRoleValue(config.selectors[role], config.allowed, {
       roleLookup: { getModelRole: (name: string) => config.selectors[name] },
     });
-    if (!result.model || result.warning)
-      throw new Error(result.warning ?? `Cannot resolve role: ${role}`);
-    if (role === AgentRole.BOARD_RECOGNITION && !result.model.input.includes("image"))
-      throw new Error("board_recognition requires image input");
+    if (result.warning) return { error: result.warning };
+    if (!result.model) return { error: "No configured model matches the selector." };
+    for (const input of definition.input) {
+      if (!result.model.input.includes(input))
+        return {
+          error: `Model ${result.model.provider}/${result.model.id} does not support ${input} input.`,
+        };
+    }
+    return { ...result, model: result.model };
+  }
+
+  private roleError(role: string, selector: string, error: string) {
+    return new Error(`Role ${role} (${selector}): ${error}`);
+  }
+
+  private resolve(config: Configuration, role: string) {
+    const result = this.inspectRole(config, role);
+    if ("error" in result) throw this.roleError(role, config.selectors[role], result.error);
     return result;
   }
 
+  private roleStatus(config: Configuration) {
+    const roles: Record<
+      string,
+      { provider: string; model: string; thinkingLevel?: ResolvedModelRoleValue["thinkingLevel"] }
+    > = {};
+    const role_errors: Record<string, { selector: string; error: string }> = {};
+    for (const role of this.roleDefinitions.keys()) {
+      const result = this.inspectRole(config, role);
+      if ("error" in result) {
+        role_errors[role] = { selector: config.selectors[role], error: result.error };
+      } else {
+        roles[role] = {
+          provider: result.model.provider,
+          model: result.model.id,
+          thinkingLevel: result.thinkingLevel,
+        };
+      }
+    }
+    return { roles, role_errors };
+  }
+
   private async load() {
-    if (this.config) return this.config;
-    const models = await readFile(path.join(this.root, "models.yml"), "utf8");
-    const roles = await readFile(path.join(this.root, "roles.yml"), "utf8");
-    this.config = await this.configuration(models, roles);
-    return this.config;
+    await this.initialize();
+    // biome-ignore lint/style/noNonNullAssertion: Initialization stores config before it resolves.
+    return this.config!;
   }
 
   /** Write a validated configuration atomically, restoring the previous files on failure. */
-  private async storeConfiguration(config: Configuration) {
+  private async storeConfiguration(config: Configuration, persist = true) {
     const previous = this.config;
     const entries = [
       ["models.yml", config.models],
@@ -349,6 +555,14 @@ export class Runtime {
       throw error;
     }
     this.config = config;
+    if (persist) {
+      this.persistence?.save({
+        settings: {
+          models: structuredClone(config.definitions),
+          roles: config.selectors,
+        },
+      });
+    }
   }
 
   /** Parsed models.yml and roles.yml of the active configuration. */
@@ -356,67 +570,37 @@ export class Runtime {
     const config = await this.load();
     return {
       config,
-      models: validate(
-        modelsConfigurationSchema,
-        Bun.YAML.parse(config.models),
-        "models.yml",
-      ),
-      roles: validate(
-        rolesConfigurationSchema,
-        Bun.YAML.parse(config.roles),
-        "roles.yml",
-      ),
+      models: structuredClone(config.definitions),
+      roles: config.selectors,
     };
   }
 
   /** Structured configuration view for the settings UI. */
   private async catalog() {
-    const { config, models } = await this.definitions();
+    const { config, models, roles } = await this.definitions();
     const providers = Object.entries(models.providers).map(([id, provider]) => ({
       id,
-      api: String(provider.api ?? DEFAULT_API),
+      api: String(provider.api ?? "openai-completions"),
       auth: provider.auth ?? "apiKey",
       baseUrl: String(provider.baseUrl ?? ""),
       configured:
-        provider.auth === "none" ||
-        !!provider.apiKey ||
-        this.auth!.credentials.list(id).length > 0,
+        // biome-ignore lint/style/noNonNullAssertion: definitions waits for initialization to open auth.
+        provider.auth === "none" || !!provider.apiKey || this.auth!.credentials.list(id).length > 0,
       source: provider.apiKey ? ProviderSource.CONFIG : ProviderSource.PROJECT,
-      models: provider.models.map((model) => ({
-        id: model.id,
-        contextWindow: Number(model.contextWindow ?? 0),
-        maxTokens: Number(model.maxTokens ?? 0),
-        input: Array.isArray(model.input) ? model.input.map(String) : ["text"],
-        reasoning: Boolean(model.reasoning),
-      })),
+      models: provider.models,
     }));
     return {
       providers,
-      selectors: { ...config.selectors, [AgentRole.MANIM_VIDEO]: config.selectors[AgentRole.MANIM_VIDEO] ?? "@default" },
-      roles: Object.fromEntries(
-        ROLE_NAMES.map((role) => {
-          const resolved = this.resolve(config, role);
-          return [
-            role,
-            {
-              provider: resolved.model!.provider,
-              model: resolved.model!.id,
-              thinkingLevel: resolved.thinkingLevel,
-            },
-          ];
-        }),
-      ),
-      models_yaml: config.models,
-      roles_yaml: config.roles,
-      usage: this.usage,
+      role_definitions: [...this.roleDefinitions.values()],
+      definitions: { models, roles },
+      definition_schema: getModelsConfigSchema().in.toJsonSchema(),
+      selectors: config.selectors,
+      ...this.roleStatus(config),
     };
   }
 
   /** Validate and persist an edited configuration, then report the new catalog. */
-  private async applyEdited(
-    models: ModelsConfiguration,
-    roles: Record<string, string>,
-  ) {
+  private async applyEdited(models: ModelsConfiguration, roles: Record<string, string>) {
     const config = await this.configuration(
       Bun.YAML.stringify(models, null, 2),
       Bun.YAML.stringify(roles, null, 2),
@@ -437,6 +621,7 @@ export class Runtime {
   private async fetchModels(provider: string, baseUrl: string) {
     if (!baseUrl) throw new Error("Provider has no base URL to discover models from");
     const headers: Record<string, string> = { accept: "application/json" };
+    // biome-ignore lint/style/noNonNullAssertion: Discovery follows configuration initialization.
     const key = await this.auth!.keys.get(provider);
     if (key) headers.authorization = `Bearer ${key}`;
     const response = await fetch(`${baseUrl}/models`, {
@@ -453,103 +638,117 @@ export class Runtime {
     return normalizeModels(body);
   }
 
-  private async savedTranscriptPath(id: string) {
-    const pointer = path.join(this.root, `session-${id}.path`);
-    const saved = (await Bun.file(pointer).exists()) ? (await Bun.file(pointer).text()).trim() : "";
-    if (!saved) throw new Error(`Saved session transcript is unavailable: ${id}`);
-    let loaded;
-    try {
-      loaded = parseSessionContent(await readFile(saved, "utf8"));
-    } catch {
-      throw new Error(`Saved session transcript is unreadable: ${id}`);
-    }
-    if (
-      loaded.invalidHeader ||
-      loaded.malformedRecords ||
-      !loaded.entries.some((entry) => entry.type === "message")
-    )
-      throw new Error(`Saved session transcript is invalid: ${id}`);
-    return saved;
+  private async info() {
+    const config = await this.load();
+    const definitions = config.definitions;
+    const providers = Object.entries(definitions.providers).map(([id, p]) => ({
+      id,
+      auth: p.auth ?? "apiKey",
+      // biome-ignore lint/style/noNonNullAssertion: load waits for initialization to open auth.
+      configured: p.auth === "none" || !!p.apiKey || this.auth!.credentials.list(id).length > 0,
+      source: p.apiKey ? ProviderSource.CONFIG : ProviderSource.PROJECT,
+    }));
+    return {
+      providers,
+      role_definitions: [...this.roleDefinitions.values()],
+      ...this.roleStatus(config),
+    };
   }
 
-  private async openSavedSession(id: string, saved: string, suppressBreadcrumb = false) {
-    const manager = await SessionManager.open(saved, path.join(this.root, "sessions"), undefined, {
-      initialCwd: path.join(this.root, "workspaces", id),
-      throwIfMissing: true,
-      suppressBreadcrumb,
-    });
-    if (
-      !manager
-        .getBranch()
-        .some((entry) => entry.type === "message" && entry.message.role === "user")
-    ) {
-      await manager.close();
-      throw new Error(`Saved session transcript has no conversation: ${id}`);
-    }
-    return manager;
+  async dispatch<M extends IpcMethod>(
+    method: M,
+    params: IpcParams[M],
+    emit: Emit,
+  ): Promise<IpcResults[M]> {
+    if (this.persistenceError) throw this.persistenceError;
+    const operation = [method, params] as IpcOperation;
+    const result = await this.dispatchRequest(...operation, emit);
+    if (this.persistenceError) throw this.persistenceError;
+    return result as IpcResults[M];
   }
 
-  private async sessionTranscript(id: string) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(id) || this.sessions.has(id) || this.opening.has(id))
-      return { path: null };
-    try {
-      const saved = await this.savedTranscriptPath(id);
-      const manager = await this.openSavedSession(id, saved, true);
-      await manager.close();
-      return { path: manager.getSessionFile() ?? null };
-    } catch {
-      return { path: null };
+  private async dispatchRequest(...[method, params, emit]: [...IpcOperation, emit: Emit]) {
+    if (method === IpcMethod.TELEMETRY_CONFIGURE) {
+      await configureTelemetry(params);
+      return { ok: true };
     }
-  }
-
-  async dispatch(method: IpcMethod, params: Record<string, unknown>, emit: Emit): Promise<unknown> {
+    if (method === IpcMethod.COMPACT) {
+      const compactConversation = this.sessions.get(params.session_id);
+      if (!compactConversation) throw new Error(`Unknown session: ${params.session_id}`);
+      if (compactConversation.compactionError) throw new Error(compactConversation.compactionError);
+      await compactConversation.session.compact();
+      return { ok: true };
+    }
     if (method === IpcMethod.MESSAGE) return this.message(params);
-    if (method === IpcMethod.SESSION_TRANSCRIPT)
-      return this.sessionTranscript(String(params.session_id));
     if (method === IpcMethod.CANCEL || method === IpcMethod.CLOSE_SESSION) {
-      const conversation = this.sessions.get(String(params.session_id));
+      const conversation = this.sessions.get(params.session_id);
       if (conversation?.run) void this.stopRun(conversation, conversation.run).catch(() => {});
     }
     await this.initialize();
     if (method === IpcMethod.PING) return { bun: Bun.version };
     if (method === IpcMethod.GENERATE) {
-      const id = String(params.session_id ?? crypto.randomUUID());
+      const id = params.session_id ?? crypto.randomUUID();
       const controller = new AbortController();
       this.generations.set(id, controller);
       try {
         const config = await this.load();
         controller.signal.throwIfAborted();
-        const role = validate(
-          agentRoleSchema,
-          params.role ?? AgentRole.BOARD_RECOGNITION,
-          "agent role",
-        );
+        const role = params.role ?? AgentRole.DEFAULT;
         const resolved = this.resolve(config, role);
-        const model = resolved.model!;
         if (
-          (params.expected_model !== undefined && params.expected_model !== model.provider + "/" + model.id) ||
+          (params.expected_model !== undefined &&
+            params.expected_model !== resolved.model.provider + "/" + resolved.model.id) ||
           (params.expected_reasoning !== undefined &&
             params.expected_reasoning !== (resolved.thinkingLevel ?? null))
         ) {
           throw new Error("该任务的模型或思考级别已变更，请重新发起。");
         }
-        const deadline = typeof params.timeout_ms === "number"
-          ? AbortSignal.timeout(params.timeout_ms)
-          : undefined;
+        const deadline = params.timeout_ms ? AbortSignal.timeout(params.timeout_ms) : undefined;
         const signal = deadline ? AbortSignal.any([controller.signal, deadline]) : controller.signal;
         try {
-          const response = await generate(
-            await this.requestModel(model, id),
-            config.registry.resolver(model, id),
-            { ...params, ...(resolved.thinkingLevel ? { reasoning: resolved.thinkingLevel } : {}) },
+          const classId = params.class_id ?? null;
+          return await generate(
+            await this.requestModel(resolved.model, id),
+            config.registry.resolver(resolved.model, id),
+            {
+              ...params,
+              ...(resolved.thinkingLevel
+                ? {
+                    reasoning:
+                      resolved.thinkingLevel === "off"
+                        ? ReasoningMode.OFF
+                        : resolved.thinkingLevel === "auto" || resolved.thinkingLevel === "inherit"
+                          ? ReasoningMode.AUTO
+                          : resolved.thinkingLevel,
+                  }
+                : {}),
+            },
             emit,
             signal,
+            (message, durationMs) =>
+              recordModelCall({
+                operation: "chat",
+                role,
+                classId,
+                requestedModel: resolved.model.id,
+                message,
+                durationMs,
+                priced: hasModelPricing(resolved.model),
+              }),
           );
-          this.recordUsage(response.provider, response.model, response.usage);
-          return response;
         } catch (error) {
           if (deadline?.aborted && !controller.signal.aborted) {
-            return { error: { code: "generation_timeout" } };
+            return {
+              content: "",
+              provider: resolved.model.provider,
+              model: resolved.model.id,
+              finish_reason: "aborted",
+              usage: {
+                input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              error: { code: "generation_timeout", message: "Model request deadline exceeded" },
+            };
           }
           throw error;
         }
@@ -557,126 +756,120 @@ export class Runtime {
         this.generations.delete(id);
       }
     }
+    if (method === IpcMethod.ROLES_SYNC) {
+      const previous = this.roleDefinitions;
+      this.setRoles(params.roles);
+      try {
+        const config = await this.load();
+        await this.storeConfiguration(
+          await this.configuration(
+            config.models,
+            Bun.YAML.stringify(params.selectors ?? config.selectors),
+          ),
+        );
+      } catch (error) {
+        this.roleDefinitions = previous;
+        throw error;
+      }
+      return this.catalog();
+    }
     if (method === IpcMethod.CONFIGURE) {
-      const config = await this.configuration(String(params.models), String(params.roles));
+      const config = await this.configuration(
+        typeof params.models === "string" ? params.models : Bun.YAML.stringify(params.models),
+        typeof params.roles === "string" ? params.roles : Bun.YAML.stringify(params.roles),
+      );
+      for (const role of this.roleDefinitions.keys()) this.resolve(config, role);
       await this.storeConfiguration(config);
       return this.dispatch(IpcMethod.INFO, {}, emit);
     }
     if (method === IpcMethod.CATALOG) return this.catalog();
-    if (method === IpcMethod.DISCOVER) return this.discover(String(params.provider));
+    if (method === IpcMethod.DISCOVER) return this.discover(params.provider);
     if (method === IpcMethod.MODELS_SET) {
-      const provider = String(params.provider);
+      const provider = params.provider;
       const { models, roles } = await this.definitions();
       const definition = models.providers[provider];
       if (!definition) throw new Error(`Unknown provider: ${provider}`);
-      const known = new Map(definition.models.map((model) => [model.id, model]));
-      const edited = params.models as ModelSettings[];
-      const next = edited.map((row) => {
-        // Keep provider-specific fields (compat flags, aliases) the UI does not edit.
-        const merged: Record<string, unknown> = { ...(known.get(row.id) ?? {}) };
-        merged.id = row.id;
-        for (const [key, value] of [
-          ["contextWindow", row.contextWindow],
-          ["maxTokens", row.maxTokens],
-          ["input", row.input],
-          ["reasoning", row.reasoning],
-        ] as const) {
-          if (value === undefined) delete merged[key];
-          else merged[key] = value;
-        }
-        return merged;
-      });
+      const next = params.models;
       if (!next.length) throw new Error("至少保留一个模型");
-      definition.models = next as typeof definition.models;
+      definition.models = next;
       return this.applyEdited(models, roles);
     }
     if (method === IpcMethod.PROVIDER_SET) {
-      const id = String(params.id);
+      const id = params.id;
       const { models, roles } = await this.definitions();
       const existing = models.providers[id];
-      const patch: Record<string, unknown> = { ...(existing ?? {}) };
-      if (params.base_url !== undefined)
-        patch.baseUrl = String(params.base_url).trim().replace(/\/+$/, "");
-      if (params.api !== undefined) patch.api = String(params.api);
-      if (params.auth !== undefined) patch.auth = params.auth;
-      if (!existing?.models?.length) {
-        // A provider is only usable with models; take them from the endpoint.
-        const discovered = await this.fetchModels(id, String(patch.baseUrl ?? ""));
-        if (!discovered.length) throw new Error("端点没有返回任何模型");
-        patch.models = discovered.map((model) => ({ ...model }) as Record<string, unknown>);
+      if ("definition" in params) {
+        models.providers = {
+          ...models.providers,
+          [id]: params.definition,
+        };
+        return this.applyEdited(models, roles);
       }
-      models.providers = { ...models.providers, [id]: patch as never };
+      const patch: ProviderDefinition = { ...existing, models: existing?.models ?? [] };
+      if (params.base_url !== undefined) patch.baseUrl = params.base_url.trim().replace(/\/+$/, "");
+      if (params.api !== undefined) patch.api = params.api;
+      if (params.auth !== undefined) patch.auth = params.auth;
+      if (!patch.models.length) {
+        // A provider is only usable with models; take them from the endpoint.
+        const discovered = await this.fetchModels(id, patch.baseUrl ?? "");
+        if (!discovered.length) throw new Error("端点没有返回任何模型");
+        patch.models = discovered;
+      }
+      models.providers = { ...models.providers, [id]: patch };
       return this.applyEdited(models, roles);
     }
     if (method === IpcMethod.PROVIDER_REMOVE) {
-      const provider = String(params.provider);
-      const { models, roles } = await this.definitions();
+      const provider = params.provider;
+      const { config, models, roles } = await this.definitions();
       if (!models.providers[provider]) throw new Error(`Unknown provider: ${provider}`);
-      if (Object.keys(models.providers).length === 1)
-        throw new Error("至少保留一个提供方");
-      const providers = { ...models.providers };
-      delete providers[provider];
-      const next: Record<string, string> = {};
-      for (const [role, selector] of Object.entries(roles)) {
-        next[role] = selector.startsWith(`${provider}/`) ? "@default" : selector;
-      }
-      if (next.default.startsWith("@")) throw new Error("请先把默认角色切换到其他模型");
-      models.providers = providers;
-      return this.applyEdited(models, next);
+      const defaultRole = this.inspectRole(config, AgentRole.DEFAULT);
+      if (
+        Object.keys(models.providers).length > 1 &&
+        "model" in defaultRole &&
+        defaultRole.model.provider === provider
+      )
+        throw new Error("请先把默认角色切换到其他模型");
+      delete models.providers[provider];
+      return this.applyEdited(models, roles);
     }
     if (method === IpcMethod.ROLE_SET) {
-      const role = validate(agentRoleSchema, params.role, "agent role");
-      const { models, roles } = await this.definitions();
-      return this.applyEdited(models, { ...roles, [role]: String(params.selector) });
+      const role = params.role;
+      if (!this.roleDefinitions.has(role)) throw new Error(`Unknown role: ${role}`);
+      const previous = await this.load();
+      const selector = params.selector;
+      const next = await this.configuration(
+        previous.models,
+        Bun.YAML.stringify({ ...previous.selectors, [role]: selector }),
+      );
+      this.resolve(next, role);
+      for (const dependent of this.roleDefinitions.keys()) {
+        if (dependent === role) continue;
+        const result = this.inspectRole(next, dependent);
+        if ("error" in result && "model" in this.inspectRole(previous, dependent))
+          throw this.roleError(dependent, next.selectors[dependent], result.error);
+      }
+      await this.storeConfiguration(next);
+      return this.catalog();
     }
     if (method === IpcMethod.CREDENTIALS || method === IpcMethod.IMPORT_CREDENTIALS) {
-      const credential =
-        method === IpcMethod.CREDENTIALS
-          ? { type: "api_key" as const, key: String(params.key) }
-          : validate(credentialSchema, params.credential, "credential");
-      await this.auth!.credentials.set(String(params.provider), credential);
+      // biome-ignore lint/style/noNonNullAssertion: Dispatch waits for auth initialization.
+      const auth = this.auth!;
+      if (method === IpcMethod.CREDENTIALS)
+        await auth.credentials.set(params.provider, { type: "api_key", key: params.key });
+      else await auth.credentials.set(params.provider, params.credential);
       return { ok: true };
     }
     if (method === IpcMethod.LOGOUT) {
-      await this.auth!.credentials.remove(String(params.provider));
+      // biome-ignore lint/style/noNonNullAssertion: Dispatch waits for auth initialization.
+      await this.auth!.credentials.remove(params.provider);
       return { ok: true };
     }
-    if (method === IpcMethod.INFO) {
+    if (method === IpcMethod.INFO) return this.info();
+    if (method === IpcMethod.CREATE_SESSION) {
       const config = await this.load();
-      const definitions = validate(
-        modelsConfigurationSchema,
-        Bun.YAML.parse(config.models),
-        "models.yml",
-      );
-      const providers = Object.entries(definitions.providers).map(([id, p]) => ({
-        id,
-        auth: p.auth ?? "apiKey",
-        configured: p.auth === "none" || !!p.apiKey || this.auth!.credentials.list(id).length > 0,
-        source: p.apiKey ? ProviderSource.CONFIG : ProviderSource.PROJECT,
-      }));
-      const roles = Object.fromEntries(
-        ROLE_NAMES.map((role) => {
-          const r = this.resolve(config, role);
-          return [
-            role,
-            { provider: r.model!.provider, model: r.model!.id, thinkingLevel: r.thinkingLevel },
-          ];
-        }),
-      );
-      return {
-        models_yaml: config.models,
-        roles_yaml: config.roles,
-        providers,
-        roles,
-        usage: this.usage,
-      };
-    }
-    if (method === IpcMethod.CREATE_SESSION || method === IpcMethod.REOPEN_SESSION) {
-      const config = await this.load();
-      const id = String(params.id);
+      const id = params.id;
       const existing = this.sessions.get(id);
       if (existing) {
-        if (method === IpcMethod.REOPEN_SESSION) throw new Error(`Session is already open: ${id}`);
         return { id, model: existing.session.model?.id ?? "" };
       }
       if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
@@ -685,20 +878,24 @@ export class Runtime {
       if (this.opening.has(id)) throw new Error(`Session is already opening: ${id}`);
       this.opening.add(id);
       try {
-        const sessionDir = path.join(this.root, "sessions");
-        const pointer = path.join(this.root, `session-${id}.path`);
-        const saved =
-          method === IpcMethod.REOPEN_SESSION ? await this.savedTranscriptPath(id) : undefined;
-        const role = validate(agentRoleSchema, params.role ?? AgentRole.DEFAULT, "agent role");
+        const role = params.role ?? AgentRole.DEFAULT;
+        const classId = params.class_id;
         const resolved = this.resolve(config, role);
-        const compact = this.resolve(config, AgentRole.COMPACTION);
+        const extensions = params.extensions ?? {};
+        const taskPrompt = [params.prompt ?? "", ...(extensions.prompts ?? [])]
+          .filter(Boolean)
+          .join("\n\n");
+        const compact = this.inspectRole(config, AgentRole.COMPACTION);
+        const compactionError =
+          "error" in compact
+            ? this.roleError(AgentRole.COMPACTION, config.selectors.compaction, compact.error)
+                .message
+            : undefined;
         const cwd = path.join(this.root, "workspaces", id);
         await mkdir(cwd, { recursive: true });
         const workspace = new Workspace(cwd);
-        await workspace.initialize(
-          (params.files ?? {}) as Record<string, string>,
-          (params.readonly ?? []) as string[],
-        );
+        await workspace.initialize(params.files ?? {}, params.readonly ?? []);
+        const compactionOverrides = params.compaction ?? {};
         const settings = Settings.isolated({
           modelRoles: config.selectors,
           steeringMode: "all",
@@ -709,6 +906,7 @@ export class Runtime {
           skillful: false,
           includeWorkspaceTree: false,
           "compaction.enabled": true,
+          ...compactionOverrides,
           systemPromptTemplates: Object.fromEntries(
             config.allowed.map((model) => [
               `${model.provider}/${model.id}`,
@@ -716,11 +914,19 @@ export class Runtime {
             ]),
           ),
         });
-        const reviewOptions = (params.meta as { review?: ReviewOptions } | undefined)?.review;
+        const declaredReview = params.meta?.review;
+        const reviewOptions = declaredReview ? { ...declaredReview } : undefined;
+        if (reviewOptions) {
+          for (const name of [...reviewOptions.targets, ...reviewOptions.sources]) {
+            if (!workspace.files.has(path.resolve(cwd, name)))
+              throw new Error(`Unknown review file: ${name}`);
+          }
+          reviewOptions.prompt += `\n\nReview targets: ${JSON.stringify(reviewOptions.targets)}. Findings must use these exact file_path values.`;
+        }
         const gate = reviewOptions
           ? new ReviewGate(cwd, reviewOptions, async (role, prompt, files, signal, operation) => {
               const child = `${id}-review`;
-              const reviewerEvent = (data: Record<string, unknown>) =>
+              const reviewerEvent = (data: RuntimeEventData) =>
                 this.sessions.get(id)?.emit(RuntimeEvent.REVIEWER, {
                   ...data,
                   session_id: id,
@@ -731,7 +937,7 @@ export class Runtime {
                 });
               const childEvents: Emit = (name, data) => reviewerEvent({ ...data, event: name });
               signal?.throwIfAborted();
-              let cancellation: Promise<unknown> | undefined;
+              let cancellation: Promise<{ ok: boolean }> | undefined;
               let output: { final_message: string; final_message_block_ids: string[] } | undefined;
               const abort = () => {
                 cancellation ??= this.dispatch(IpcMethod.CANCEL, { session_id: child }, emit);
@@ -745,17 +951,17 @@ export class Runtime {
                   await reviewer.workspace.initialize(files, Object.keys(files));
                 } else {
                   await this.dispatch(
-                    saved &&
-                      (await Bun.file(path.join(this.root, `session-${child}.path`)).exists())
-                      ? IpcMethod.REOPEN_SESSION
-                      : IpcMethod.CREATE_SESSION,
+                    IpcMethod.CREATE_SESSION,
                     {
                       id: child,
                       role,
+                      ...(classId !== undefined && { class_id: classId }),
                       prompt: reviewOptions.system,
                       files,
                       readonly: Object.keys(files),
                       tools: [WorkspaceTool.READ, WorkspaceTool.GREP, WorkspaceTool.GLOB],
+                      extensions: extensions.reviewer ?? {},
+                      meta: { review_targets: reviewOptions.targets },
                     },
                     childEvents,
                   );
@@ -764,30 +970,15 @@ export class Runtime {
                   await this.dispatch(IpcMethod.CANCEL, { session_id: child }, emit);
                   signal.throwIfAborted();
                 }
+                const result = await this.dispatch(
+                  IpcMethod.RUN,
+                  { session_id: child, instruction: prompt },
+                  childEvents,
+                );
+                if (result.error) throw new Error(result.error);
                 signal?.throwIfAborted();
-                let instruction = prompt;
-                for (;;) {
-                  signal?.throwIfAborted();
-                  const result = (await this.dispatch(
-                    IpcMethod.RUN,
-                    { session_id: child, instruction },
-                    childEvents,
-                  )) as {
-                    error?: string;
-                    final_message: string;
-                    final_message_block_ids: string[];
-                  };
-                  if (result.error) throw new Error(result.error);
-                  signal?.throwIfAborted();
-                  try {
-                    parseReviewReport(result.final_message);
-                  } catch (error) {
-                    instruction = `${error instanceof Error ? error.message : String(error)}\nReturn a corrected JSON report that satisfies the review schema.`;
-                    continue;
-                  }
-                  output = result;
-                  return result.final_message;
-                }
+                output = result;
+                return result.final_message;
               } finally {
                 signal?.removeEventListener("abort", abort);
                 reviewerEvent({
@@ -802,27 +993,115 @@ export class Runtime {
             })
           : undefined;
         const events: Emit = (name, data) => this.sessions.get(id)?.emit(name, data);
-        const compaction: ExtensionFactory = (api) => {
+        const sessionHooks: ExtensionFactory = (api) => {
+          if (extensions.context) {
+            api.on("context", async ({ messages }) => {
+              if (messages.every((message) => message.role === "user" && message.steering)) return;
+              if (!this.callback) throw new Error("Runtime callback handler is unavailable");
+              const text = (await this.callback({
+                session_id: id,
+                role,
+                kind: "context",
+                name: "context",
+                arguments: {},
+              })) as string;
+              if (text) {
+                return {
+                  messages: [
+                    { role: "user", synthetic: true, content: text, timestamp: 0 },
+                    ...messages,
+                  ],
+                };
+              }
+            });
+          }
           api.on("before_provider_request", (event) =>
             providerView(event.payload, [cwd, this.root, process.cwd()]),
           );
-          api.on("session_before_compact", async (event) => ({
-            compaction: await compactContext(
-              event.preparation,
-              await this.requestModel(compact.model!, id),
-              config.registry.resolver(compact.model!, id),
-              event.customInstructions,
-              event.signal,
-              {
-                thinkingLevel: compact.thinkingLevel === "auto" ? undefined : compact.thinkingLevel,
-                sessionId: id,
-              },
-            ),
-          }));
+          api.on("session_before_compact", async (event) => {
+            if ("error" in compact) {
+              console.error(compactionError);
+              return { cancel: true };
+            }
+            const recordCompaction = (message: AssistantMessage, durationMs: number) =>
+              recordModelCall({
+                operation: "compaction",
+                role: AgentRole.COMPACTION,
+                classId: classId ?? null,
+                requestedModel: compact.model.id,
+                message,
+                durationMs,
+                priced: hasModelPricing(compact.model),
+              });
+            return {
+              compaction: await compactContext(
+                event.preparation,
+                await this.requestModel(compact.model, id),
+                config.registry.resolver(compact.model, id),
+                event.customInstructions,
+                event.signal,
+                {
+                  thinkingLevel:
+                    compact.thinkingLevel === "auto" ? undefined : compact.thinkingLevel,
+                  sessionId: id,
+                  completeImpl: async (model, context, options) => {
+                    const started = Date.now();
+                    const message = await completeSimple(model, context, options);
+                    recordCompaction(message, Date.now() - started);
+                    return message;
+                  },
+                  onRemoteUsage: (message) => recordCompaction(message, message.duration ?? 0),
+                },
+              ),
+            };
+          });
         };
-        const manager = saved
-          ? await this.openSavedSession(id, saved)
-          : SessionManager.create(cwd, sessionDir);
+        const customTools = extensionTools(
+          extensions.tools ?? [],
+          async (name, parameters, signal) => {
+            if (!this.callback) throw new Error("Runtime callback handler is unavailable");
+            return (await this.callback(
+              {
+                session_id: id,
+                role,
+                kind: "tool",
+                name,
+                arguments: {
+                  parameters,
+                  workspace: Object.fromEntries(
+                    [...workspace.files.keys()].map((file) => [path.relative(cwd, file), file]),
+                  ),
+                },
+              },
+              signal,
+            )) as ExtensionToolResult;
+          },
+        );
+        for (const tool of extensions.tools ?? []) {
+          if (Object.values(WorkspaceTool).includes(tool.name as WorkspaceTool))
+            throw new Error(`Reserved tool name: ${tool.name}`);
+        }
+        if (gate) customTools.push(gate.tool());
+        const toolNames = [
+          ...new Set([...(params.tools ?? []), ...customTools.map((tool) => tool.name)]),
+        ];
+        const available = new Set([
+          ...Object.values(WorkspaceTool).filter((name) => name !== WorkspaceTool.REQUEST_REVIEW),
+          ...customTools.map((tool) => tool.name),
+        ]);
+        const unique = new Set<string>();
+        for (const tool of customTools) {
+          if (
+            unique.has(tool.name) ||
+            (Object.values(WorkspaceTool).includes(tool.name as WorkspaceTool) &&
+              tool.name !== WorkspaceTool.REQUEST_REVIEW)
+          )
+            throw new Error(`Duplicate tool: ${tool.name}`);
+          unique.add(tool.name);
+        }
+        for (const name of toolNames)
+          if (!available.has(name)) throw new Error(`Unknown tool: ${name}`);
+        const manager = SessionManager.inMemory(cwd);
         const result = await createAgentSession({
           cwd,
           agentId: id,
@@ -831,24 +1110,34 @@ export class Runtime {
           settings,
           authStorage: this.auth,
           modelRegistry: config.registry,
+          telemetry: createSessionTelemetry({
+            sessionId: id,
+            role,
+            classId: classId ?? null,
+            hasPricing: (providerId, modelId) => {
+              const model = config.registry.find(providerId, modelId);
+              return model ? hasModelPricing(model) : false;
+            },
+          }),
           model: {
-            ...(await this.requestModel(resolved.model!, id)),
-            compactionModel: `${compact.model!.provider}/${compact.model!.id}`,
+            ...(await this.requestModel(resolved.model, id)),
+            ...("model" in compact && {
+              compactionModel: `${compact.model.provider}/${compact.model.id}`,
+            }),
           },
           thinkingLevel: resolved.thinkingLevel,
           sessionManager: manager,
-          toolNames: [
-            ...((params.tools ?? []) as string[]),
-            ...(gate ? [WorkspaceTool.REVIEW_NOTES] : []),
-          ],
+          toolNames,
           restrictToolNames: true,
           allowRestrictedCustomTools: true,
-          customTools: gate ? [Object.assign(gate.tool(), { __isToolDefinition: true })] : [],
+          customTools: customTools.map((tool) =>
+            Object.assign(tool, { __isToolDefinition: true as const }),
+          ),
           preloadedPreparedExtensions: [
             {
-              path: "<classroom-compaction>",
-              resolvedPath: "<classroom-compaction>",
-              factory: compaction,
+              path: "<classroom-session>",
+              resolvedPath: "<classroom-session>",
+              factory: sessionHooks,
               error: null,
             },
           ],
@@ -863,7 +1152,7 @@ export class Runtime {
           enableLsp: false,
           enableIrc: false,
           skipPythonPreflight: true,
-          cacheWarming: false,
+          cacheWarming: "off",
           disableModelFallback: true,
           disableServerSideFallback: true,
           assertDispatchModel: (model) => {
@@ -871,19 +1160,17 @@ export class Runtime {
               throw new Error("Model is outside the project configuration");
           },
         });
-        const sessionFile = manager.getSessionFile();
-        if (sessionFile) await writeFile(pointer, sessionFile, { mode: 0o600 });
         for (const tool of result.session.agent.state.tools) {
-          if (tool.name === WorkspaceTool.REVIEW_NOTES) continue;
+          if (unique.has(tool.name)) continue;
           const execute = tool.execute.bind(tool);
           Object.defineProperty(tool, "openArgStream", { value: undefined, configurable: true });
           tool.execute = async (callId, args, signal, onUpdate, context) => {
             const mode = resolveEditMode({
               settings,
-              getActiveModelString: () => resolved.model!.id,
+              getActiveModelString: () => resolved.model.id,
             });
             await workspace.check(
-              validate(workspaceToolSchema, tool.name, "workspace tool"),
+              tool.name as WorkspaceTool,
               args,
               mode === "none" ? "replace" : mode,
             );
@@ -899,6 +1186,7 @@ export class Runtime {
                   for (const change of await workspace.changes())
                     events(RuntimeEvent.FILE, { session_id: id, ...change });
                 } catch (error) {
+                  // biome-ignore lint/correctness/noUnsafeFinally: Propagate change errors only when execute succeeded, preserving its original failure.
                   if (!failed) throw error;
                 }
               }
@@ -909,20 +1197,24 @@ export class Runtime {
           session: result.session,
           steps: 0,
           role,
+          compactionError,
           workspace,
           emit,
           review: gate,
           reviewerId: gate ? `${id}-review` : undefined,
-          taskPrompt: saved ? undefined : String(params.prompt ?? ""),
+          taskPrompt,
+          extensions,
+          reviewTargets: params.meta?.review_targets,
         });
         return { id, model: result.session.model?.id ?? "" };
       } finally {
         this.opening.delete(id);
       }
     }
-    const id = String(params.session_id);
-    if (method === IpcMethod.CANCEL && this.generations.has(id)) {
-      this.generations.get(id)!.abort();
+    const id = params.session_id;
+    const generation = this.generations.get(id);
+    if (method === IpcMethod.CANCEL && generation) {
+      generation.abort();
       return { ok: true };
     }
     const conversation = this.sessions.get(id);
@@ -956,6 +1248,7 @@ export class Runtime {
         inbox: [],
         generation: 0,
         cancelled: false,
+        controller: new AbortController(),
         notification: Promise.withResolvers<void>(),
         done: Promise.withResolvers<void>(),
       };
@@ -963,6 +1256,8 @@ export class Runtime {
       conversation.emit = emit;
       let steps = 0;
       const stopExecution = observeExecution(conversation.session, emit, id);
+      const toolCalls: ToolCallRecord[] = [];
+      const pendingTools = new Map<string, Pick<ToolCallRecord, "name" | "arguments">>();
       const unsubscribe = conversation.session.subscribe((event) => {
         const base = { session_id: id, step: steps };
         if (event.type === "turn_start") {
@@ -975,9 +1270,8 @@ export class Runtime {
           if (change.type === "thinking_delta")
             emit(RuntimeEvent.REASONING, { ...base, text: change.delta, delta: change.delta });
         }
-        if (event.type === "message_end" && event.message.role === "assistant") {
-          this.recordUsage(event.message.provider, event.message.model, event.message.usage);
-        }
+        if (event.type === "tool_execution_start")
+          pendingTools.set(event.toolCallId, { name: event.toolName, arguments: event.args });
         if (event.type === "tool_execution_start")
           emit(RuntimeEvent.TOOL_CALL, {
             ...base,
@@ -986,6 +1280,11 @@ export class Runtime {
             tool_call_id: event.toolCallId,
           });
         if (event.type === "tool_execution_end") {
+          const call = pendingTools.get(event.toolCallId);
+          if (call) {
+            toolCalls.push({ ...call, result: event.result });
+            pendingTools.delete(event.toolCallId);
+          }
           emit(RuntimeEvent.TOOL_RESULT, {
             ...base,
             name: event.toolName,
@@ -996,10 +1295,8 @@ export class Runtime {
       });
       try {
         emit(RuntimeEvent.RUN_READY, { session_id: id });
-        const task = [conversation.taskPrompt, String(params.instruction)]
-          .filter(Boolean)
-          .join("\n\n");
-        let prompts = [task, ...((params.follow_ups ?? []) as string[])];
+        const task = [conversation.taskPrompt, params.instruction].filter(Boolean).join("\n\n");
+        let prompts = [task, ...(params.follow_ups ?? [])];
         conversation.taskPrompt = undefined;
         for (;;) {
           await this.settleRun(conversation, control);
@@ -1022,7 +1319,7 @@ export class Runtime {
                 });
               } else {
                 const [prompt, ...followUps] = prompts;
-                await conversation.session.prompt(prompt!, {
+                await conversation.session.prompt(prompt, {
                   expandPromptTemplates: false,
                   runCommands: false,
                   userInitiated: true,
@@ -1085,11 +1382,47 @@ export class Runtime {
             continue;
           if (!reviewPassed) {
             if (conversation.review?.exhausted())
-              throw new Error("Review round limit reached without approval of the saved notes");
+              throw new Error("The saved files did not pass review within the round limit.");
             prompts = [
-              "The saved notes do not have a passing review. Call review_notes, address its findings, and obtain approval for the saved notes before completing.",
+              "The saved files do not have a passing review. Call request_review. Address its findings. Obtain approval for the saved files before you finish.",
             ];
             continue;
+          }
+          if (conversation.reviewTargets || conversation.extensions.completion_hooks?.length) {
+            const reasons = await completionHooks(
+              this.finalText(conversation),
+              conversation.reviewTargets,
+              conversation.extensions.completion_hooks ?? [],
+              async (name) => {
+                if (!this.callback) throw new Error("Runtime callback handler is unavailable");
+                return (await this.callback(
+                  {
+                    session_id: id,
+                    role: conversation.role,
+                    kind: "completion_hook",
+                    name,
+                    arguments: {
+                      text: this.finalText(conversation),
+                      tool_calls: toolCalls,
+                      workspace: Object.fromEntries(
+                        [...conversation.workspace.files.keys()].map((file) => [
+                          path.relative(conversation.workspace.cwd, file),
+                          file,
+                        ]),
+                      ),
+                    },
+                  },
+                  control.controller.signal,
+                )) as CompletionHookResult | null;
+              },
+            );
+            if (control.cancelled) throw new Error("Agent run cancelled");
+            if (generation !== control.generation || control.inbox.length || control.barrier)
+              continue;
+            if (reasons.length) {
+              prompts = [reasons.join("\n\n")];
+              continue;
+            }
           }
           control.acceptingMessages = false;
           break;
@@ -1108,11 +1441,19 @@ export class Runtime {
             ? (last.errorMessage ?? `Model run did not finish: ${last.stopReason}`)
             : "";
         emit(RuntimeEvent.MESSAGE, { session_id: id, role: "assistant", content: text });
-        const total_tokens = messages.reduce(
-          (total, message) =>
-            total + (message.role === "assistant" ? message.usage.totalTokens : 0),
-          0,
+        const usageTotals = messages.reduce(
+          (acc, message) => {
+            if (message.role !== "assistant") return acc;
+            const usage = message.usage;
+            acc.input += usage.input;
+            acc.output += usage.output;
+            acc.cacheRead += usage.cacheRead;
+            acc.total += usage.totalTokens;
+            return acc;
+          },
+          { input: 0, output: 0, cacheRead: 0, total: 0 },
         );
+        const total_tokens = usageTotals.total;
         return {
           session_id: id,
           final_message: text,
@@ -1120,6 +1461,10 @@ export class Runtime {
           steps,
           error,
           total_tokens,
+          input_tokens: usageTotals.input,
+          output_tokens: usageTotals.output,
+          cache_read_tokens: usageTotals.cacheRead,
+          cache_miss_tokens: Math.max(0, usageTotals.input - usageTotals.cacheRead),
           review_passed: true,
         };
       } catch (error) {
@@ -1140,9 +1485,10 @@ export class Runtime {
     for (const controller of this.generations.values()) controller.abort();
     await Promise.all(
       [...this.sessions.keys()].map((id) =>
-        this.dispatch(IpcMethod.CLOSE_SESSION, { session_id: id }, () => {}),
+        this.dispatchRequest(IpcMethod.CLOSE_SESSION, { session_id: id }, () => {}),
       ),
     );
     this.auth?.close();
+    await flushTelemetry();
   }
 }

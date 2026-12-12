@@ -15,7 +15,7 @@ from integrations.opencode_go import (
 
 def test_start_device_flow(monkeypatch) -> None:
     def fake_post(url, *, json, timeout):
-        assert url == opencode_go.DEVICE_CODE_URL
+        assert url == "https://opencode.ai/console/auth/device/code"
         assert json["client_id"] == "opencode-cli"
         return httpx2.Response(
             200,
@@ -60,7 +60,7 @@ def test_device_flow_resolves_relative_verification_uri(monkeypatch) -> None:
     )
 
 
-def test_device_flow_falls_back_to_the_plain_verification_uri(monkeypatch) -> None:
+def test_fallback_verification_uri(monkeypatch) -> None:
     def fake_post(url, *, json, timeout):
         return httpx2.Response(
             200,
@@ -102,6 +102,7 @@ def test_poll_pending_then_token(monkeypatch) -> None:
             },
         )
 
+    monkeypatch.setattr(opencode_go.time, "time", lambda: 1000.0)
     monkeypatch.setattr(opencode_go.httpx2, "post", fake_post)
     assert poll_device_token(flow) is None
     tokens = poll_device_token(flow)
@@ -109,7 +110,7 @@ def test_poll_pending_then_token(monkeypatch) -> None:
     assert tokens.access_token == "st_new"
     assert tokens.refresh_token == "rt_new"
     assert tokens.org_id == "org_test"
-    assert tokens.expires_at_ms > 0
+    assert tokens.expires_at_ms == 4_600_000
 
 
 def test_refresh_token(monkeypatch) -> None:

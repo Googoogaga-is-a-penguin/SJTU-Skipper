@@ -1,414 +1,405 @@
-from __future__ import annotations
-
-import time
-from pathlib import Path
+import json
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
-from config import load_config
-from core.agent_types import (
-    AgentEvent,
-    AgentEventType,
-    AgentRole,
-    ExecutionBlockKind,
-    ExecutionBlockStatus,
-    ExecutionRole,
-    ExecutionStatus,
-    RuntimeFrameType,
-)
-from core.agent_types import IpcMethod
-from core.note_document import AskIntensity, QaStatus
-from core.plugin import Plugin, PluginContext
-from core.runtime import build_runtime
-from core.ui import BlockType
-from plugins.agent import AgentPlugin
-from plugins.ask.plugin import AskPlugin, _Live
-from plugins.reader.plugin import ReaderPlugin
-from plugins.settings.plugin import SettingsPlugin
+import pytest
 
-from tests.test_agent import ScriptedRuntime
+from core.scheduler import GroupChannel, StepContext, StepWorkspace
+from core.scheduler.models import CancellationEvent
+from plugins.ask.plugin import AskPlugin
+from plugins.reader import ReaderPlugin
+from tests.support import FakeLLM, FakeSettings, plugin_context
+from tests.test_reader import publish
 
 
-class StubLLM(Plugin):
-    id = "llm"
-    requires = ("settings",)
+class AnswerAgent:
+    def __init__(self):
+        self.sessions = []
+        self.prompts = []
+        self.closed = []
+        self.inputs = []
+        self.results = []
 
-    def setup(self, ctx: PluginContext) -> None:
+    def create_session(self, **kwargs):
+        session = SimpleNamespace(id=f"answer-{len(self.sessions)}", **kwargs)
+        self.sessions.append(session)
+        return session
+
+    def run(self, session_id, prompt):
+        self.prompts.append(prompt)
+        session = next(session for session in self.sessions if session.id == session_id)
+        self.inputs.append(
+            {name: session.workspace.text(name) for name in session.workspace.readonly}
+        )
+        result = SimpleNamespace(error=None, final_message="Answer")
+        self.results.append(result)
+        return result
+
+    def close(self, session_id):
+        self.closed.append(session_id)
+
+    def cancel(self, session_id):
         pass
 
 
-def _wait_until(predicate, timeout: float = 8.0, interval: float = 0.05) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return False
-
-
-def _build(tmp_path: Path, script) -> tuple:
-    cfg = load_config(data_dir=tmp_path)
-    llm = ScriptedRuntime(script)
-    runtime = build_runtime(
-        cfg,
-        plugins=[
-            SettingsPlugin(),
-            StubLLM(),
-            AgentPlugin(),
-            ReaderPlugin(),
-            AskPlugin(),
-        ],
+@pytest.fixture
+def ask_env(tmp_path):
+    settings, agent, llm = FakeSettings(), AnswerAgent(), FakeLLM()
+    reader = ReaderPlugin()
+    reader_ctx = plugin_context(tmp_path, "reader")
+    reader.setup(reader_ctx)
+    ctx = plugin_context(
+        tmp_path,
+        "ask",
+        services={
+            "settings": settings,
+            "agent": agent,
+            "reader": reader_ctx.require("reader"),
+        },
         llm=llm,
     )
-    runtime.start()
-    return runtime, llm
-
-
-def _open_note(runtime, tmp_path: Path) -> Path:
-    notes = tmp_path / "sessions" / "ask-session" / "notes"
-    notes.mkdir(parents=True, exist_ok=True)
-    note = notes / "note_knowledge.md"
-    note.write_text("# 笔记\n\n第一段：这是定义。\n\n第二段：这是例题。\n", "utf-8")
-    runtime.services.require("reader").show(
-        title="测试笔记",
-        docs=[{"key": "knowledge", "label": "知识", "path": str(note)}],
-        page_key="ask-session",
-        owner="test",
+    plugin = AskPlugin()
+    plugin.setup(ctx)
+    note = publish(
+        tmp_path,
+        "note_knowledge.md",
+        "# Lecture\nFull document outside the selection\nselected text\n",
     )
-    return note
-
-
-def test_instant_ask_answers_and_persists_fold(tmp_path: Path) -> None:
-    snapshots = []
-
-    def script(sdk, params):
-        yield {
-            "type": RuntimeFrameType.EVENT,
-            "name": AgentEventType.EXECUTION,
-            "data": {
-                "metrics": {"model": "test-model", "output_tokens": 3},
-                "block": {
-                    "id": "1:0",
-                    "kind": ExecutionBlockKind.TEXT,
-                    "status": ExecutionBlockStatus.COMPLETED,
-                    "text": "Answer",
-                },
-            },
-        }
-        assert runtime.bus.flush()
-        qa_id = events[0]["id"]
-        snapshots.append(runtime.services.require("ask").activity(str(note), qa_id))
-        pages = runtime.ui.state()["page_content"]
-
-        def activities(blocks):
-            for block in blocks:
-                if block.get("type") == BlockType.QA:
-                    yield block.get("activity")
-                for tab in block.get("tabs", []):
-                    yield from activities(tab.get("blocks", []))
-
-        assert snapshots[-1] in list(activities(next(iter(pages.values()))))
-        yield {
-            "type": RuntimeFrameType.RESULT,
-            "result": {"final_message": "Answer", "steps": 1},
-        }
-
-    runtime, llm = _build(tmp_path, script)
-    events: list[dict] = []
-    runtime.bus.on("ui.notify", lambda event: events.append(dict(event.get("payload"))))
+    ctx.scheduler.create_phase("lecture", "note", ())
+    ctx.scheduler.cancel_phase("lecture", "note")
     try:
-        note = _open_note(runtime, tmp_path)
-        result = runtime.ui.dispatch_action(
-            "ask.ask",
-            {
-                "path": str(note),
-                "selection": "第一段：这是定义。",
-                "question": "这一段在说什么？",
-                "intensity": AskIntensity.INSTANT,
-            },
-        )
-        assert result.ok, result.message
-        assert _wait_until(lambda: '"status": "done"' in note.read_text("utf-8")), (
-            note.read_text("utf-8")
-        )
-
-        text = note.read_text("utf-8")
-        assert "Answer" in text
-        assert '"intensity": "instant"' in text
-        assert '"collapsed": true' in text
-        assert text.index("这一段在说什么？") < text.index("第二段：这是例题。")
-
-        declaration = next(
-            params for method, params in llm.calls if method == IpcMethod.CREATE_SESSION
-        )
-        assert declaration["role"] == AgentRole.ASK_INSTANT
-        assert declaration["tools"] == []
-        prompt = llm.runs[0]["instruction"]
-        assert "第一段：这是定义。" in prompt
-        assert "第二段：这是例题。" in prompt
-
-        assert _wait_until(
-            lambda: any(item.get("status") == QaStatus.DONE for item in events)
-        )
-        final = next(item for item in events if item.get("status") == QaStatus.DONE)
-        assert final["collapsed"] is True
-        assert "answer_html" in final
-        activity = final["activity"]
-        assert activity["id"] == f"qa-{final['id']}"
-        assert activity["agents"][0]["status"] == ExecutionStatus.COMPLETED
-        assert activity["agents"][0]["blocks"][0]["text"] == "Answer"
-        assert events[0]["activity"]["agents"][0]["blocks"] == []
-        assert snapshots[0]["agents"][0]["model"] == "test-model"
-        assert snapshots[0]["agents"][0]["role"] == ExecutionRole.QUESTION_ANSWER
-        assert _wait_until(
-            lambda: (
-                runtime.services.require("ask").activity(str(note), final["id"]) is None
-            )
-        )
+        yield plugin, ctx, agent, settings, note
     finally:
-        runtime.stop()
+        plugin.teardown()
+        reader.teardown()
 
 
-def test_research_ask_reads_complete_snapshot(tmp_path: Path) -> None:
-    snapshots = []
-
-    def script(sdk, params):
-        declaration = sdk.sessions[params["session_id"]]
-        snapshots.append(
-            {
-                name: Path(path).read_text()
-                for name, path in declaration["files"].items()
-            }
-        )
-        assert declaration["role"] == AgentRole.ASK_RESEARCH
-        assert declaration["tools"] == ["read", "grep", "glob"]
-        assert set(declaration["readonly"]) == set(declaration["files"])
-        yield {
-            "type": RuntimeFrameType.EVENT,
-            "name": AgentEventType.TOOL_CALL,
-            "data": {"name": "grep", "arguments": {"pattern": "condition"}},
-        }
-        yield {
-            "type": RuntimeFrameType.EVENT,
-            "name": AgentEventType.TOOL_RESULT,
-            "data": {"name": "grep", "result": "condition"},
-        }
-        yield {
-            "type": RuntimeFrameType.RESULT,
-            "result": {
-                "final_message": "The source includes every condition.",
-                "steps": 2,
-            },
-        }
-
-    runtime, sdk = _build(tmp_path, script)
-    try:
-        note = _open_note(runtime, tmp_path)
-        source = note.parent.parent / "lecture_source.md"
-        source.write_text("All conditions\n" * 1000)
-        result = runtime.ui.dispatch_action(
-            "ask.ask",
-            {
-                "path": str(note),
-                "selection": "第一段：这是定义。",
-                "question": "What are the conditions?",
-                "intensity": AskIntensity.RESEARCH,
-            },
-        )
-        assert result.ok
-        assert _wait_until(lambda: '"status": "done"' in note.read_text())
-        assert "every condition" in note.read_text()
-        assert snapshots[0]["lecture_source.md"] == "All conditions\n" * 1000
-        assert "note_knowledge.md" in snapshots[0]
-        assert not sdk.sessions
-    finally:
-        runtime.stop()
-
-
-def test_live_accumulates_execution() -> None:
-    plugin = SimpleNamespace(ctx=SimpleNamespace(ui=Mock(), logger=Mock()))
-    with patch("plugins.ask.plugin.time.monotonic", return_value=1.0):
-        live = _Live(plugin, "/note.md", "question")
-        initial = plugin.ctx.ui.notify.call_args.args[1]
-        for data in (
-            {"metrics": {"model": "model", "context_tokens": 123}},
-            {
-                "block": {
-                    "id": "thought",
-                    "kind": ExecutionBlockKind.THINKING,
-                    "status": ExecutionBlockStatus.STREAMING,
-                    "text": "Consider",
-                }
-            },
-            {
-                "block": {
-                    "id": "tool",
-                    "kind": ExecutionBlockKind.TOOL,
-                    "status": ExecutionBlockStatus.RUNNING,
-                    "name": "read",
-                    "arguments": {"path": "note.md"},
-                }
-            },
-            {
-                "block": {
-                    "id": "thought",
-                    "kind": ExecutionBlockKind.THINKING,
-                    "status": ExecutionBlockStatus.COMPLETED,
-                    "text": "Consider all conditions",
-                }
-            },
-            {
-                "metrics": {"tool_seconds": 2},
-                "block": {
-                    "id": "tool",
-                    "kind": ExecutionBlockKind.TOOL,
-                    "status": ExecutionBlockStatus.COMPLETED,
-                    "name": "read",
-                    "result": "source",
-                },
-            },
-            {
-                "block": {
-                    "id": "answer",
-                    "kind": ExecutionBlockKind.TEXT,
-                    "status": ExecutionBlockStatus.STREAMING,
-                    "text": "Answer",
-                }
-            },
-        ):
-            live.on_event(AgentEvent(AgentEventType.EXECUTION, "session", data=data))
-        live.on_event(
-            AgentEvent(AgentEventType.REASONING, "session", data={"text": "duplicate"})
-        )
-        assert plugin.ctx.ui.notify.call_count == 1
-        live.publish(force=True)
-        pending = plugin.ctx.ui.notify.call_args.args[1]
-        agent = pending["activity"]["agents"][0]
-        assert agent["context_tokens"] == 123
-        assert agent["tool_seconds"] == 2
-        assert [block["id"] for block in agent["blocks"]] == [
-            "thought",
-            "tool",
-            "answer",
-        ]
-        assert agent["blocks"][0]["text"] == "Consider all conditions"
-        assert agent["blocks"][1]["result"] == "source"
-        live.finish(status=QaStatus.ERROR, answer="Failure", elapsed=2)
-        final = plugin.ctx.ui.notify.call_args.args[1]
-    assert initial["activity"]["agents"][0]["blocks"] == []
-    assert agent["status"] == ExecutionStatus.RUNNING
-    assert agent["blocks"][-1]["status"] == ExecutionBlockStatus.STREAMING
-    assert final["activity"]["agents"][0]["status"] == ExecutionStatus.FAILED
-    assert (
-        final["activity"]["agents"][0]["blocks"][-1]["status"]
-        == ExecutionBlockStatus.FAILED
-    )
-    assert final["answer"] == "Failure"
-    assert final["collapsed"] is False
-
-
-def test_live_hides_channel_without_agent_action() -> None:
-    ui = Mock()
-    ui.has_action.return_value = False
-    plugin = SimpleNamespace(ctx=SimpleNamespace(ui=ui, logger=Mock()))
-    live = _Live(plugin, "/note.md", "question")
-    activity = ui.notify.call_args.args[1]["activity"]
-    assert activity["send_action"] == ""
-    assert activity["send_values"] == {}
-
-
-def test_live_binds_exact_session():
-    plugin = SimpleNamespace(ctx=SimpleNamespace(ui=Mock(), logger=Mock()))
-    live = _Live(plugin, "/note.md", "question")
-    live.bind_session("native-qa-session")
-    activity = plugin.ctx.ui.notify.call_args.args[1]["activity"]
-    assert activity["send_action"] == "agent.message"
-    assert activity["send_values"] == {}
-    assert activity["agents"][0]["session_id"] == "native-qa-session"
-
-
-def test_completed_qa_message_does_not_reopen_or_finish_twice(tmp_path):
-    runtime, sdk = _build(tmp_path, None)
-    try:
-        note = _open_note(runtime, tmp_path)
-        reader = runtime.services.require("reader")
-        finish = type(reader).qa_finish
-        with patch.object(
-            type(reader), "qa_finish", autospec=True, side_effect=finish
-        ) as finished:
-            result = runtime.ui.dispatch_action(
-                "ask.ask", {"path": str(note), "question": "Question"}
-            )
-            assert result.ok
-            assert _wait_until(
-                lambda: (
-                    finished.call_count == 1
-                    and not sdk.sessions
-                    and '"status": "done"' in note.read_text()
+def run_answers(plugin, ctx, tmp_path):
+    for group in plugin._groups("lecture"):
+        (step,) = group.steps
+        with StepWorkspace(tmp_path, "lecture", "ask", step.id) as workspace:
+            step.runner(
+                StepContext(
+                    "lecture",
+                    "ask",
+                    step.id,
+                    group.id,
+                    workspace,
+                    GroupChannel(),
+                    CancellationEvent(),
                 )
             )
-            before = note.read_text()
-            target = next(
-                params["id"]
-                for method, params in sdk.calls
-                if method == IpcMethod.CREATE_SESSION
-            )
-            rejected = runtime.ui.dispatch_action(
-                "agent.message", {"agent_session_id": target, "message": "Continue"}
-            )
-            assert not rejected.ok
-            assert note.read_text() == before
-            assert finished.call_count == 1
-            assert len(sdk.runs) == 1
-            assert not any(
-                method == IpcMethod.REOPEN_SESSION for method, _ in sdk.calls
-            )
-    finally:
-        runtime.stop()
 
 
-def test_live_qa_messages_keep_one_owning_run(tmp_path):
-    import threading
+@pytest.mark.parametrize("intensity", ["instant", "research"])
+def test_ask_persists_separate_answer_and_fold(ask_env, tmp_path, intensity):
+    plugin, ctx, agent, _, note = ask_env
+    original = note.read_bytes()
+    result = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "anchor_quote": "selected text",
+            "question": "Why?",
+            "intensity": intensity,
+        },
+    )
+    run_answers(plugin, ctx, tmp_path)
+    items = json.loads(plugin._qa_path("lecture").read_text())
+    (item,) = items
+    assert item["id"] == result["data"]["id"]
+    assert item["answer"] == agent.results[0].final_message
+    assert item["status"] == "done"
+    assert item["collapsed"] is True
+    assert agent.closed == [agent.sessions[0].id]
+    if intensity == "research":
+        workspace = agent.sessions[0].workspace
+        assert agent.inputs[0]["document.md"].encode() == original
+        assert "note/note_knowledge.md" in workspace.readonly
+    else:
+        assert agent.inputs[0] == {}
+        assert agent.sessions[0].agent.tools == []
+    ctx.require("ask").toggle_collapse("lecture", item["id"], False)
+    assert json.loads(plugin._qa_path("lecture").read_text())[0]["collapsed"] is False
+    assert note.read_bytes() == original
 
-    started = threading.Event()
-    release = threading.Event()
 
-    def script(sdk, params):
-        started.set()
-        assert release.wait(5)
-        yield {
-            "type": RuntimeFrameType.RESULT,
-            "result": {"final_message": "Updated answer"},
-        }
+def test_delete_question_removes_descendants_only(ask_env):
+    plugin, ctx, _, _, _ = ask_env
 
-    runtime, sdk = _build(tmp_path, script)
-    original = sdk.call
-    sent = []
+    def ask(question, parent=None):
+        return ctx.require("ask").ask(
+            "lecture",
+            {
+                "target_path": "note_knowledge.md",
+                "question": question,
+                "parent_qa_id": parent,
+            },
+        )["data"]["id"]
 
-    def call(method, **params):
-        if method == IpcMethod.MESSAGE:
-            sent.append(params)
-            release.set()
-            return {"accepted": True}
-        return original(method, **params)
+    parent = ask("Parent")
+    child = ask("Child", parent)
+    ask("Grandchild", child)
+    sibling = ask("Sibling")
+    ctx.require("ask").delete_qa("lecture", parent)
+    assert [
+        item["id"] for item in json.loads(plugin._qa_path("lecture").read_text())
+    ] == [sibling]
 
-    sdk.call = call
-    try:
-        note = _open_note(runtime, tmp_path)
-        assert runtime.ui.dispatch_action(
-            "ask.ask", {"path": str(note), "question": "Question"}
-        ).ok
-        assert started.wait(3)
-        session_id = next(iter(sdk.sessions))
-        result = runtime.ui.dispatch_action(
-            "agent.message",
-            {"agent_session_id": session_id, "message": "Use this\ncondition"},
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"question": ""},
+        {"question": "Why", "target_path": "missing.md"},
+        {
+            "question": "Why",
+            "target_path": "note_knowledge.md",
+            "parent_qa_id": "missing",
+        },
+    ],
+)
+def test_ask_rejects_invalid_target_or_question(ask_env, payload):
+    _, ctx, agent, _, _ = ask_env
+    with pytest.raises(ValueError):
+        ctx.require("ask").ask("lecture", payload)
+    assert agent.sessions == []
+
+
+def test_full_anchor_is_saved_independently_of_selection_limit(ask_env, tmp_path):
+    plugin, ctx, agent, settings, _ = ask_env
+    settings.set("ask.selection_chars", 4)
+    quote = "selected text that must remain an exact anchor"
+    result = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "anchor_quote": quote,
+            "question": "Why?",
+        },
+    )
+    assert result["data"]["anchor_quote"] == quote
+    run_answers(plugin, ctx, tmp_path)
+    stored = plugin._read(plugin._qa_path("lecture"))
+    assert stored[0]["anchor_quote"] == quote
+    assert stored[0]["status"] == "done"
+    assert len(agent.sessions) == 1
+
+
+def test_followup_keeps_parent_relation_with_unrelated_latest_answer(ask_env, tmp_path):
+    plugin, ctx, agent, settings, _ = ask_env
+    settings.set("ask.history_chars", 100)
+    parent = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "question": "Parent question",
+        },
+    )["data"]["id"]
+    plugin.update_qa("lecture", parent, answer="Essential parent answer", status="done")
+    unrelated = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "question": "Unrelated",
+        },
+    )["data"]["id"]
+    plugin.update_qa("lecture", unrelated, answer="Unrelated text" * 100, status="done")
+    child = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "parent_qa_id": parent,
+            "question": "Explain that",
+        },
+    )["data"]["id"]
+    run_answers(plugin, ctx, tmp_path)
+    items = {item["id"]: item for item in plugin._read(plugin._qa_path("lecture"))}
+    assert items[child]["parent_qa_id"] == parent
+    assert items[child]["status"] == "done"
+    assert len(agent.sessions) == 1
+
+
+def test_question_dag_is_fixed_and_parent_ordered(ask_env):
+    plugin, ctx, _, _, _ = ask_env
+    first = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "question": "Parent",
+        },
+    )["data"]["id"]
+    original = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
+    child = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "question": "Child",
+            "parent_qa_id": first,
+        },
+    )["data"]["id"]
+    unchanged = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
+    assert unchanged == original
+    groups = {group.id: group for group in plugin._groups("lecture")}
+    assert groups[f"ask_{child}"].depends_on == (f"ask_{first}",)
+    assert groups[f"ask_{first}"].steps[0].quota_fn(None) == {"llm": 1}
+    restored = plugin._groups("lecture", original)
+    assert [group.id for group in restored] == [f"ask_{first}"]
+
+
+def test_concurrent_answers_preserve_other_answers_and_new_questions(
+    ask_env, tmp_path, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    plugin, ctx, agent, _, _ = ask_env
+
+    def ask(question):
+        return ctx.require("ask").ask(
+            "lecture",
+            {
+                "target_path": "note_knowledge.md",
+                "question": question,
+            },
+        )["data"]["id"]
+
+    first, second = ask("One"), ask("Two")
+    barrier = Barrier(2)
+
+    def run(session_id, prompt):
+        barrier.wait(timeout=2)
+        plugin.update_qa("lecture", first, collapsed=False)
+        session = next(
+            session for session in agent.sessions if session.id == session_id
         )
-        assert result.ok
-        assert _wait_until(lambda: '"status": "done"' in note.read_text())
-        assert sent == [{"session_id": session_id, "message": "Use this\ncondition"}]
-        assert len(sdk.runs) == 1
-        assert note.read_text().count("Updated answer") == 1
-    finally:
-        release.set()
-        runtime.stop()
+        return SimpleNamespace(error=None, final_message=session.name)
+
+    monkeypatch.setattr(agent, "run", run)
+    groups = plugin._groups("lecture")
+    third = ask("Three")
+
+    def execute(group):
+        (step,) = group.steps
+        with StepWorkspace(tmp_path, "lecture", "ask", step.id) as workspace:
+            step.runner(
+                StepContext(
+                    "lecture",
+                    "ask",
+                    step.id,
+                    group.id,
+                    workspace,
+                    GroupChannel(),
+                    CancellationEvent(),
+                )
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(execute, groups))
+    items = {item["id"]: item for item in plugin._read(plugin._qa_path("lecture"))}
+    assert items[first]["answer"] == f"ask-{first}"
+    assert items[second]["answer"] == f"ask-{second}"
+    assert items[third]["status"] == "pending"
+
+
+def test_cancelled_question_does_not_replace_completed_answer(
+    ask_env, tmp_path, monkeypatch
+):
+    plugin, ctx, agent, _, _ = ask_env
+
+    def ask(question):
+        return ctx.require("ask").ask(
+            "lecture", {"target_path": "note_knowledge.md", "question": question}
+        )["data"]["id"]
+
+    first, second = ask("Done"), ask("Cancel")
+    preserved = "Preserved answer"
+    plugin.update_qa("lecture", first, answer=preserved, status="done")
+    cancel = CancellationEvent()
+
+    def run(session_id, prompt):
+        cancel.set()
+        return SimpleNamespace(error=None, final_message="Discarded answer")
+
+    monkeypatch.setattr(agent, "run", run)
+    (group,) = plugin._groups("lecture")
+    (step,) = group.steps
+    with StepWorkspace(tmp_path, "lecture", "ask", step.id) as workspace:
+        step.runner(
+            StepContext(
+                "lecture", "ask", step.id, group.id, workspace, GroupChannel(), cancel
+            )
+        )
+    items = {item["id"]: item for item in plugin._read(plugin._qa_path("lecture"))}
+    assert items[first]["answer"] == preserved
+    assert items[second]["status"] == "pending"
+    assert items[second]["answer"] == ""
+
+
+def test_completed_batch_schedules_only_new_pending_questions(ask_env, tmp_path):
+    from core.scheduler import TaskState
+
+    plugin, ctx, _, _, _ = ask_env
+    first = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "question": "First batch",
+        },
+    )["data"]["id"]
+    next_question = ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "note_knowledge.md",
+            "question": "Next batch",
+        },
+    )["data"]["id"]
+    phase = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
+    for group in plugin._groups("lecture", phase):
+        (step,) = group.steps
+        with StepWorkspace(tmp_path, "lecture", "ask", step.id) as workspace:
+            step.runner(
+                StepContext(
+                    "lecture",
+                    "ask",
+                    step.id,
+                    group.id,
+                    workspace,
+                    GroupChannel(),
+                    CancellationEvent(),
+                )
+            )
+    assert (
+        next(
+            item
+            for item in plugin._read(plugin._qa_path("lecture"))
+            if item["id"] == first
+        )["status"]
+        == "done"
+    )
+    ctx.scheduler.cancel_phase("lecture", "ask")
+    completed = next(
+        p for p in ctx.scheduler.snapshot().phases if p.phase == "ask"
+    ).model_dump()
+    completed["state"] = TaskState.COMPLETED
+    completed["meta"] = {}
+    plugin._on_scheduler({"state": {"phases": [completed]}})
+    scheduled = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
+    assert [group.id for group in scheduled.groups] == [f"ask_{next_question}"]
+
+
+def test_chunk_question_depends_on_its_prepare_source_not_final_notes(
+    ask_env, tmp_path
+):
+    _, ctx, _, _, _ = ask_env
+    publish(tmp_path, "chunks/0000/note_knowledge.md", "Chunk proof", phase="prepare")
+    ctx.scheduler.create_phase("lecture", "prepare", ())
+    ctx.scheduler.cancel_phase("lecture", "prepare")
+    ctx.require("ask").ask(
+        "lecture",
+        {
+            "target_path": "chunks/0000/note_knowledge.md",
+            "question": "Explain this chunk",
+        },
+    )
+    phase = next(p for p in ctx.scheduler.snapshot().phases if p.phase == "ask")
+    assert phase.depends_on == ["prepare"]

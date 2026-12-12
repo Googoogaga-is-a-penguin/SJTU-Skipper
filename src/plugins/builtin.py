@@ -8,7 +8,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from core.plugin import Plugin
 
 
-def builtin_plugins(config: AppConfig) -> list["Plugin"]:
+def builtin_plugins(config: AppConfig) -> list[Plugin]:
     """Instantiate the default plugin graph for a runtime.
 
     Imports are intentionally local so a partially installed development tree
@@ -19,18 +19,21 @@ def builtin_plugins(config: AppConfig) -> list["Plugin"]:
 
     from .agent.plugin import AgentPlugin
     from .ask.plugin import AskPlugin
+    from .document_stc import DocumentSTCPlugin
     from .input.plugin import InputPlugin
-    from .instant_summarize.plugin import InstantSummarizePlugin
+    from .learning.plugin import LearningPlugin
     from .llm_core.plugin import LLMPlugin
-    from .notes_pipeline import NotesPipelinePlugin
+    from .notes import NotesPlugin
+    from .preference.plugin import PreferencePlugin
     from .reader.plugin import ReaderPlugin
     from .settings.plugin import SettingsPlugin
     from .stt import STTPlugin
-    from .summarize.plugin import SummarizePlugin
+    from .telemetry import TelemetryPlugin
     from .vlm.plugin import VLMPlugin
 
-    plugins: list["Plugin"] = [
+    plugins: list[Plugin] = [
         SettingsPlugin(),
+        TelemetryPlugin(),
         LLMPlugin(),
         AgentPlugin(),
         ReaderPlugin(),
@@ -43,10 +46,9 @@ def builtin_plugins(config: AppConfig) -> list["Plugin"]:
         plugins.append(STTPlugin())
     if config.enable_vlm:
         plugins.append(VLMPlugin())
-    if config.enable_summarize or config.enable_instant_summarize:
-        plugins.append(NotesPipelinePlugin())
-    if config.enable_summarize:
-        plugins.append(SummarizePlugin())
-    if config.enable_instant_summarize:
-        plugins.append(InstantSummarizePlugin())
+    if config.enable_notes:
+        plugins.append(NotesPlugin())
+    plugins.append(PreferencePlugin())
+    plugins.append(LearningPlugin())
+    plugins.append(DocumentSTCPlugin())
     return plugins

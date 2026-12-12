@@ -1,0 +1,422 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
+import type { ClassDocumentsResponse, DocEntry, DocumentContentResponse } from "../../api/schemas";
+import { requestJson } from "../../api/client";
+import { selectionActions } from "../../core/pluginRegistry";
+import MarkdownView from "../../components/MarkdownView.vue";
+import QaThread from "../../components/QaThread.vue";
+import { appStore } from "../../stores/app";
+import { useViewUpdates } from "../../core/viewUpdates";
+import { readerNavigation, type TocEntry } from "./navigation";
+import AppSelect from "../../components/AppSelect.vue";
+import AppButton from "../../components/AppButton.vue";
+import {
+  categoryTitle,
+  documentCategory,
+  documentGroupKey,
+  documentTitle,
+  groupDocuments,
+} from "./documents";
+const props = defineProps<{ pageId: string; classId?: string; activeKey?: string }>();
+const currentToc = ref<TocEntry[]>([]);
+const isActive = computed(() => appStore.state.activePageId === props.pageId);
+const documentRoot = ref<HTMLElement | null>(null);
+const parentQaId = ref<string>();
+const question = ref("");
+const intensity = ref("instant");
+const asking = ref(false);
+const submitting = ref(false);
+const selectedBlock = shallowRef<Element | null>(null);
+const editorTarget = shallowRef<HTMLElement | null>(null);
+
+type DocumentItem = DocEntry;
+const classId = computed(() => props.classId ?? appStore.state.selectedClassId);
+const documents = ref<DocumentItem[]>([]);
+const selectedPath = ref("");
+const content = ref<DocumentContentResponse>({
+  markdown: "",
+  qa_items: [],
+  readonly: false,
+});
+const loading = ref(false);
+const error = ref("");
+const selectedText = ref("");
+const selectedBefore = ref("");
+const selectedAfter = ref("");
+const selectedDoc = computed(() => documents.value.find((item) => item.key === selectedPath.value));
+const markdown = computed(() => content.value.markdown);
+const qaItems = computed(() => content.value.qa_items);
+const actions = computed(() => selectionActions);
+
+const documentGroups = computed(() => groupDocuments(documents.value));
+const selectedGroup = computed(() =>
+  documentGroups.value.find(
+    (group) => group.key === (selectedDoc.value && documentGroupKey(selectedDoc.value)),
+  ),
+);
+function selectGroup(key: string): void {
+  const group = documentGroups.value.find((item) => item.key === key);
+  const category = selectedDoc.value && documentCategory(selectedDoc.value);
+  selectedPath.value =
+    group?.documents.find((doc) => documentCategory(doc) === category)?.key ??
+    group?.documents[0]?.key ??
+    "";
+}
+function syncNavigation(): void {
+  const doc = selectedDoc.value;
+  const page = appStore.state.openPages.find((item) => item.id === props.pageId);
+  if (!doc || !page) return;
+  page.props.activeKey = doc.key;
+  page.title = documentTitle(doc);
+}
+async function loadDocuments(): Promise<void> {
+  const requestedClassId = classId.value;
+  if (!classId.value) {
+    documents.value = [];
+    content.value = { markdown: "", qa_items: [], readonly: false };
+    return;
+  }
+  try {
+    const response = await requestJson<ClassDocumentsResponse>(
+      "GET",
+      `/api/reader/documents/${encodeURIComponent(classId.value)}`,
+    );
+    if (requestedClassId !== classId.value) return;
+    documents.value = [...response.published, ...response.chunks, ...response.drafts];
+    if (!documents.value.some((item) => item.key === selectedPath.value))
+      selectedPath.value =
+        documents.value.find((item) => item.key === props.activeKey)?.key ??
+        documentGroups.value[0]?.documents[0]?.key ??
+        "";
+    syncNavigation();
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause);
+  }
+}
+async function loadContent(): Promise<void> {
+  const doc = selectedDoc.value;
+  if (!doc || !classId.value) {
+    content.value = { markdown: "", qa_items: [], readonly: false };
+    return;
+  }
+  const requestedKey = `${classId.value}:${doc.key}`;
+  loading.value = true;
+  error.value = "";
+  try {
+    const params = new URLSearchParams({
+      class_id: classId.value,
+      source_kind: doc.source_kind,
+      phase: doc.phase,
+      path: doc.path,
+    });
+    if (doc.step_id) params.set("step_id", doc.step_id);
+    const result = await requestJson<DocumentContentResponse>(
+      "GET",
+      `/api/reader/content?${params}`,
+    );
+    if (`${classId.value}:${selectedDoc.value?.key}` === requestedKey) content.value = result;
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    loading.value = false;
+  }
+}
+function captureSelection(): void {
+  if (asking.value || !isActive.value) return;
+  const selection = window.getSelection();
+  selectedText.value = "";
+  parentQaId.value = undefined;
+  selectedBlock.value = null;
+  if (!selection?.rangeCount || !documentRoot.value) return;
+  const range = selection.getRangeAt(0);
+  if (!documentRoot.value.contains(range.commonAncestorContainer)) return;
+  const source = range.startContainer.parentElement?.closest<HTMLElement>("[data-anchor-source]");
+  const endSource = range.endContainer.parentElement?.closest<HTMLElement>("[data-anchor-source]");
+  if (!source || source !== endSource) return;
+  const start = source.closest<HTMLElement>("[data-qa-id]");
+  selectedText.value = selection.toString().trim();
+  parentQaId.value = start?.dataset.qaId;
+  const block = range.endContainer.parentElement?.closest(
+    "p,li,pre,blockquote,h1,h2,h3,h4,h5,h6,table,aside",
+  );
+  selectedBlock.value = block && source.contains(block) ? block : source;
+  const before = range.cloneRange();
+  before.selectNodeContents(source);
+  before.setEnd(range.startContainer, range.startOffset);
+  const after = range.cloneRange();
+  after.selectNodeContents(source);
+  after.setStart(range.endContainer, range.endOffset);
+  const beforeText = before.cloneContents();
+  const afterText = after.cloneContents();
+  for (const card of beforeText.querySelectorAll("[data-qa-id]")) card.remove();
+  for (const card of afterText.querySelectorAll("[data-qa-id]")) card.remove();
+  selectedBefore.value = (beforeText.textContent ?? "").slice(-120);
+  selectedAfter.value = (afterText.textContent ?? "").slice(0, 120);
+}
+async function runAction(action: (typeof selectionActions)[number]): Promise<void> {
+  const doc = selectedDoc.value;
+  if (!doc || !selectedText.value) return;
+  try {
+    await action.run({
+      text: selectedText.value,
+      before: selectedBefore.value,
+      after: selectedAfter.value,
+      classId: classId.value,
+      targetPath: doc.path,
+      ...(parentQaId.value ? { parentQaId: parentQaId.value } : {}),
+    });
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause);
+  }
+}
+async function openAsk(event: Event): Promise<void> {
+  const detail = (event as CustomEvent<{ classId: string; targetPath: string; intensity: string }>)
+    .detail;
+  if (
+    asking.value ||
+    !isActive.value ||
+    detail.classId !== classId.value ||
+    detail.targetPath !== selectedDoc.value?.path
+  )
+    return;
+  if (!selectedBlock.value?.isConnected) return;
+  const target = document.createElement("div");
+  selectedBlock.value.after(target);
+  editorTarget.value = target;
+  intensity.value = detail.intensity;
+  asking.value = true;
+  await nextTick();
+  target.querySelector("textarea")?.focus({ preventScroll: true });
+}
+async function submitAsk(): Promise<void> {
+  if (!selectedDoc.value || !question.value.trim()) return;
+  submitting.value = true;
+  try {
+    await requestJson("POST", `/api/ask/${encodeURIComponent(classId.value)}`, {
+      question: question.value.trim(),
+      target_path: selectedDoc.value.path,
+      anchor_quote: selectedText.value,
+      before: selectedBefore.value,
+      after: selectedAfter.value,
+      parent_qa_id: parentQaId.value ?? null,
+      intensity: intensity.value,
+    });
+    question.value = "";
+    asking.value = false;
+    selectedText.value = "";
+    await loadContent();
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    submitting.value = false;
+  }
+}
+const headingPrefix = computed(
+  () =>
+    `reader-${encodeURIComponent(classId.value)}-${props.activeKey ? "document" : "overview"}-${encodeURIComponent(selectedDoc.value?.key ?? "")}`,
+);
+const baseUrl = computed(() => {
+  const doc = selectedDoc.value;
+  if (!doc?.phase || doc.source_kind === "draft") return undefined;
+  return `/api/files/${encodeURIComponent(classId.value)}/${encodeURIComponent(doc.phase)}/${doc.path.split("/").map(encodeURIComponent).join("/")}`;
+});
+function publishToc(): void {
+  if (!isActive.value) return;
+  readerNavigation.pageId = appStore.state.activePageId;
+  readerNavigation.title = selectedDoc.value?.title ?? "笔记";
+  readerNavigation.items = currentToc.value;
+}
+function updateToc(items: TocEntry[]): void {
+  currentToc.value = items;
+  publishToc();
+}
+watch(() => appStore.state.activePageId, publishToc);
+async function refresh(): Promise<void> {
+  const previous = selectedPath.value;
+  if (asking.value) return;
+  await loadDocuments();
+  if (previous === selectedPath.value) await loadContent();
+}
+const { schedule } = useViewUpdates(
+  refresh,
+  (event) =>
+    (event.type === "reader.updated" || event.type === "scheduler.updated") &&
+    (!event.payload.class_id || event.payload.class_id === classId.value),
+);
+watch(classId, schedule, { immediate: true });
+watch(
+  () => props.activeKey,
+  (key) => {
+    selectedPath.value = key ?? "";
+  },
+  { immediate: true },
+);
+watch([selectedPath, classId], () => {
+  selectedText.value = "";
+  asking.value = false;
+  syncNavigation();
+  schedule();
+});
+watch(asking, async (open) => {
+  if (open) return;
+  const target = editorTarget.value;
+  editorTarget.value = null;
+  await nextTick();
+  target?.remove();
+  schedule();
+});
+onMounted(() => {
+  window.addEventListener("reader:ask", openAsk);
+  document.addEventListener("selectionchange", captureSelection);
+});
+onUnmounted(() => {
+  window.removeEventListener("reader:ask", openAsk);
+  document.removeEventListener("selectionchange", captureSelection);
+  editorTarget.value?.remove();
+  if (readerNavigation.pageId === appStore.state.activePageId) readerNavigation.items = [];
+});
+</script>
+
+<template>
+  <main class="reader-page">
+    <header>
+      <AppSelect
+        :model-value="selectedGroup?.key ?? ''"
+        @update:model-value="selectGroup"
+        class="document-select"
+        :options="documentGroups.map((group) => ({ value: group.key, label: group.title }))"
+        :disabled="!documentGroups.length"
+        aria-label="选择笔记"
+      />
+      <AppSelect
+        v-model="selectedPath"
+        :options="
+          (selectedGroup?.documents ?? []).map((doc) => ({
+            value: doc.key,
+            label: categoryTitle(doc),
+          }))
+        "
+        :disabled="!selectedGroup"
+        aria-label="选择笔记类别"
+      />
+    </header>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="loading && !markdown">正在加载…</p>
+    <template v-if="selectedDoc">
+      <section ref="documentRoot" class="document">
+        <MarkdownView
+          :source="markdown"
+          :base-url="baseUrl"
+          :heading-prefix="headingPrefix"
+          @toc="updateToc"
+          :anchors="qaItems.filter((item) => !item.parent_qa_id)"
+        >
+          <template #anchor="{ id }">
+            <QaThread
+              :items="qaItems"
+              :path="selectedDoc.path"
+              :class-id="classId"
+              :item-id="id"
+              @refresh="refresh"
+            />
+          </template>
+        </MarkdownView>
+        <div
+          v-if="selectedText && actions.length && !content.readonly && !asking"
+          class="selection-popover"
+          role="toolbar"
+        >
+          <button
+            v-for="action in actions"
+            :key="action.id"
+            type="button"
+            @click="runAction(action)"
+            @mousedown.prevent
+          >
+            {{ action.title }}
+          </button>
+        </div>
+      </section>
+      <Teleport v-if="asking && editorTarget" :to="editorTarget">
+        <form class="ask-editor" @submit.prevent="submitAsk">
+          <blockquote>{{ selectedText }}</blockquote>
+          <label>问题<textarea v-model="question" required /></label>
+          <div class="ask-actions">
+            <AppButton
+              variant="primary"
+              type="submit"
+              :busy="submitting"
+              :disabled="!question.trim()"
+            >
+              提交问题
+            </AppButton>
+            <AppButton :disabled="submitting" @click="asking = false">取消</AppButton>
+          </div>
+        </form>
+      </Teleport>
+    </template>
+    <p v-else>暂无可读文档．请选择课次并生成笔记．</p>
+  </main>
+</template>
+
+<style scoped>
+.reader-page {
+  min-width: 0;
+  padding: 1rem;
+}
+header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+.document-select {
+  max-width: 60%;
+}
+button {
+  cursor: pointer;
+}
+.document {
+  position: relative;
+}
+.selection-popover {
+  position: sticky;
+  bottom: 0.5rem;
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+  background: var(--surface);
+  box-shadow: 0 2px 12px #0002;
+}
+.reader-page {
+  max-width: 58rem;
+  margin-inline: auto;
+  color: var(--fg);
+}
+.ask-editor {
+  display: grid;
+  gap: 0.75rem;
+  margin-block: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+}
+.ask-editor label {
+  display: grid;
+  gap: 0.4rem;
+}
+.ask-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+textarea {
+  min-height: 5rem;
+  width: 100%;
+}
+[role="alert"] {
+  color: var(--error);
+}
+</style>

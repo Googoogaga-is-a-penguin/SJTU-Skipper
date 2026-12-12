@@ -1,0 +1,12 @@
+[
+  {
+    "topic": "Integration by parts (分部积分)",
+    "level": "proficient",
+    "evidence": "学生能够熟练运用分部积分计算三角积分而无需展开每一步初等原函数求导．"
+  },
+  {
+    "topic": "Weierstrass M-test (魏尔斯特拉斯优级数判别法)",
+    "level": "unfamiliar",
+    "evidence": "学生此前未接触函数项级数一致收敛的优级数控制判别思想．"
+  }
+]

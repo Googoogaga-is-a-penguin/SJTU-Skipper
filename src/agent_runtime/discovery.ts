@@ -19,9 +19,6 @@ export interface DiscoveredModel {
   reasoning: boolean;
 }
 
-const DEFAULT_CONTEXT_WINDOW = 128_000;
-const DEFAULT_MAX_TOKENS = 8_192;
-
 type Row = Record<string, unknown>;
 
 function obj(value: unknown): Row | undefined {
@@ -82,10 +79,9 @@ export function normalizeModels(body: unknown): DiscoveredModel[] {
           row.context_window,
           row.context_length,
           row.max_context_length,
-        ) ?? DEFAULT_CONTEXT_WINDOW,
+        ) ?? 128_000,
       maxTokens:
-        num(obj(row.limit)?.output, row.max_completion_tokens, row.max_output_tokens) ??
-        DEFAULT_MAX_TOKENS,
+        num(obj(row.limit)?.output, row.max_completion_tokens, row.max_output_tokens) ?? 8_192,
       input: supportsImage(input) ? ["text", "image"] : ["text"],
       reasoning: supportsReasoning(row),
     });

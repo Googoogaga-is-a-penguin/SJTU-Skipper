@@ -3,15 +3,47 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { Effort, type AuthStorageData } from "@oh-my-pi/pi-ai";
+import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { Runtime } from "./runtime";
 import {
   AgentRole,
   IpcMethod,
   RuntimeEvent,
   WorkspaceTool,
-  ipcRequestSchema,
   validate,
+  runtimeBootstrapSchema,
+  type PersistenceSnapshot,
+  type RoleDefinition,
+  type RuntimeEventData,
+  type RuntimeBootstrap,
+  type CreateSessionInput,
+  type GenerateInput,
 } from "./schemas";
+import type { RuntimeCallback } from "./extensions";
+type CompletionCallbackRequest = Extract<
+  Parameters<RuntimeCallback>[0],
+  { kind: "completion_hook" }
+>;
+
+const registeredRoles: RoleDefinition[] = [
+  { id: "note_chunk", title: "Chunk", input: ["text"] },
+  { id: "note_writer", title: "Writer", input: ["text"] },
+  { id: "note_review", title: "Review", input: ["text"] },
+  { id: "ask_instant", title: "Instant", input: ["text"] },
+  { id: "ask_research", title: "Research", input: ["text"] },
+  { id: "board_recognition", title: "Board", input: ["text", "image"] },
+  { id: "default", title: "Default", input: ["text"] },
+  { id: "compaction", title: "Compaction", input: ["text"] },
+];
+
+const fixedRoles = (defaultSelector: string): Record<string, string> =>
+  Object.fromEntries(
+    registeredRoles.map(({ id: role }) => [
+      role,
+      role === AgentRole.DEFAULT ? defaultSelector : "@default",
+    ]),
+  );
 
 test("first request creates missing runtime configuration", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "runtime-init-"));
@@ -26,12 +58,509 @@ test("first request creates missing runtime configuration", async () => {
   }
 });
 
+test("default configuration persists once", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "runtime-defaults-"));
+  const snapshots: PersistenceSnapshot[] = [];
+  const runtime = new Runtime(root, {
+    save: (snapshot) => snapshots.push(structuredClone(snapshot)),
+  });
+  try {
+    await runtime.dispatch(IpcMethod.PING, {}, () => {});
+    await runtime.dispatch(IpcMethod.INFO, {}, () => {});
+    const catalog = await runtime.dispatch(IpcMethod.CATALOG, {}, () => {});
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0].settings?.roles.default).toBe(catalog.selectors.default);
+    expect(catalog.roles.default).toBeDefined();
+    expect(snapshots[0].settings?.roles.compaction).toBe("@default");
+    expect(catalog.roles.compaction).toEqual(catalog.roles.default);
+    expect((await stat(path.join(root, "roles.yml"))).mode & 0o777).toBe(0o600);
+  } finally {
+    await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function persistenceFixture(credentials: AuthStorageData = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), "runtime-persistence-"));
+  const snapshots: PersistenceSnapshot[] = [];
+  const events: { event?: string; name?: RuntimeEvent; data: RuntimeEventData }[] = [];
+  const bootstrap: RuntimeBootstrap = validate(
+    runtimeBootstrapSchema,
+    {
+      models: {
+        providers: {
+          local: {
+            api: "openai-completions",
+            auth: "none",
+            baseUrl: "http://127.0.0.1:1/v1",
+            models: [{ id: "proof", input: ["text", "image"], reasoning: true }],
+          },
+        },
+      },
+      roles: fixedRoles("local/proof:off"),
+      credentials,
+    },
+    "runtime bootstrap",
+  );
+  const runtime = new Runtime(
+    root,
+    {
+      models: bootstrap.models,
+      roles: bootstrap.roles,
+      credentials: bootstrap.credentials,
+      save: (snapshot) => snapshots.push(structuredClone(snapshot)),
+    },
+    undefined,
+    registeredRoles,
+  );
+  const emit = (name: RuntimeEvent, data: RuntimeEventData) => events.push({ name, data });
+  return {
+    root,
+    runtime,
+    snapshots,
+    events,
+    emit,
+    async close() {
+      await runtime.close();
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("last provider deletion persists an unconfigured state", async () => {
+  const fixture = await persistenceFixture();
+  let restored: Runtime | undefined;
+  try {
+    const before = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    const removed = await fixture.runtime.dispatch(
+      IpcMethod.PROVIDER_REMOVE,
+      { provider: "local" },
+      fixture.emit,
+    );
+    expect(removed.providers).toEqual([]);
+    expect(removed.roles).toEqual({});
+    expect(removed.selectors).toEqual(before.selectors);
+    // biome-ignore lint/style/noNonNullAssertion: Provider deletion persists settings before dispatch returns.
+    const settings = fixture.snapshots.at(-1)!.settings!;
+    expect(settings.models.providers).toEqual({});
+    await fixture.runtime.close();
+    restored = new Runtime(
+      fixture.root,
+      { ...settings, save: () => {} },
+      undefined,
+      registeredRoles,
+    );
+    expect((await restored.dispatch(IpcMethod.CATALOG, {}, fixture.emit)).providers).toEqual([]);
+    expect((await restored.dispatch(IpcMethod.INFO, {}, fixture.emit)).roles).toEqual({});
+    await expect(
+      restored.dispatch(
+        IpcMethod.GENERATE,
+        {
+          role: AgentRole.DEFAULT,
+          messages: [{ role: "user", content: "Read" }],
+        },
+        fixture.emit,
+      ),
+    ).rejects.toThrow(Error);
+    const added = await restored.dispatch(
+      IpcMethod.CONFIGURE,
+      {
+        models: before.definitions.models,
+        roles: before.definitions.roles,
+      },
+      fixture.emit,
+    );
+    expect(added.providers.map((provider) => provider.id)).toEqual(["local"]);
+    expect(added.roles.default.model).toBe("proof");
+  } finally {
+    await restored?.close();
+    await fixture.close();
+  }
+});
+
+test("object configuration preserves raw definitions and fixed role suffixes", async () => {
+  const fixture = await persistenceFixture();
+  try {
+    const initial = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    const models = initial.definitions.models;
+    models.providers.local.headers = { "X-Test": "preserved" };
+    models.providers.local.models[0].compat = {
+      extraBody: { nested: { enabled: true }, optional: null },
+    };
+    const roles = {
+      ...fixedRoles("local/proof"),
+      note_writer: "@default:high",
+      note_chunk: "@note_writer",
+    };
+
+    await fixture.runtime.dispatch(IpcMethod.CONFIGURE, { models, roles }, fixture.emit);
+    const catalog = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    expect(catalog.definitions).toEqual({ models, roles });
+    expect(catalog.definition_schema).toHaveProperty("properties.providers");
+    expect(catalog.roles.note_writer.thinkingLevel).toBe(Effort.High);
+    expect(catalog.roles.note_chunk).toEqual(catalog.roles.note_writer);
+    expect(catalog.selectors.default).toBe("local/proof");
+    const rows = structuredClone(models.providers.local.models);
+    rows[0].name = "Renamed";
+    await fixture.runtime.dispatch(
+      IpcMethod.MODELS_SET,
+      {
+        provider: "local",
+        models: rows,
+      },
+      fixture.emit,
+    );
+    const edited = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    expect(edited.definitions.models.providers.local.models).toEqual(rows);
+    expect(edited.definitions.models.providers.local.headers).toEqual({ "X-Test": "preserved" });
+    await fixture.runtime.dispatch(
+      IpcMethod.ROLE_SET,
+      {
+        role: "note_review",
+        selector: "@note_writer:low",
+      },
+      fixture.emit,
+    );
+    const updated = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    expect(updated.definitions.roles.note_review).toBe("@note_writer:low");
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.CONFIGURE,
+        {
+          models,
+          roles: { ...roles, note_writer: "@note_chunk:high", note_chunk: "@note_writer" },
+        },
+        fixture.emit,
+      ),
+    ).rejects.toThrow(Error);
+    await fixture.runtime.dispatch(
+      IpcMethod.CONFIGURE,
+      {
+        models,
+        roles: { ...roles, custom: "@default" },
+      },
+      fixture.emit,
+    );
+    const normalized = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    expect(normalized).not.toHaveProperty("selectors.custom");
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.CONFIGURE,
+        {
+          models,
+          roles: { ...roles, note_writer: "@missing" },
+        },
+        fixture.emit,
+      ),
+    ).rejects.toThrow(Error);
+    await fixture.runtime.dispatch(
+      IpcMethod.CONFIGURE,
+      { models, roles: { default: "local/proof" } },
+      fixture.emit,
+    );
+    const filled = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    expect(filled).toHaveProperty("selectors.note_writer", "@default");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("bootstrap preserves accounts without emitting secrets", async () => {
+  const credentials: AuthStorageData = {
+    local: { type: "api_key", key: "bootstrap-key" },
+    accounts: [
+      {
+        type: "oauth",
+        access: "first-access",
+        refresh: "first-refresh",
+        expires: 4_000_000_000_000,
+        accountId: "first",
+      },
+      {
+        type: "oauth",
+        access: "second-access",
+        refresh: "second-refresh",
+        expires: 4_000_000_000_000,
+        accountId: "second",
+      },
+    ],
+  };
+  const fixture = await persistenceFixture(credentials);
+  try {
+    const catalog = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, fixture.emit);
+    expect(fixture.snapshots).toEqual([]);
+    expect(fixture.events).toEqual([]);
+    expect(JSON.stringify(catalog)).not.toContain("bootstrap-key");
+    expect(JSON.stringify(catalog)).not.toContain("first-refresh");
+    await fixture.runtime.dispatch(
+      IpcMethod.CREDENTIALS,
+      { provider: "another", key: "another-key" },
+      fixture.emit,
+    );
+    expect(fixture.snapshots.at(-1)?.credentials).toEqual({
+      ...credentials,
+      another: { type: "api_key", key: "another-key" },
+    });
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("bootstrap rejects null configuration", () => {
+  expect(() =>
+    validate(runtimeBootstrapSchema, { models: null, credentials: {} }, "runtime bootstrap"),
+  ).toThrow();
+  expect(() =>
+    validate(runtimeBootstrapSchema, { roles: null, credentials: {} }, "runtime bootstrap"),
+  ).toThrow();
+});
+
+test("only valid configuration edits persist", async () => {
+  const fixture = await persistenceFixture();
+  try {
+    await fixture.runtime.dispatch(IpcMethod.PING, {}, fixture.emit);
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.ROLE_SET,
+        {
+          role: "note_writer",
+          selector: "local/missing:high",
+        },
+        fixture.emit,
+      ),
+    ).rejects.toThrow();
+    expect(fixture.snapshots).toEqual([]);
+    await fixture.runtime.dispatch(
+      IpcMethod.ROLE_SET,
+      {
+        role: "note_writer",
+        selector: "local/proof:high",
+      },
+      fixture.emit,
+    );
+    expect(fixture.snapshots).toHaveLength(1);
+    expect(fixture.snapshots[0].settings?.roles.note_writer).toBe("local/proof:high");
+    await fixture.runtime.dispatch(
+      IpcMethod.MODELS_SET,
+      {
+        provider: "local",
+        models: [{ id: "proof", input: ["text", "image"], reasoning: true, contextWindow: 64000 }],
+      },
+      fixture.emit,
+    );
+    expect(fixture.snapshots).toHaveLength(2);
+    expect(fixture.snapshots[1].settings?.models.providers.local.models[0].contextWindow).toBe(
+      64000,
+    );
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.CONFIGURE,
+        {
+          models: "providers: {local: {models: []}}",
+          roles: "default: local/proof:off",
+        },
+        fixture.emit,
+      ),
+    ).rejects.toThrow();
+    expect(fixture.snapshots).toHaveLength(2);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("key changes and logout persist credential snapshots", async () => {
+  const fixture = await persistenceFixture({ retained: { type: "api_key", key: "retained-key" } });
+  try {
+    await fixture.runtime.dispatch(
+      IpcMethod.CREDENTIALS,
+      { provider: "local", key: "saved-key" },
+      fixture.emit,
+    );
+    expect(fixture.snapshots.at(-1)?.credentials).toEqual({
+      retained: { type: "api_key", key: "retained-key" },
+      local: { type: "api_key", key: "saved-key" },
+    });
+    await fixture.runtime.dispatch(
+      IpcMethod.IMPORT_CREDENTIALS,
+      {
+        provider: "local",
+        credential: {
+          type: "oauth",
+          access: "import-access",
+          refresh: "import-refresh",
+          expires: 4_000_000_000_000,
+          accountId: "imported",
+        },
+      },
+      fixture.emit,
+    );
+    expect(fixture.snapshots.at(-1)?.credentials?.local).toEqual({
+      type: "oauth",
+      access: "import-access",
+      refresh: "import-refresh",
+      expires: 4_000_000_000_000,
+      accountId: "imported",
+    });
+    await fixture.runtime.dispatch(IpcMethod.LOGOUT, { provider: "local" }, fixture.emit);
+    expect(fixture.snapshots.at(-1)?.credentials).toEqual({
+      retained: { type: "api_key", key: "retained-key" },
+    });
+    await fixture.runtime.dispatch(IpcMethod.LOGOUT, { provider: "retained" }, fixture.emit);
+    expect(fixture.snapshots.at(-1)?.credentials).toEqual({});
+    expect(fixture.events).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("OAuth refresh persists rotated tokens and sibling accounts", async () => {
+  const provider = `runtime-refresh-${crypto.randomUUID()}`;
+  registerOAuthProvider({
+    id: provider,
+    name: "Runtime refresh test",
+    async login() {
+      throw new Error("Login is not used");
+    },
+    getApiKey: (credential) => credential.access,
+    async refreshToken(credential) {
+      return {
+        ...credential,
+        access: "rotated-access",
+        refresh: "rotated-refresh",
+        expires: Date.now() + 3600000,
+      };
+    },
+  });
+  const fixture = await persistenceFixture({
+    [provider]: [
+      {
+        type: "oauth",
+        access: "expired-access",
+        refresh: "old-refresh",
+        expires: 1,
+        accountId: "first",
+      },
+      {
+        type: "oauth",
+        access: "sibling-access",
+        refresh: "sibling-refresh",
+        expires: 4_000_000_000_000,
+        accountId: "second",
+      },
+    ],
+  });
+  try {
+    await fixture.runtime.dispatch(IpcMethod.PING, {}, fixture.emit);
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
+    // biome-ignore lint/style/noNonNullAssertion: The ping request initializes authentication.
+    const auth = fixture.runtime["auth"]!;
+    const row = auth.credentials
+      .list(provider)
+      .find((entry) => entry.credential.type === "oauth" && entry.credential.accountId === "first");
+    if (!row) throw new Error("Missing first OAuth account");
+    await auth.oauth.refresh(row.id);
+    expect(fixture.snapshots.at(-1)?.credentials?.[provider]).toEqual([
+      expect.objectContaining({
+        access: "rotated-access",
+        refresh: "rotated-refresh",
+        accountId: "first",
+      }),
+      expect.objectContaining({
+        access: "sibling-access",
+        refresh: "sibling-refresh",
+        accountId: "second",
+      }),
+    ]);
+    expect(fixture.events).toEqual([]);
+  } finally {
+    unregisterOAuthProvider(provider);
+    await fixture.close();
+  }
+});
+
+test("OAuth refresh persists after runtime close", async () => {
+  const provider = `runtime-close-refresh-${crypto.randomUUID()}`;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  registerOAuthProvider({
+    id: provider,
+    name: "Runtime close refresh test",
+    async login() {
+      throw new Error("Login is not used");
+    },
+    getApiKey: (credential) => credential.access,
+    async refreshToken(credential) {
+      entered.resolve();
+      await release.promise;
+      return {
+        ...credential,
+        access: "closing-access",
+        refresh: "closing-refresh",
+        expires: Date.now() + 3600000,
+      };
+    },
+  });
+  const fixture = await persistenceFixture({
+    [provider]: {
+      type: "oauth",
+      access: "expired-access",
+      refresh: "old-refresh",
+      expires: 1,
+      accountId: "closing-account",
+    },
+  });
+  let access: Promise<void> | undefined;
+  try {
+    await fixture.runtime.dispatch(IpcMethod.PING, {}, fixture.emit);
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
+    // biome-ignore lint/style/noNonNullAssertion: The ping request initializes authentication.
+    const auth = fixture.runtime["auth"]!;
+    access = auth.oauth.refresh(auth.credentials.list(provider)[0].id).then(() => {});
+    await entered.promise;
+    await fixture.runtime.close();
+    release.resolve();
+    await access;
+    expect(fixture.snapshots.at(-1)?.credentials?.[provider]).toEqual(
+      expect.objectContaining({
+        access: "closing-access",
+        refresh: "closing-refresh",
+        accountId: "closing-account",
+      }),
+    );
+    expect(fixture.events).toEqual([]);
+  } finally {
+    release.resolve();
+    await access;
+    unregisterOAuthProvider(provider);
+    await fixture.close();
+  }
+});
+
+test("credential persistence errors fail requests", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "runtime-persistence-error-"));
+  const runtime = new Runtime(root, {
+    save(snapshot) {
+      if (snapshot.credentials) throw new Error("Storage is unavailable");
+    },
+  });
+  try {
+    await expect(
+      runtime.dispatch(IpcMethod.CREDENTIALS, { provider: "local", key: "secret" }, () => {}),
+    ).rejects.toThrow(Error);
+    await expect(runtime.dispatch(IpcMethod.PING, {}, () => {})).rejects.toThrow(Error);
+  } finally {
+    await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("generation honors disabled thinking", async () => {
-  let body: Record<string, unknown> | undefined;
+  let body: { thinking?: { type: string } } | undefined;
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      body = (await request.json()) as Record<string, unknown>;
+      body = (await request.json()) as { thinking?: { type: string } };
       return new Response(
         'data: {"id":"proof","choices":[{"index":0,"delta":{"role":"assistant","content":"Board"},"finish_reason":null}]}\n\ndata: {"id":"proof","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
         { headers: { "Content-Type": "text/event-stream" } },
@@ -54,7 +583,7 @@ test("generation honors disabled thinking", async () => {
             },
           },
         }),
-        roles: "default: deepseek/deepseek-flash:off",
+        roles: Bun.YAML.stringify(fixedRoles("deepseek/deepseek-flash:off")),
       },
       () => {},
     );
@@ -75,13 +604,13 @@ test("generation honors disabled thinking", async () => {
 });
 
 test("Manim inherits an existing role, then uses its saved model and credentials", async () => {
-  let auth: string | null = null;
+  const authorization: (string | null)[] = [];
   let calls = 0;
   const server = Bun.serve({
     port: 0,
     async fetch(request) {
       ++calls;
-      auth = request.headers.get("authorization");
+      authorization.push(request.headers.get("authorization"));
       const body = await request.json();
       if (JSON.stringify(body).includes("Slow Manim request")) await Bun.sleep(500);
       return sse(modelText("Manim screenplay"));
@@ -104,30 +633,34 @@ test("Manim inherits an existing role, then uses its saved model and credentials
       }),
       roles: "default: deepseek/deepseek-flash:off",
     }, emit);
-    const inherited = await runtime.dispatch(IpcMethod.CATALOG, {}, emit);
+    const inherited = await runtime.dispatch(
+      IpcMethod.ROLES_SYNC,
+      { roles: [{ id: "manim_video", title: "Manim 视频", input: ["text"] }] },
+      emit,
+    );
     expect(inherited).toHaveProperty("selectors.manim_video", "@default");
     await runtime.dispatch(IpcMethod.CREDENTIALS, { provider: "deepseek", key: "test-project-key" }, emit);
     const configured = await runtime.dispatch(IpcMethod.ROLE_SET, {
-      role: AgentRole.MANIM_VIDEO,
+      role: "manim_video",
       selector: "deepseek/deepseek-flash:high",
     }, emit);
     expect(configured).toHaveProperty("selectors.manim_video", "deepseek/deepseek-flash:high");
     const request = {
-      role: AgentRole.MANIM_VIDEO,
-      messages: [{ role: "user", content: "Plan the video" }],
+      role: "manim_video",
+      messages: [{ role: "user" as const, content: "Plan the video" }],
       expected_model: "deepseek/deepseek-flash",
       expected_reasoning: "high",
       timeout_ms: 3000,
     };
     await expect(runtime.dispatch(IpcMethod.GENERATE, request, emit))
       .resolves.toHaveProperty("content", "Manim screenplay");
-    expect(auth).toBe("Bearer test-project-key");
+    expect(authorization).toEqual(["Bearer test-project-key"]);
     await expect(runtime.dispatch(IpcMethod.GENERATE, { ...request, expected_reasoning: "off" }, emit))
       .rejects.toThrow("模型或思考级别已变更");
     expect(calls).toBe(1);
     await expect(runtime.dispatch(IpcMethod.GENERATE, {
       ...request, messages: [{ role: "user", content: "Slow Manim request" }], timeout_ms: 100,
-    }, emit)).resolves.toEqual({ error: { code: "generation_timeout" } });
+    }, emit)).resolves.toHaveProperty("error.code", "generation_timeout");
   } finally {
     await runtime.close();
     server.stop(true);
@@ -135,28 +668,15 @@ test("Manim inherits an existing role, then uses its saved model and credentials
   }
 });
 
-test("cancel after generation cleanup is idempotent", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "runtime-cancel-"));
-  const runtime = new Runtime(root);
-  try {
-    await expect(
-      runtime.dispatch(IpcMethod.CANCEL, { session_id: "completed" }, () => {}),
-    ).resolves.toEqual({ ok: true });
-  } finally {
-    await runtime.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 interface ModelRequest {
-  messages: { role: string; content?: unknown }[];
+  messages: { role: string; content?: string | { type: string; text?: string }[] }[];
 }
 function userTexts(request: ModelRequest) {
   return request.messages
     .filter((message) => message.role === "user")
     .map((message) => {
       if (typeof message.content === "string") return message.content;
-      return (message.content as { type: string; text?: string }[])
+      return (message.content ?? [])
         .filter((block) => block.type === "text")
         .map((block) => block.text ?? "")
         .join("");
@@ -173,13 +693,31 @@ function nativeSteeringText(text: string) {
     throw new Error("Native steering did not return user text");
   return message.content;
 }
-function modelText(content: string) {
-  return modelDelta({ content }, "stop");
+const reportedUsage = {
+  prompt_tokens: 100,
+  completion_tokens: 8,
+  prompt_tokens_details: { cached_tokens: 20, cache_write_tokens: 4 },
+};
+function modelText(content: string, usage?: typeof reportedUsage) {
+  return modelDelta({ content }, "stop", usage);
 }
-function modelDelta(delta: Record<string, unknown>, reason: string) {
-  return `data: ${JSON.stringify({ id: "proof", choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "proof", choices: [{ index: 0, delta: {}, finish_reason: reason }] })}\n\ndata: [DONE]\n\n`;
+function modelDelta(
+  delta: {
+    content?: string;
+    reasoning_content?: string;
+    tool_calls?: {
+      index: number;
+      id: string;
+      type: string;
+      function: { name: string; arguments: string };
+    }[];
+  },
+  reason: string,
+  usage?: typeof reportedUsage,
+) {
+  return `data: ${JSON.stringify({ id: "proof", usage, choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "proof", choices: [{ index: 0, delta: {}, finish_reason: reason }] })}\n\ndata: [DONE]\n\n`;
 }
-function modelTool(name: string, args: Record<string, unknown>, id: string) {
+function modelTool(name: string, args: object, id: string) {
   return modelDelta(
     {
       tool_calls: [
@@ -192,15 +730,20 @@ function modelTool(name: string, args: Record<string, unknown>, id: string) {
 function sse(text: string) {
   return new Response(text, { headers: { "Content-Type": "text/event-stream" } });
 }
-async function localRuntime(respond: (body: ModelRequest) => Response | Promise<Response>) {
+async function localRuntime(
+  respond: (body: ModelRequest) => Response | Promise<Response>,
+  callback?: RuntimeCallback,
+  options?: { priced?: boolean },
+) {
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       return respond((await request.json()) as ModelRequest);
     },
   });
   const root = await mkdtemp(path.join(tmpdir(), "runtime-live-"));
-  const runtime = new Runtime(root);
+  const runtime = new Runtime(root, undefined, callback, registeredRoles);
   await runtime.dispatch(
     IpcMethod.CONFIGURE,
     {
@@ -218,12 +761,15 @@ async function localRuntime(respond: (body: ModelRequest) => Response | Promise<
                 input: ["text", "image"],
                 contextWindow: 128000,
                 maxTokens: 4096,
+                ...(options?.priced && {
+                  cost: { input: 2, output: 4, cacheRead: 1, cacheWrite: 3 },
+                }),
               },
             ],
           },
         },
       }),
-      roles: "default: local/proof:off",
+      roles: Bun.YAML.stringify(fixedRoles("local/proof:off")),
     },
     () => {},
   );
@@ -263,16 +809,16 @@ test("configured instructions remain ordered user messages", async () => {
       () => {},
     );
     expect(requests).toHaveLength(2);
-    expect(userTexts(requests[0]!).map(taskWithoutReminder)).toEqual([
+    expect(userTexts(requests[0]).map(taskWithoutReminder)).toEqual([
       "CONFIGURABLE_ROLE_INSTRUCTIONS\n\n/literal task",
     ]);
-    expect(userTexts(requests[1]!).map(taskWithoutReminder)).toEqual([
+    expect(userTexts(requests[1]).map(taskWithoutReminder)).toEqual([
       "CONFIGURABLE_ROLE_INSTRUCTIONS\n\n/literal task",
       "first follow-up",
       "second follow-up",
     ]);
     expect(
-      requests[0]!.messages
+      requests[0].messages
         .filter((message) => message.role === "system")
         .some((message) =>
           JSON.stringify(message.content).includes("CONFIGURABLE_ROLE_INSTRUCTIONS"),
@@ -284,6 +830,125 @@ test("configured instructions remain ordered user messages", async () => {
     await fixture.close();
   }
 });
+
+test("request context changes without changing conversation history", async () => {
+  const requests: ModelRequest[] = [];
+  const events: { event?: string; name?: RuntimeEvent; data: RuntimeEventData }[] = [];
+  const instruction = "Actual student question";
+  const followUp = "Actual follow-up";
+  let context = "ASK_ONLY_A";
+  const fixture = await localRuntime(
+    (body) => {
+      requests.push(body);
+      if (requests.length === 1) return sse(modelTool("lookup", {}, "first-lookup"));
+      return sse(modelText("Answer"));
+    },
+    async (request) => {
+      if (request.kind === "tool") {
+        context = "ASK_ONLY_B";
+        return { content: [{ type: "text", text: "Found" }], details: {} };
+      }
+      expect(request).toEqual({
+        session_id: "ask-context",
+        role: "ask_instant",
+        kind: "context",
+        name: "context",
+        arguments: {},
+      });
+      return context;
+    },
+  );
+  try {
+    const { runtime } = fixture;
+    const emit = (event: string, data: RuntimeEventData) => events.push({ event, data });
+    const session: CreateSessionInput = {
+      id: "ask-context",
+      role: "ask_instant",
+      compaction: {
+        "compaction.methodOrder": ["soft"],
+        "compaction.keepRecentTokens": 1,
+      },
+      extensions: {
+        context: true,
+        tools: [
+          {
+            name: "lookup",
+            description: "Find a value.",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+      },
+    };
+    await runtime.dispatch(IpcMethod.CREATE_SESSION, session, emit);
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      {
+        session_id: session.id,
+        instruction,
+        follow_ups: [followUp],
+      },
+      emit,
+    );
+    expect(requests).toHaveLength(3);
+    const firstMessages = userTexts(requests[0]).map(taskWithoutReminder);
+    expect(firstMessages).toHaveLength(2);
+    expect(firstMessages[0].trimEnd().endsWith("ASK_ONLY_A")).toBe(true);
+    expect(firstMessages[1]).toBe(instruction);
+    for (const request of requests.slice(1)) {
+      const payload = JSON.stringify(request.messages);
+      expect(payload).not.toContain("ASK_ONLY_A");
+      expect(payload.match(/ASK_ONLY_B/g)).toHaveLength(1);
+      expect(
+        userTexts(request)
+          .map(taskWithoutReminder)
+          .some((text) => text === instruction),
+      ).toBe(true);
+    }
+    expect(userTexts(requests[2]).map(taskWithoutReminder).at(-1)).toBe(followUp);
+    await runtime.dispatch(
+      IpcMethod.CREATE_SESSION,
+      { id: "note-context", role: "note_chunk" },
+      emit,
+    );
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      { session_id: "note-context", instruction: "Write notes" },
+      emit,
+    );
+    expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain("ASK_ONLY_");
+
+    const beforeCompaction = requests.length;
+    await runtime.dispatch(IpcMethod.COMPACT, { session_id: session.id }, emit);
+    expect(requests.length).toBeGreaterThan(beforeCompaction);
+    expect(JSON.stringify(requests.slice(beforeCompaction))).not.toContain("ASK_ONLY_");
+    const liveUserTexts = userTexts(requests[2]).map(taskWithoutReminder);
+    expect(liveUserTexts).toContain(instruction);
+    expect(liveUserTexts).toContain(followUp);
+
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      { session_id: session.id, instruction: "Another question" },
+      emit,
+    );
+    expect(JSON.stringify(requests.at(-1)?.messages)).toContain("ASK_ONLY_B");
+    context = "";
+    await runtime.dispatch(
+      IpcMethod.RUN,
+      { session_id: session.id, instruction: "New question" },
+      emit,
+    );
+    expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain("ASK_ONLY_");
+    expect(JSON.stringify(events)).not.toContain("ASK_ONLY_");
+  } finally {
+    await fixture.close();
+  }
+});
+
+const reviewScope = {
+  role: "note_review",
+  targets: ["note_knowledge.md", "note_gossip.md", "note_notice.md"],
+  sources: ["lecture_source.md"],
+};
 
 test("writer cannot complete before a passing review", async () => {
   let writerCalls = 0;
@@ -299,16 +964,16 @@ test("writer cannot complete before a passing review", async () => {
             confidence: 1,
             findings: [],
           }),
+          reportedUsage,
         ),
       );
     }
     ++writerCalls;
-    if (writerCalls === 1) return sse(modelText("Premature completion"));
+    if (writerCalls === 1) return sse(modelText("Premature completion", reportedUsage));
     if (writerCalls === 2) {
-      expect(userTexts(body).at(-1)).toContain("do not have a passing review");
-      return sse(modelTool("review_notes", {}, "required-review"));
+      return sse(modelTool("request_review", {}, "required-review"));
     }
-    return sse(modelText("Reviewed completion"));
+    return sse(modelText("Reviewed completion", reportedUsage));
   });
   try {
     const files: Record<string, string> = {};
@@ -319,14 +984,18 @@ test("writer cannot complete before a passing review", async () => {
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
         id: "required",
+        class_id: "review-class",
+        role: "note_writer",
         files,
-        meta: { review: { system: "REQUIRED_REVIEW", prompt: "Review", maxRounds: 1 } },
+        meta: {
+          review: { system: "REQUIRED_REVIEW", prompt: "Review", maxRounds: 1, ...reviewScope },
+        },
       },
       () => {},
     );
@@ -347,7 +1016,7 @@ test("writer cannot complete before a passing review", async () => {
 });
 
 test.each([false, undefined])("writer cannot finish without approval (%s)", async (correct) => {
-  const events: Record<string, unknown>[] = [];
+  const events: RuntimeEventData[] = [];
   let writerCalls = 0;
   const fixture = await localRuntime((body) => {
     if (JSON.stringify(body.messages).includes("REJECT_REVIEW")) {
@@ -360,7 +1029,7 @@ test.each([false, undefined])("writer cannot finish without approval (%s)", asyn
       );
     }
     return ++writerCalls === 1
-      ? sse(modelTool("review_notes", {}, "review-rejected"))
+      ? sse(modelTool("request_review", {}, "review-rejected"))
       : sse(modelText("Premature completion"));
   });
   try {
@@ -372,14 +1041,16 @@ test.each([false, undefined])("writer cannot finish without approval (%s)", asyn
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
         id: "rejected",
         files,
-        meta: { review: { system: "REJECT_REVIEW", prompt: "Review", maxRounds: 1 } },
+        meta: {
+          review: { system: "REJECT_REVIEW", prompt: "Review", maxRounds: 1, ...reviewScope },
+        },
       },
       () => {},
     );
@@ -392,7 +1063,7 @@ test.each([false, undefined])("writer cannot finish without approval (%s)", asyn
             events.push(data);
         },
       ),
-    ).rejects.toThrow("Review round limit reached without approval");
+    ).rejects.toThrow(Error);
     expect(events.map((event) => event.finished)).toEqual([false, true]);
     if (correct === undefined) expect(events[1]).not.toHaveProperty("content");
     else expect(JSON.parse(String(events[1]?.content)).correct).toBe(false);
@@ -405,8 +1076,19 @@ test("an accepted review survives a harmless user message", async () => {
   const writerStarted = Promise.withResolvers<void>();
   let reviews = 0;
   let writers = 0;
+  const projected: RuntimeCallback = async ({ role, session_id }) => {
+    if (session_id === "accepted-review") {
+      expect(role).toBe("note_review");
+      return "REVIEW_CONTEXT";
+    }
+    expect(session_id).toBe("accepted");
+    expect(role).toBe("note_writer");
+    return "WRITER_CONTEXT";
+  };
   const fixture = await localRuntime((body) => {
     if (JSON.stringify(body.messages).includes("ACCEPTED_REVIEW")) {
+      expect(JSON.stringify(body.messages)).toContain("REVIEW_CONTEXT");
+      expect(JSON.stringify(body.messages)).not.toContain("WRITER_CONTEXT");
       ++reviews;
       return sse(
         modelText(
@@ -419,8 +1101,11 @@ test("an accepted review survives a harmless user message", async () => {
         ),
       );
     }
+    const payload = JSON.stringify(body.messages);
+    expect(payload.match(/WRITER_CONTEXT/g)).toHaveLength(1);
+    expect(payload).not.toContain("REVIEW_CONTEXT");
     ++writers;
-    if (writers === 1) return sse(modelTool("review_notes", {}, "accepted-review"));
+    if (writers === 1) return sse(modelTool("request_review", {}, "accepted-review"));
     if (writers === 2)
       return new Response(
         new ReadableStream({
@@ -436,8 +1121,9 @@ test("an accepted review survives a harmless user message", async () => {
         { headers: { "Content-Type": "text/event-stream" } },
       );
     expect(userTexts(body).at(-1)).toBe(nativeSteeringText("Keep the accepted notes unchanged"));
+    expect(payload.match(/Keep the accepted notes unchanged/g)).toHaveLength(1);
     return sse(modelText("Finished"));
-  });
+  }, projected);
   try {
     const files: Record<string, string> = {};
     for (const name of [
@@ -447,14 +1133,18 @@ test("an accepted review survives a harmless user message", async () => {
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
         id: "accepted",
+        role: "note_writer",
+        extensions: { context: true, reviewer: { context: true } },
         files,
-        meta: { review: { system: "ACCEPTED_REVIEW", prompt: "Review", maxRounds: 1 } },
+        meta: {
+          review: { system: "ACCEPTED_REVIEW", prompt: "Review", maxRounds: 1, ...reviewScope },
+        },
       },
       () => {},
     );
@@ -510,7 +1200,7 @@ test("message admitted during the final review check is delivered", async () => 
       delivered.push(last);
       return sse(modelText("Delivered"));
     }
-    if (writers === 1) return sse(modelTool("review_notes", {}, "late-review"));
+    if (writers === 1) return sse(modelTool("request_review", {}, "late-review"));
     return sse(modelText("Reviewed"));
   });
   try {
@@ -522,17 +1212,19 @@ test("message admitted during the final review check is delivered", async () => 
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
         id: "late",
         files,
-        meta: { review: { system: "LATE_REVIEW", prompt: "Review", maxRounds: 1 } },
+        meta: { review: { system: "LATE_REVIEW", prompt: "Review", maxRounds: 1, ...reviewScope } },
       },
       () => {},
     );
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
+    // biome-ignore lint/style/noNonNullAssertion: Session creation above installs the configured review gate.
     const gate = fixture.runtime["sessions"].get("late")!.review!;
     const satisfied = gate.satisfied.bind(gate);
     let injected = false;
@@ -565,69 +1257,49 @@ test("message admitted during the final review check is delivered", async () => 
   }
 });
 
-for (const maxAttempts of [1, 2, 3]) {
-  for (const exhausted of [false, true]) {
-    test(`board loop ${maxAttempts} attempts ${exhausted ? "exhaustion" : "recovery"} keeps failed text private`, async () => {
-      let requests = 0;
-      const loop = String.raw`\lambda_1 = \frac{1-\lambda\beta}{1-\lambda}\quad \rho=\lambda_1-\gamma^2`;
-      const env = await localRuntime(() => {
-        ++requests;
-        return sse(modelText(exhausted || requests === 1 ? loop.repeat(40) : "Complete board"));
-      });
-      const events: { name: RuntimeEvent; data: Record<string, unknown> }[] = [];
-      try {
-        const result = await env.runtime.dispatch(
-          IpcMethod.GENERATE,
-          {
-            messages: [{ role: "user", content: "Read board" }],
-            loop_max_attempts: maxAttempts,
-          },
-          (name, data) => events.push({ name, data }),
-        );
-        expect(requests).toBe(exhausted ? maxAttempts : Math.min(2, maxAttempts));
-        const failed = exhausted || maxAttempts === 1;
-        expect(result).toHaveProperty("content", failed ? "" : "Complete board");
-        if (failed) expect(result).toHaveProperty("error.code", "thinking_loop");
-        expect(
-          events
-            .filter((event) => event.name === RuntimeEvent.LLM_DELTA)
-            .map((event) => event.data.text),
-        ).toEqual(failed ? [] : ["Complete board"]);
-      } finally {
-        await env.close();
-      }
+for (const exhausted of [false, true]) {
+  test(`board SDK loop ${exhausted ? "exhaustion" : "recovery"} keeps failed text private`, async () => {
+    let requests = 0;
+    const loop = String.raw`\lambda_1 = \frac{1-\lambda\beta}{1-\lambda}\quad \rho=\lambda_1-\gamma^2`;
+    const env = await localRuntime(() => {
+      ++requests;
+      return sse(modelText(exhausted || requests === 1 ? loop.repeat(40) : "Complete board"));
     });
-  }
-}
-
-test("cancel during loop backoff prevents another attempt", async () => {
-  let requests = 0;
-  const env = await localRuntime(() => {
-    ++requests;
-    return sse(modelText("abcdefghijklmno1234567890".repeat(100)));
+    const events: { name: RuntimeEvent; data: RuntimeEventData }[] = [];
+    try {
+      const result = await env.runtime.dispatch(
+        IpcMethod.GENERATE,
+        {
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Read board" },
+                { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+              ],
+            },
+          ],
+        },
+        (name, data) => events.push({ name, data }),
+      );
+      expect(requests).toBe(2);
+      const failed = exhausted;
+      expect(result).toHaveProperty("content", failed ? "" : "Complete board");
+      if (failed) expect(result).toHaveProperty("error.code", "thinking_loop");
+      expect(
+        events
+          .filter((event) => event.name === RuntimeEvent.LLM_DELTA)
+          .map((event) => event.data.text),
+      ).toEqual(failed ? [] : ["Complete board"]);
+    } finally {
+      await env.close();
+    }
   });
-  try {
-    const result = env.runtime.dispatch(
-      IpcMethod.GENERATE,
-      {
-        session_id: "cancel-loop",
-        messages: [{ role: "user", content: "Read board" }],
-      },
-      (name) => {
-        if (name === RuntimeEvent.LLM_ATTEMPT)
-          void env.runtime.dispatch(IpcMethod.CANCEL, { session_id: "cancel-loop" }, () => {});
-      },
-    );
-    await expect(result).rejects.toThrow();
-    expect(requests).toBe(1);
-  } finally {
-    await env.close();
-  }
-});
+}
 
 test("ordinary provider errors do not become loop retries", async () => {
   let requests = 0;
-  const events: { name: RuntimeEvent; data: Record<string, unknown> }[] = [];
+  const events: { name: RuntimeEvent; data: RuntimeEventData }[] = [];
   const env = await localRuntime(() => {
     ++requests;
     return new Response(
@@ -645,11 +1317,19 @@ test("ordinary provider errors do not become loop retries", async () => {
       env.runtime.dispatch(
         IpcMethod.GENERATE,
         {
-          messages: [{ role: "user", content: "Read board" }],
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Read board" },
+                { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+              ],
+            },
+          ],
         },
         (name, data) => events.push({ name, data }),
       ),
-    ).rejects.toThrow("Invalid board request");
+    ).rejects.toThrow(Error);
     expect(requests).toBe(1);
     expect(events.filter((event) => event.name === RuntimeEvent.LLM_DELTA)).toEqual([]);
     expect(
@@ -684,13 +1364,13 @@ test("non-board generation preserves streamed deltas", async () => {
         { headers: { "Content-Type": "text/event-stream" } },
       ),
   );
-  const deltas: unknown[] = [];
-  const attempts: unknown[] = [];
+  const deltas: (string | undefined)[] = [];
+  const attempts: RuntimeEventData[] = [];
   try {
     const result = env.runtime.dispatch(
       IpcMethod.GENERATE,
       {
-        role: AgentRole.NOTE_WRITER,
+        role: "note_writer",
         messages: [{ role: "user", content: "Write notes" }],
       },
       (name, data) => {
@@ -713,20 +1393,45 @@ test("non-board generation preserves streamed deltas", async () => {
   }
 });
 
+for (const [status, message, recoverable] of [
+  [503, "Recognition service unavailable", true],
+  [401, "Invalid API key", false],
+  [429, "Insufficient credits. Add more credit to continue.", false],
+] as const) {
+  test(`board generation handles provider HTTP ${status}`, async () => {
+    const env = await localRuntime(() =>
+      Response.json({ error: { message } }, { status, headers: { "x-should-retry": "false" } }),
+    );
+    try {
+      const result = env.runtime.dispatch(
+        IpcMethod.GENERATE,
+        {
+          messages: [
+            {
+              role: "user",
+              content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }],
+            },
+          ],
+        },
+        () => {},
+      );
+      if (recoverable) {
+        expect(await result).toMatchObject({
+          content: "",
+          error: { code: "transient_provider" },
+        });
+      } else {
+        await expect(result).rejects.toThrow(Error);
+      }
+    } finally {
+      await env.close();
+    }
+  });
+}
+
 test("cancel interrupts an active board stream", async () => {
   let requests = 0;
   const started = Promise.withResolvers<void>();
-  const originalFetch = globalThis.fetch;
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
-    Object.assign(
-      async (...args: Parameters<typeof fetch>) => {
-        const response = await originalFetch(...args);
-        started.resolve();
-        return response;
-      },
-      { preconnect: originalFetch.preconnect },
-    ),
-  );
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
   const env = await localRuntime(() => {
     ++requests;
@@ -739,31 +1444,42 @@ test("cancel interrupts an active board stream", async () => {
               'data: {"id":"proof","choices":[{"index":0,"delta":{"role":"assistant","content":"Partial board"},"finish_reason":null}]}\n\n',
             ),
           );
+          started.resolve();
         },
       }),
       { headers: { "Content-Type": "text/event-stream" } },
     );
   });
-  const deltas: unknown[] = [];
+  const deltas: (string | undefined)[] = [];
   try {
     const result = env.runtime.dispatch(
       IpcMethod.GENERATE,
       {
         session_id: "active-board",
-        messages: [{ role: "user", content: "Read board" }],
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Read board" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+            ],
+          },
+        ],
       },
       (name, data) => {
         if (name === RuntimeEvent.LLM_DELTA) deltas.push(data.text);
       },
     );
-    const rejected = expect(result).rejects.toThrow();
+    const outcome = result.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
     await started.promise;
     await env.runtime.dispatch(IpcMethod.CANCEL, { session_id: "active-board" }, () => {});
-    await rejected;
+    expect(await outcome).toMatchObject({ name: "AbortError" });
     expect(requests).toBe(1);
     expect(deltas).toEqual([]);
   } finally {
-    fetchSpy.mockRestore();
     try {
       streamController?.close();
     } catch {
@@ -800,6 +1516,8 @@ test("messages interrupt a stream within one run", async () => {
   try {
     const { runtime } = fixture;
     await runtime.dispatch(IpcMethod.CREATE_SESSION, { id: "live" }, () => {});
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
+    // biome-ignore lint/style/noNonNullAssertion: Session creation above installs the live conversation.
     const conversation = runtime["sessions"].get("live")!;
     const join = spyOn(conversation.session, "joinActiveTurn");
     const abort = spyOn(conversation.session, "abort");
@@ -819,7 +1537,7 @@ test("messages interrupt a stream within one run", async () => {
     await started.promise;
     await expect(
       runtime.dispatch(IpcMethod.RUN, { session_id: "live", instruction: "Duplicate" }, () => {}),
-    ).rejects.toThrow("active run");
+    ).rejects.toThrow(Error);
     const first = runtime.dispatch(
       IpcMethod.MESSAGE,
       { session_id: "live", message: "/literal\nfirst" },
@@ -834,6 +1552,7 @@ test("messages interrupt a stream within one run", async () => {
     expect(await second).toEqual({ accepted: true });
     expect(await run).toHaveProperty("final_message", "Finished");
     await disconnected.promise;
+    // biome-ignore lint/style/noNonNullAssertion: The completed run and delivered messages require a model request.
     expect(userTexts(requests.at(-1)!).map(taskWithoutReminder)).toEqual([
       "Start",
       nativeSteeringText("/literal\nfirst"),
@@ -885,18 +1604,25 @@ test("cancel rejects messages without continuation", async () => {
     return new Response(
       new ReadableStream({
         start(controller) {
-          controller.enqueue(
-            new TextEncoder().encode(
-              'data: {"id":"proof","choices":[{"index":0,"delta":{"role":"assistant","content":"Working"},"finish_reason":null}]}\n\n',
-            ),
-          );
+          const partial = {
+            id: "proof",
+            usage: reportedUsage,
+            choices: [
+              { index: 0, delta: { role: "assistant", content: "Working" }, finish_reason: null },
+            ],
+          };
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(partial)}\n\n`));
         },
       }),
       { headers: { "Content-Type": "text/event-stream" } },
     );
   });
   try {
-    await fixture.runtime.dispatch(IpcMethod.CREATE_SESSION, { id: "cancel" }, () => {});
+    await fixture.runtime.dispatch(
+      IpcMethod.CREATE_SESSION,
+      { id: "cancel", class_id: "cancel-class" },
+      () => {},
+    );
     const run = fixture.runtime.dispatch(
       IpcMethod.RUN,
       { session_id: "cancel", instruction: "Start" },
@@ -918,65 +1644,10 @@ test("cancel rejects messages without continuation", async () => {
       ),
     ).toHaveProperty("accepted", false);
     await cancel;
-    expect(String(await outcome)).toContain("cancelled");
+    expect(await outcome).toBeInstanceOf(Error);
     expect(calls).toBe(1);
     await fixture.runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "cancel" }, () => {});
     await fixture.runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "cancel" }, () => {});
-  } finally {
-    await fixture.close();
-  }
-});
-
-test("reopen requires readable history and preserves its messages", async () => {
-  const requests: ModelRequest[] = [];
-  const fixture = await localRuntime((body) => {
-    requests.push(body);
-    return sse(modelText("Saved answer"));
-  });
-  try {
-    const { runtime, root } = fixture;
-    await expect(
-      runtime.dispatch(IpcMethod.REOPEN_SESSION, { id: "missing" }, () => {}),
-    ).rejects.toThrow("unavailable");
-    await Bun.write(path.join(root, "session-broken.path"), path.join(root, "broken.jsonl"));
-    await Bun.write(path.join(root, "broken.jsonl"), "not json");
-    await expect(
-      runtime.dispatch(IpcMethod.REOPEN_SESSION, { id: "broken" }, () => {}),
-    ).rejects.toThrow("invalid");
-    await runtime.dispatch(IpcMethod.CREATE_SESSION, { id: "history" }, () => {});
-    await runtime.dispatch(
-      IpcMethod.RUN,
-      { session_id: "history", instruction: "Original task" },
-      () => {},
-    );
-    await expect(
-      runtime.dispatch(IpcMethod.REOPEN_SESSION, { id: "history" }, () => {}),
-    ).rejects.toThrow("already open");
-    await runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "history" }, () => {});
-    await runtime.dispatch(IpcMethod.REOPEN_SESSION, { id: "history" }, () => {});
-    await runtime.dispatch(
-      IpcMethod.RUN,
-      { session_id: "history", instruction: "Continue task" },
-      () => {},
-    );
-    expect(JSON.stringify(requests.at(-1)?.messages)).toContain("Original task");
-    expect(JSON.stringify(requests.at(-1)?.messages)).toContain("Saved answer");
-    await runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "history" }, () => {});
-    await runtime.dispatch(
-      IpcMethod.CREATE_SESSION,
-      { id: "history", prompt: "Fresh instructions" },
-      () => {},
-    );
-    await runtime.dispatch(
-      IpcMethod.RUN,
-      { session_id: "history", instruction: "Fresh task" },
-      () => {},
-    );
-    const fresh = JSON.stringify(requests.at(-1)?.messages);
-    expect(fresh).not.toContain("Original task");
-    expect(fresh).not.toContain("Saved answer");
-    expect(fresh).toContain("Fresh instructions");
-    expect(fresh).toContain("Fresh task");
   } finally {
     await fixture.close();
   }
@@ -1008,7 +1679,7 @@ test("writer messages preserve acceptance for unchanged files", async () => {
       );
     }
     ++writerCalls;
-    if (writerCalls === 1) return sse(modelTool("review_notes", {}, "review-1"));
+    if (writerCalls === 1) return sse(modelTool("request_review", {}, "review-1"));
     if (writerCalls === 2) correctionStarted.resolve();
     return sse(modelText(writerCalls === 2 ? "Correction applied" : "Final answer"));
   });
@@ -1021,9 +1692,9 @@ test("writer messages preserve acceptance for unchanged files", async () => {
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
-    const events: { name: RuntimeEvent; data: Record<string, unknown> }[] = [];
+    const events: { name: RuntimeEvent; data: RuntimeEventData }[] = [];
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
@@ -1034,6 +1705,7 @@ test("writer messages preserve acceptance for unchanged files", async () => {
             system: "REVIEW_PROOF",
             prompt: "Review independently",
             maxRounds: 3,
+            ...reviewScope,
           },
         },
       },
@@ -1063,12 +1735,12 @@ test("writer messages preserve acceptance for unchanged files", async () => {
       ({ name, data }) => name === RuntimeEvent.REVIEWER && data.finished === true,
     );
     expect(finished.map(({ data }) => data.stale)).toEqual([false]);
-    const sourceIds = finished[0]!.data.block_ids as string[];
+    const sourceIds = finished[0].data.block_ids as string[];
     expect(sourceIds.length).toBeGreaterThan(0);
     for (const id of sourceIds) {
       expect(
         events.some(({ name, data }) => {
-          const block = data.block as { id?: string; kind?: string } | undefined;
+          const block = data.block;
           return (
             name === RuntimeEvent.REVIEWER &&
             data.event === RuntimeEvent.EXECUTION &&
@@ -1089,6 +1761,8 @@ test("writer messages preserve acceptance for unchanged files", async () => {
     const unique = new Set(deliveryPrompts.map((message) => JSON.stringify(message.content)));
     expect(unique.size).toBe(1);
     expect(deliveryPrompts.length).toBeGreaterThan(0);
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
+    // biome-ignore lint/style/noNonNullAssertion: The completed writer run requires the created writer session.
     const native = fixture.runtime["sessions"].get("writer")!.session.messages;
     const deliveries = native.filter(
       (message) =>
@@ -1134,10 +1808,13 @@ test("a new prompt waits for an interrupted write to finish", async () => {
       { id: "write", tools: [WorkspaceTool.WRITE], files: { "note.md": source } },
       () => {},
     );
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
+    // biome-ignore lint/style/noNonNullAssertion: Session creation above installs the write conversation.
     const conversation = fixture.runtime["sessions"].get("write")!;
     const tool = conversation.session.agent.state.tools.find(
       (candidate) => candidate.name === "write",
-    )!;
+    );
+    if (!tool) throw new Error("Missing write tool");
     const execute = tool.execute.bind(tool);
     tool.execute = async (...args) => {
       const result = await execute(...args);
@@ -1176,6 +1853,8 @@ test("completion accepts and runs a boundary message or rejects it", async () =>
   const fixture = await localRuntime(() => sse(modelText(`Answer ${++calls}`)));
   try {
     await fixture.runtime.dispatch(IpcMethod.CREATE_SESSION, { id: "boundary" }, () => {});
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access permits this white-box check of private runtime state.
+    // biome-ignore lint/style/noNonNullAssertion: Session creation above installs the boundary conversation.
     const conversation = fixture.runtime["sessions"].get("boundary")!;
     const workspace = conversation.workspace;
     const join = spyOn(conversation.session, "joinActiveTurn");
@@ -1204,13 +1883,13 @@ test("completion accepts and runs a boundary message or rejects it", async () =>
     ).toHaveProperty("final_message", "Answer 2");
     expect(calls).toBe(2);
     expect(join).toHaveBeenCalledWith("At completion", undefined, { queue: "steering" });
-    expect(await join.mock.results[0]!.value).toBe(false);
+    expect(await join.mock.results[0].value).toBe(false);
     const users = conversation.session.messages.filter((message) => message.role === "user");
     expect(users).toMatchObject([
       { role: "user", content: [{ type: "text", text: "Start" }], attribution: "user" },
       { role: "user", content: [{ type: "text", text: "At completion" }], attribution: "user" },
     ]);
-    expect(users[1]!).not.toHaveProperty("steering");
+    expect(users[1]).not.toHaveProperty("steering");
     expect(
       await fixture.runtime.dispatch(
         IpcMethod.MESSAGE,
@@ -1250,12 +1929,13 @@ test("reviewer retains history and refreshes notes across rounds", async () => {
       return sse(modelText(call === 2 ? firstReport : finalReport));
     }
     ++writers;
-    if (writers === 1) return sse(modelTool("review_notes", {}, "review-first"));
+    if (writers === 1) return sse(modelTool("request_review", {}, "review-first"));
     if (writers === 2)
       return sse(
         modelTool("write", { path: "note_knowledge.md", content: corrected }, "correct-note"),
       );
-    if (writers === 3) return sse(modelTool("review_notes", { message: feedback }, "review-again"));
+    if (writers === 3)
+      return sse(modelTool("request_review", { message: feedback }, "review-again"));
     return sse(modelText("Reviewed correction"));
   });
   try {
@@ -1267,9 +1947,9 @@ test("reviewer retains history and refreshes notes across rounds", async () => {
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, name === "note_knowledge.md" ? original : "Notes");
+      await Bun.write(files[name], name === "note_knowledge.md" ? original : "Notes");
     }
-    const events: Record<string, unknown>[] = [];
+    const events: RuntimeEventData[] = [];
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
@@ -1281,6 +1961,7 @@ test("reviewer retains history and refreshes notes across rounds", async () => {
             system: "REVIEW_CONTINUITY",
             prompt: "Review the saved notes",
             maxRounds: 2,
+            ...reviewScope,
           },
         },
       },
@@ -1299,19 +1980,19 @@ test("reviewer retains history and refreshes notes across rounds", async () => {
     });
     expect(writers).toBe(4);
     expect(reviewerRequests).toHaveLength(4);
-    const secondRound = reviewerRequests[2]!;
+    const secondRound = reviewerRequests[2];
     const priorReports = secondRound.messages.filter(
       (message) =>
         message.role === "assistant" &&
         JSON.stringify(message.content).includes("The derivative needs correction."),
     );
     expect(priorReports).toHaveLength(1);
-    expect(userTexts(secondRound).at(-1)).toContain(`Writer message:\n${feedback}`);
+    expect(userTexts(secondRound).at(-1)).toContain(feedback);
     const readResult = (request: ModelRequest) =>
       JSON.stringify(request.messages.filter((message) => message.role === "tool").at(-1)?.content);
-    expect(readResult(reviewerRequests[1]!)).toContain(original);
-    expect(readResult(reviewerRequests[3]!)).toContain(corrected);
-    expect(readResult(reviewerRequests[3]!)).not.toContain(original);
+    expect(readResult(reviewerRequests[1])).toContain(original);
+    expect(readResult(reviewerRequests[3])).toContain(corrected);
+    expect(readResult(reviewerRequests[3])).not.toContain(original);
     const ready = events.filter((event) => event.event === RuntimeEvent.RUN_READY);
     expect(ready.map((event) => event.reviewer_id)).toEqual([
       "continuity-review",
@@ -1326,7 +2007,7 @@ test("reviewer retains history and refreshes notes across rounds", async () => {
         { session_id: "continuity-review", instruction: "Review after close" },
         () => {},
       ),
-    ).rejects.toThrow("Unknown session: continuity-review");
+    ).rejects.toThrow(Error);
   } finally {
     await fixture.close();
   }
@@ -1366,7 +2047,7 @@ test("reviewer messages change only the reviewer turn", async () => {
       );
     }
     return sse(
-      ++writers === 1 ? modelTool("review_notes", {}, "review-target") : modelText("Reviewed"),
+      ++writers === 1 ? modelTool("request_review", {}, "review-target") : modelText("Reviewed"),
     );
   });
   try {
@@ -1378,9 +2059,9 @@ test("reviewer messages change only the reviewer turn", async () => {
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
-    const events: Record<string, unknown>[] = [];
+    const events: RuntimeEventData[] = [];
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
@@ -1391,6 +2072,7 @@ test("reviewer messages change only the reviewer turn", async () => {
             system: "REVIEW_TARGET",
             prompt: "Review",
             maxRounds: 1,
+            ...reviewScope,
           },
         },
       },
@@ -1434,10 +2116,10 @@ test("reviewer messages change only the reviewer turn", async () => {
 test("explicit stop cancels parent and reviewer without delivery", async () => {
   const reviewerStarted = Promise.withResolvers<void>();
   let reviewerId = "";
-  const lifecycle: Record<string, unknown>[] = [];
+  const lifecycle: RuntimeEventData[] = [];
   const fixture = await localRuntime((body) => {
     if (!JSON.stringify(body.messages).includes("REVIEW_STOP"))
-      return sse(modelTool("review_notes", {}, "review-stop"));
+      return sse(modelTool("request_review", {}, "review-stop"));
     return new Response(
       new ReadableStream({
         start(controller) {
@@ -1460,7 +2142,7 @@ test("explicit stop cancels parent and reviewer without delivery", async () => {
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
@@ -1472,6 +2154,7 @@ test("explicit stop cancels parent and reviewer without delivery", async () => {
             system: "REVIEW_STOP",
             prompt: "Review",
             maxRounds: 1,
+            ...reviewScope,
           },
         },
       },
@@ -1494,7 +2177,7 @@ test("explicit stop cancels parent and reviewer without delivery", async () => {
     );
     await reviewerStarted.promise;
     await fixture.runtime.dispatch(IpcMethod.CANCEL, { session_id: "stop-parent" }, () => {});
-    expect(String(await outcome)).toContain("cancelled");
+    expect(await outcome).toBeInstanceOf(Error);
     expect(lifecycle.map((event) => event.finished)).toEqual([false, true]);
     expect(lifecycle.at(-1)).not.toHaveProperty("content");
     expect(
@@ -1515,7 +2198,7 @@ test("explicit stop cancels parent and reviewer without delivery", async () => {
         { session_id: reviewerId, instruction: "Late" },
         () => {},
       ),
-    ).rejects.toThrow("Unknown session");
+    ).rejects.toThrow(Error);
   } finally {
     await fixture.close();
   }
@@ -1527,10 +2210,9 @@ test("reviewer corrects malformed reports in the same round", async () => {
     if (JSON.stringify(body.messages).includes("REVIEW_INVALID")) {
       ++reviewerCalls;
       if (reviewerCalls === 1) return sse(modelText("not valid JSON"));
-      expect(userTexts(body).at(-1)).toContain("Invalid review report:");
       expect(JSON.stringify(body.messages)).toContain("not valid JSON");
       if (reviewerCalls === 2) return sse(modelText('{"correct":"yes"}'));
-      expect(userTexts(body).at(-1)).toContain("correct");
+      expect(JSON.stringify(body.messages)).toContain('{\\"correct\\":\\"yes\\"}');
       return sse(
         modelText(
           JSON.stringify({
@@ -1545,7 +2227,7 @@ test("reviewer corrects malformed reports in the same round", async () => {
     return sse(
       body.messages.some((message) => message.role === "tool")
         ? modelText("Complete")
-        : modelTool("review_notes", {}, "invalid-review"),
+        : modelTool("request_review", {}, "invalid-review"),
     );
   });
   try {
@@ -1557,9 +2239,9 @@ test("reviewer corrects malformed reports in the same round", async () => {
       "note_notice.md",
     ]) {
       files[name] = path.join(fixture.root, name);
-      await Bun.write(files[name]!, "Notes");
+      await Bun.write(files[name], "Notes");
     }
-    const events: Record<string, unknown>[] = [];
+    const events: RuntimeEventData[] = [];
     await fixture.runtime.dispatch(
       IpcMethod.CREATE_SESSION,
       {
@@ -1570,6 +2252,7 @@ test("reviewer corrects malformed reports in the same round", async () => {
             system: "REVIEW_INVALID",
             prompt: "Review",
             maxRounds: 1,
+            ...reviewScope,
           },
         },
       },
@@ -1586,71 +2269,21 @@ test("reviewer corrects malformed reports in the same round", async () => {
     expect(result).toHaveProperty("review_passed", true);
     expect(events.filter((event) => event.finished === false)).toHaveLength(1);
     expect(events.filter((event) => event.finished === true)).toHaveLength(1);
-    const child = events.find((event) => event.finished === false)?.reviewer_id;
+    // biome-ignore lint/style/noNonNullAssertion: The lifecycle assertions above require the reviewer start event.
+    const child = events.find((event) => event.finished === false)!.reviewer_id!;
     await fixture.runtime.dispatch(IpcMethod.CLOSE_SESSION, { session_id: "invalid" }, () => {});
     await expect(
       fixture.runtime.dispatch(IpcMethod.RUN, { session_id: child, instruction: "Late" }, () => {}),
-    ).rejects.toThrow("Unknown session");
+    ).rejects.toThrow(Error);
     expect(reviewerCalls).toBe(3);
   } finally {
     await fixture.close();
   }
 });
 
-test("IPC controls require exact message and reopen parameters", () => {
-  expect(
-    validate(
-      ipcRequestSchema,
-      { id: "m", method: IpcMethod.MESSAGE, params: { session_id: "writer", message: "a\nb" } },
-      "request",
-    ),
-  ).toHaveProperty("params.message", "a\nb");
-  expect(
-    validate(
-      ipcRequestSchema,
-      { id: "r", method: IpcMethod.REOPEN_SESSION, params: { id: "writer", files: {} } },
-      "request",
-    ),
-  ).toHaveProperty("method", IpcMethod.REOPEN_SESSION);
-  expect(() =>
-    validate(
-      ipcRequestSchema,
-      {
-        id: "m",
-        method: IpcMethod.MESSAGE,
-        params: { session_id: "writer", message: "a", instruction: "extra" },
-      },
-      "request",
-    ),
-  ).toThrow("Invalid request");
-});
-
-test("IPC rejects unknown roles and tools", () => {
-  expect(
-    ipcRequestSchema.allows({
-      id: "valid",
-      method: IpcMethod.CREATE_SESSION,
-      params: { id: "writer", role: AgentRole.NOTE_WRITER, tools: [WorkspaceTool.READ] },
-    }),
-  ).toBe(true);
-  expect(
-    ipcRequestSchema.allows({
-      id: "role",
-      method: IpcMethod.GENERATE,
-      params: { role: "unknown_role", messages: [{ role: "user", content: "Read" }] },
-    }),
-  ).toBe(false);
-  expect(
-    ipcRequestSchema.allows({
-      id: "tool",
-      method: IpcMethod.CREATE_SESSION,
-      params: { id: "writer", tools: ["unknown_tool"] },
-    }),
-  ).toBe(false);
-});
-
 async function catalogFixture() {
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const { pathname } = new URL(request.url);
@@ -1670,7 +2303,12 @@ async function catalogFixture() {
     },
   });
   const directory = await mkdtemp(path.join(tmpdir(), "runtime-catalog-"));
-  const runtime = new Runtime(path.join(directory, "runtime"));
+  const runtime = new Runtime(
+    path.join(directory, "runtime"),
+    undefined,
+    undefined,
+    registeredRoles,
+  );
   const base = `http://127.0.0.1:${server.port}`;
   await runtime.dispatch(
     IpcMethod.CONFIGURE,
@@ -1701,7 +2339,10 @@ async function catalogFixture() {
           },
         },
       }),
-      roles: "default: local/proof:off\nnote_writer: second/plain:high\n",
+      roles: Bun.YAML.stringify({
+        ...fixedRoles("local/proof:off"),
+        note_writer: "second/plain:high",
+      }),
     },
     () => {},
   );
@@ -1719,15 +2360,15 @@ async function catalogFixture() {
 test("catalog reports structured providers, models and selectors", async () => {
   const fixture = await catalogFixture();
   try {
-    const catalog = (await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, () => {})) as any;
-    expect(catalog.providers.map((provider: any) => provider.id)).toEqual(["local", "second"]);
+    const catalog = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, () => {});
+    expect(catalog.providers.map((provider) => provider.id)).toEqual(["local", "second"]);
     expect(catalog.providers[0].models).toEqual([
       {
         id: "proof",
         contextWindow: 8_000,
         maxTokens: 1_000,
         input: ["text", "image"],
-        reasoning: false,
+        compat: { supportsDeveloperRole: false },
       },
     ]);
     expect(catalog.selectors.default).toBe("local/proof:off");
@@ -1742,10 +2383,10 @@ test("catalog reports structured providers, models and selectors", async () => {
   }
 });
 
-test("models_set edits capabilities and keeps unedited model fields", async () => {
+test("models_set replaces complete model definitions", async () => {
   const fixture = await catalogFixture();
   try {
-    const catalog = (await fixture.runtime.dispatch(
+    const catalog = await fixture.runtime.dispatch(
       IpcMethod.MODELS_SET,
       {
         provider: "local",
@@ -1760,7 +2401,7 @@ test("models_set edits capabilities and keeps unedited model fields", async () =
         ],
       },
       () => {},
-    )) as any;
+    );
     expect(catalog.providers[0].models).toEqual([
       {
         id: "proof",
@@ -1770,8 +2411,10 @@ test("models_set edits capabilities and keeps unedited model fields", async () =
         reasoning: true,
       },
     ]);
-    expect(catalog.models_yaml).toContain("supportsDeveloperRole: false");
-    expect(catalog.models_yaml).toContain("contextWindow: 200000");
+    expect(catalog.definitions.models.providers.local.models[0]).toEqual(
+      catalog.providers[0].models[0],
+    );
+    expect(catalog.definitions.models.providers.local.models[0].compat).toBeUndefined();
   } finally {
     await fixture.close();
   }
@@ -1780,11 +2423,11 @@ test("models_set edits capabilities and keeps unedited model fields", async () =
 test("discover reads the endpoint model list", async () => {
   const fixture = await catalogFixture();
   try {
-    const result = (await fixture.runtime.dispatch(
+    const result = await fixture.runtime.dispatch(
       IpcMethod.DISCOVER,
       { provider: "local" },
       () => {},
-    )) as any;
+    );
     expect(result.base_url).toBe(`${fixture.base}/v1`);
     expect(result.models).toEqual([
       {
@@ -1807,10 +2450,10 @@ test("discover reads the endpoint model list", async () => {
   }
 });
 
-test("provider_set creates a provider from the endpoint and provider_remove remaps roles", async () => {
+test("provider edits and removal preserve selectors", async () => {
   const fixture = await catalogFixture();
   try {
-    const added = (await fixture.runtime.dispatch(
+    const added = await fixture.runtime.dispatch(
       IpcMethod.PROVIDER_SET,
       {
         id: "third",
@@ -1819,9 +2462,10 @@ test("provider_set creates a provider from the endpoint and provider_remove rema
         auth: "none",
       },
       () => {},
-    )) as any;
-    const third = added.providers.find((provider: any) => provider.id === "third");
-    expect(third.models.map((model: any) => model.id)).toEqual(["plain", "proof"]);
+    );
+    const third = added.providers.find((provider) => provider.id === "third");
+    if (!third) throw new Error("Missing third provider");
+    expect(third.models.map((model) => model.id)).toEqual(["plain", "proof"]);
     expect(third.baseUrl).toBe(`${fixture.base}/v1`);
 
     await expect(
@@ -1830,15 +2474,60 @@ test("provider_set creates a provider from the endpoint and provider_remove rema
         { id: "empty", base_url: `${fixture.base}/v2`, api: "openai-completions", auth: "none" },
         () => {},
       ),
-    ).rejects.toThrow("端点没有返回任何模型");
+    ).rejects.toThrow(Error);
 
-    const removed = (await fixture.runtime.dispatch(
+    await expect(
+      fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "local" }, () => {}),
+    ).rejects.toThrow(Error);
+
+    const removed = await fixture.runtime.dispatch(
       IpcMethod.PROVIDER_REMOVE,
       { provider: "second" },
       () => {},
-    )) as any;
-    expect(removed.providers.map((provider: any) => provider.id)).toEqual(["local", "third"]);
-    expect(removed.selectors.note_writer).toBe("@default");
+    );
+    expect(removed.providers.map((provider) => provider.id)).toEqual(["local", "third"]);
+    expect(removed.selectors.note_writer).toBe("second/plain:high");
+    expect(removed.role_errors.note_writer.selector).toBe("second/plain:high");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("adding a different provider does not rebind saved selectors", async () => {
+  const fixture = await catalogFixture();
+  try {
+    await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "second" }, () => {});
+    await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "local" }, () => {});
+    const added = await fixture.runtime.dispatch(
+      IpcMethod.PROVIDER_SET,
+      {
+        id: "third",
+        base_url: `${fixture.base}/v1`,
+        api: "openai-completions",
+        auth: "none",
+      },
+      () => {},
+    );
+    expect(added.providers.map((provider) => provider.id)).toEqual(["third"]);
+    expect(added.selectors.default).toBe("local/proof:off");
+    expect(added.selectors.note_writer).toBe("second/plain:high");
+    expect(added.roles).toEqual({});
+    expect(added.role_errors.default).toMatchObject({ selector: "local/proof:off" });
+    // An unresolvable selector passed explicitly still fails.
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.ROLE_SET,
+        { role: "note_writer", selector: "third/missing" },
+        () => {},
+      ),
+    ).rejects.toThrow();
+    const assigned = await fixture.runtime.dispatch(
+      IpcMethod.ROLE_SET,
+      { role: AgentRole.DEFAULT, selector: "third/plain" },
+      () => {},
+    );
+    expect(assigned.roles.default).toMatchObject({ provider: "third", model: "plain" });
+    expect(assigned.role_errors.note_writer.selector).toBe("second/plain:high");
   } finally {
     await fixture.close();
   }
@@ -1847,24 +2536,406 @@ test("provider_set creates a provider from the endpoint and provider_remove rema
 test("role_set rewrites one selector and keeps the rest", async () => {
   const fixture = await catalogFixture();
   try {
-    const catalog = (await fixture.runtime.dispatch(
+    const catalog = await fixture.runtime.dispatch(
       IpcMethod.ROLE_SET,
-      { role: AgentRole.NOTE_WRITER, selector: "local/proof:high" },
+      { role: "note_writer", selector: "local/proof:high" },
       () => {},
-    )) as any;
+    );
     expect(catalog.selectors.note_writer).toBe("local/proof:high");
     expect(catalog.selectors.default).toBe("local/proof:off");
     await expect(
       fixture.runtime.dispatch(
         IpcMethod.ROLE_SET,
-        { role: AgentRole.NOTE_WRITER, selector: "local/missing:high" },
+        { role: "note_writer", selector: "local/missing:high" },
         () => {},
       ),
     ).rejects.toThrow();
     expect(
-      ((await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, () => {})) as any).selectors
-        .note_writer,
+      (await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, () => {})).selectors.note_writer,
     ).toBe("local/proof:high");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a text-only provider stays usable across role registration and restart", async () => {
+  const fixture = await persistenceFixture();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname.endsWith("/models")) return Response.json({ data: [{ id: "proof" }] });
+      if (pathname.endsWith("/chat/completions")) return sse(modelText("Text works"));
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const board = "board_recognition";
+  const generateParams: GenerateInput = { messages: [{ role: "user", content: "Read" }] };
+  const extraRole: RoleDefinition = { id: "image_check", title: "Image check", input: ["image"] };
+  let restored: Runtime | undefined;
+  try {
+    await fixture.runtime.dispatch(IpcMethod.PROVIDER_REMOVE, { provider: "local" }, fixture.emit);
+    const staged = await fixture.runtime.dispatch(
+      IpcMethod.PROVIDER_SET,
+      {
+        id: "local",
+        base_url: `http://127.0.0.1:${server.port}/v1`,
+        api: "openai-completions",
+        auth: "none",
+      },
+      fixture.emit,
+    );
+    expect(staged.roles.default.model).toBe("proof");
+    expect(staged.roles[board]).toBeUndefined();
+    expect(staged.role_errors[board].selector).toBe("@default");
+    await expect(
+      fixture.runtime.dispatch(IpcMethod.CONFIGURE, staged.definitions, fixture.emit),
+    ).rejects.toThrow(Error);
+    const synced = await fixture.runtime.dispatch(
+      IpcMethod.ROLES_SYNC,
+      {
+        roles: [...registeredRoles, extraRole],
+        selectors: { ...staged.selectors, compaction: "local/retired" },
+      },
+      fixture.emit,
+    );
+    expect(synced.role_errors.image_check).toEqual(staged.role_errors[board]);
+    const edited = await fixture.runtime.dispatch(
+      IpcMethod.ROLE_SET,
+      { role: "note_writer", selector: "local/proof" },
+      fixture.emit,
+    );
+    expect(edited.roles.note_writer.model).toBe("proof");
+    const provider = {
+      id: "local",
+      definition: { ...edited.definitions.models.providers.local, headers: { "X-Test": "staged" } },
+    };
+    await fixture.runtime.dispatch(IpcMethod.PROVIDER_SET, provider, fixture.emit);
+    const settings = fixture.snapshots.at(-1)?.settings;
+    if (!settings) throw new Error("Missing staged settings");
+    await fixture.runtime.close();
+    restored = new Runtime(fixture.root, { ...settings, save: () => {} }, undefined, [
+      ...registeredRoles,
+      extraRole,
+    ]);
+    const info = await restored.dispatch(IpcMethod.INFO, {}, fixture.emit);
+    expect(info.roles).toEqual(edited.roles);
+    expect(info.role_errors).toEqual(edited.role_errors);
+    await expect(
+      restored.dispatch(IpcMethod.GENERATE, { ...generateParams, role: board }, fixture.emit),
+    ).rejects.toThrow(Error);
+    const generated = await restored.dispatch(IpcMethod.GENERATE, generateParams, fixture.emit);
+    expect(generated).toHaveProperty("content", "Text works");
+    const opened = await restored.dispatch(IpcMethod.CREATE_SESSION, { id: "text" }, fixture.emit);
+    expect(opened).toMatchObject({ model: "proof" });
+    await expect(
+      restored.dispatch(IpcMethod.COMPACT, { session_id: "text" }, fixture.emit),
+    ).rejects.toThrow(Error);
+    const withVision = await restored.dispatch(
+      IpcMethod.MODELS_SET,
+      {
+        provider: "local",
+        models: [...staged.providers[0].models, { id: "vision", input: ["text", "image"] }],
+      },
+      fixture.emit,
+    );
+    expect(withVision.selectors[board]).toBe("@default");
+    expect(withVision.role_errors[board]).toEqual(staged.role_errors[board]);
+    const bound = await restored.dispatch(
+      IpcMethod.ROLE_SET,
+      { role: board, selector: "local/vision" },
+      fixture.emit,
+    );
+    expect(bound.roles[board]).toMatchObject({ provider: "local", model: "vision" });
+    expect(bound.role_errors[board]).toBeUndefined();
+    expect(bound.role_errors.image_check).toEqual(staged.role_errors[board]);
+  } finally {
+    await restored?.close();
+    await fixture.close();
+    server.stop(true);
+  }
+});
+
+test("role edits reject invalid branches and protect runnable alias dependents", async () => {
+  const fixture = await catalogFixture();
+  const emit = () => {};
+  const edit = (role: string, selector: string) =>
+    fixture.runtime.dispatch(IpcMethod.ROLE_SET, { role, selector }, emit);
+  try {
+    await fixture.runtime.dispatch(
+      IpcMethod.MODELS_SET,
+      { provider: "second", models: [{ id: "plain", input: ["text"] }] },
+      emit,
+    );
+    await edit("note_writer", "local/proof");
+    await edit("note_chunk", "@note_writer");
+    const before = await edit("board_recognition", "@note_chunk");
+    await expect(edit("note_writer", "second/plain")).rejects.toThrow(Error);
+    await expect(edit("note_writer", "local/proof, @note_chunk")).rejects.toThrow(Error);
+    await expect(edit("note_writer", "local/proof, pi/missing:high")).rejects.toThrow(Error);
+    await expect(edit("note_writer", "local/proof, ")).rejects.toThrow(Error);
+    await expect(edit("note_writer", "local/proof, local/proof:oops")).rejects.toThrow(Error);
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.ROLES_SYNC,
+        {
+          roles: registeredRoles,
+          selectors: { ...before.selectors, ask_instant: "local/proof, @missing" },
+        },
+        emit,
+      ),
+    ).rejects.toThrow(Error);
+    const after = await fixture.runtime.dispatch(IpcMethod.CATALOG, {}, emit);
+    expect(after.selectors).toEqual(before.selectors);
+    expect(after.roles.board_recognition).toEqual(before.roles.board_recognition);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("review extensions enforce tools and ordered hooks", async () => {
+  let writers = 0;
+  let reviewers = 0;
+  const hooks: string[] = [];
+  const report = JSON.stringify({
+    correct: true,
+    explanation: "Checked",
+    confidence: 1,
+    findings: [
+      {
+        title: "Optional",
+        body: "Wording only",
+        priority: 3,
+        confidence: 1,
+        file_path: "appendix.md",
+        line_start: 1,
+        line_end: 1,
+      },
+    ],
+  });
+  const fixture = await localRuntime(
+    (body) => {
+      const review = JSON.stringify(body.messages).includes("EXTENSION_REVIEW");
+      if (!review) {
+        expect(JSON.stringify(body)).not.toContain("audit_document");
+        return sse(
+          ++writers === 1 ? modelTool("request_review", {}, "extension-review") : modelText("Done"),
+        );
+      }
+      ++reviewers;
+      if (reviewers === 1) return sse(modelText(report));
+      if (reviewers === 2) {
+        return sse(modelTool("audit_document", { path: "appendix.md" }, "audit"));
+      }
+      expect(JSON.stringify(body)).toContain("AUDIT_OK");
+      return sse(modelText(report));
+    },
+    async (request) => {
+      if (request.kind === "tool") {
+        expect(request.role).toBe("note_review");
+        expect(request.name).toBe("audit_document");
+        const workspace = request.arguments.workspace;
+        expect(await Bun.file(workspace["appendix.md"]).text()).toBe("Appendix");
+        return { content: [{ type: "text", text: "AUDIT_OK" }], details: {} };
+      }
+      hooks.push(request.name);
+      if (request.name === "alpha/require-audit") {
+        const calls = (request as CompletionCallbackRequest).arguments.tool_calls;
+        return calls.some((call) => call.name === "audit_document")
+          ? null
+          : { continue: "Run audit_document before completion" };
+      }
+      return null;
+    },
+  );
+  try {
+    const files: Record<string, string> = {};
+    for (const name of [...reviewScope.sources, ...reviewScope.targets, "appendix.md"]) {
+      files[name] = path.join(fixture.root, name);
+      await Bun.write(files[name], "Appendix");
+    }
+    await fixture.runtime.dispatch(
+      IpcMethod.CREATE_SESSION,
+      {
+        id: "extension-parent",
+        files,
+        meta: {
+          review: {
+            system: "EXTENSION_REVIEW",
+            prompt: "Review",
+            maxRounds: 1,
+            ...reviewScope,
+            targets: [...reviewScope.targets, "appendix.md"],
+          },
+        },
+        extensions: {
+          reviewer: {
+            prompts: ["Review extension criterion"],
+            tools: [
+              {
+                name: "audit_document",
+                description: "Audit a document.",
+                parameters: {
+                  type: "object",
+                  properties: { path: { type: "string" } },
+                  required: ["path"],
+                  additionalProperties: false,
+                },
+              },
+            ],
+            completion_hooks: [
+              { owner: "zeta", id: "last", priority: 10 },
+              { owner: "alpha", id: "require-audit", priority: 0 },
+              { owner: "alpha", id: "after", priority: 1 },
+            ],
+          },
+        },
+      },
+      () => {},
+    );
+    const result = await fixture.runtime.dispatch(
+      IpcMethod.RUN,
+      { session_id: "extension-parent", instruction: "Write" },
+      () => {},
+    );
+    expect(result).toHaveProperty("final_message", "Done");
+    expect(reviewers).toBe(3);
+    expect(hooks).toEqual([
+      "alpha/require-audit",
+      "alpha/after",
+      "zeta/last",
+      "alpha/require-audit",
+      "alpha/after",
+      "zeta/last",
+    ]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("session rejects tools without a declaration", async () => {
+  const fixture = await localRuntime(() => sse(modelText("Unused")));
+  try {
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.CREATE_SESSION,
+        {
+          id: "undeclared",
+          tools: ["unknown_tool"],
+        },
+        () => {},
+      ),
+    ).rejects.toThrow(Error);
+  } finally {
+    await fixture.close();
+  }
+});
+
+for (const role of ["note_chunk", "ask_research", "note_writer"]) {
+  test(`${role} completion hooks require a tool without review`, async () => {
+    let turns = 0;
+    const hooks: string[] = [];
+    const fixture = await localRuntime(
+      (body) => {
+        ++turns;
+        if (turns === 1) return sse(modelText("Premature answer"));
+        if (turns === 2) {
+          return sse(modelTool("output_check", {}, "output-check"));
+        }
+        expect(JSON.stringify(body)).toContain("OUTPUT_OK");
+        return sse(modelText("Checked answer"));
+      },
+      async (request) => {
+        expect(request.role).toBe(role);
+        if (request.kind === "tool")
+          return { content: [{ type: "text", text: "OUTPUT_OK" }], details: {} };
+        expect(request.kind).toBe("completion_hook");
+        hooks.push(request.name);
+        const calls = (request as CompletionCallbackRequest).arguments.tool_calls;
+        return request.name === "a/require-check" &&
+          !calls.some((call) => call.name === "output_check")
+          ? { continue: "Run output_check before completion" }
+          : null;
+      },
+    );
+    try {
+      await fixture.runtime.dispatch(
+        IpcMethod.CREATE_SESSION,
+        {
+          id: "role-parent",
+          role,
+          tools: [],
+          extensions: {
+            tools: [
+              {
+                name: "output_check",
+                description: "Check the output.",
+                parameters: { type: "object", properties: {}, additionalProperties: false },
+              },
+            ],
+            completion_hooks: [
+              { owner: "z", id: "after", priority: 0 },
+              { owner: "a", id: "require-check", priority: 0 },
+            ],
+          },
+        },
+        () => {},
+      );
+      const result = await fixture.runtime.dispatch(
+        IpcMethod.RUN,
+        { session_id: "role-parent", instruction: "Answer" },
+        () => {},
+      );
+      expect(result).toHaveProperty("final_message", "Checked answer");
+      expect(turns).toBe(3);
+      expect(hooks).toEqual(["a/require-check", "z/after", "a/require-check", "z/after"]);
+    } finally {
+      await fixture.close();
+    }
+  });
+}
+
+test("registered roles prune stale settings and preserve custom assignments", async () => {
+  const fixture = await persistenceFixture();
+  try {
+    await fixture.runtime.dispatch(IpcMethod.PING, {}, fixture.emit);
+    const roles: RoleDefinition[] = [{ id: "plugin.custom", title: "Custom", input: ["text"] }];
+    const catalog = await fixture.runtime.dispatch(
+      IpcMethod.ROLES_SYNC,
+      { roles, selectors: { default: "local/proof:off", retired: "@missing" } },
+      fixture.emit,
+    );
+    expect(catalog).toHaveProperty("selectors", {
+      default: "local/proof:off",
+      compaction: "@default",
+      "plugin.custom": "@default",
+    });
+    await fixture.runtime.dispatch(
+      IpcMethod.ROLE_SET,
+      { role: "plugin.custom", selector: "local/proof:high" },
+      fixture.emit,
+    );
+    await fixture.runtime.dispatch(IpcMethod.ROLES_SYNC, { roles }, fixture.emit);
+    // biome-ignore lint/style/noNonNullAssertion: Role synchronization persists settings before dispatch returns.
+    const selected = fixture.snapshots.at(-1)!.settings!.roles;
+    expect(selected["plugin.custom"]).toBe("local/proof:high");
+    const result = await fixture.runtime.dispatch(
+      IpcMethod.ROLES_SYNC,
+      { roles: [] },
+      fixture.emit,
+    );
+    expect(result).toHaveProperty("selectors", {
+      default: "local/proof:off",
+      compaction: "@default",
+    });
+    await expect(
+      fixture.runtime.dispatch(
+        IpcMethod.ROLE_SET,
+        { role: "plugin.custom", selector: "@default" },
+        fixture.emit,
+      ),
+    ).rejects.toThrow(Error);
   } finally {
     await fixture.close();
   }

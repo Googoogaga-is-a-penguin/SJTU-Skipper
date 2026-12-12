@@ -12,10 +12,8 @@ import uuid
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .ui import BlockType
 
-
-class QaStatus(StrEnum):
+class QAStatus(StrEnum):
     PENDING = "pending"
     DONE = "done"
     ERROR = "error"
@@ -26,18 +24,19 @@ class AskIntensity(StrEnum):
     RESEARCH = "research"
 
 
-QUESTION_PREFIX = "❓ 提问"
-ANSWER_PREFIX = "🤖 回答"
-
 _BLOCK_RE = re.compile(
     r"<!--\s*qa:begin\s*(?P<meta>\{.*?\})\s*-->(?P<body>.*?)<!--\s*qa:end\s*-->",
-    re.S,
+    re.DOTALL,
 )
-_QUESTION_HEAD_RE = re.compile(r"^[ \t]*\*\*[^\n]*提问[^\n]*\*\*[ \t]*(?:\n|$)", re.M)
-_ANSWER_SEP_RE = re.compile(r"^[ \t]*\*\*[^\n]*回答[^\n]*\*\*[ \t]*(?:\n|$)", re.M)
+_QUESTION_HEAD_RE = re.compile(
+    r"^[ \t]*\*\*[^\n]*提问[^\n]*\*\*[ \t]*(?:\n|$)", re.MULTILINE
+)
+_ANSWER_SEP_RE = re.compile(
+    r"^[ \t]*\*\*[^\n]*回答[^\n]*\*\*[ \t]*(?:\n|$)", re.MULTILINE
+)
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 _LEADING_BLOCK_RE = re.compile(
-    r"[ \t]*<!--\s*qa:begin\s*\{.*?\}\s*-->.*?<!--\s*qa:end\s*-->", re.S
+    r"[ \t]*<!--\s*qa:begin\s*\{.*?\}\s*-->.*?<!--\s*qa:end\s*-->", re.DOTALL
 )
 
 
@@ -47,7 +46,7 @@ class QABlock:
 
     id: str
     ts: str
-    status: QaStatus
+    status: QAStatus
     question: str
     answer: str
     start: int
@@ -64,7 +63,7 @@ def build_block(
     qa_id: str,
     ts: str,
     *,
-    status: QaStatus = QaStatus.PENDING,
+    status: QAStatus = QAStatus.PENDING,
     question: str = "",
     answer: str = "",
     intensity: AskIntensity | None = None,
@@ -85,11 +84,11 @@ def build_block(
     answer_text = (answer or "").strip() or "_正在思考…_"
     lines = [
         f"<!-- qa:begin {meta} -->",
-        f"**{QUESTION_PREFIX}（{ts}）**",
+        f"**提问（{ts}）**",
         "",
         (question or "").strip(),
         "",
-        f"**{ANSWER_PREFIX}**",
+        "**回答**",
         "",
         answer_text,
         "",
@@ -114,7 +113,7 @@ def parse_blocks(text: str) -> list[QABlock]:
             QABlock(
                 id=str(meta.get("id") or ""),
                 ts=str(meta.get("ts") or ""),
-                status=QaStatus(meta.get("status") or QaStatus.DONE),
+                status=QAStatus(meta.get("status") or QAStatus.DONE),
                 question=question,
                 answer=answer,
                 start=match.start(),
@@ -126,25 +125,6 @@ def parse_blocks(text: str) -> list[QABlock]:
             )
         )
     return blocks
-
-
-def has_blocks(text: str) -> bool:
-    return _BLOCK_RE.search(text) is not None
-
-
-def segments(text: str) -> list[tuple[BlockType, object]]:
-    """Split *text* into ``("markdown", str)`` / ``("qa", QABlock)`` pieces."""
-
-    out: list[tuple[BlockType, object]] = []
-    cursor = 0
-    for block in parse_blocks(text):
-        if block.start > cursor:
-            out.append((BlockType.MARKDOWN, text[cursor : block.start]))
-        out.append((BlockType.QA, block))
-        cursor = block.end
-    if cursor < len(text):
-        out.append((BlockType.MARKDOWN, text[cursor:]))
-    return out
 
 
 def strip_blocks(text: str) -> str:
@@ -255,38 +235,6 @@ def insert_block(text: str, block: str, selection: str = "") -> tuple[str, bool]
     if tail:
         pieces.append(tail)
     return "\n\n".join(pieces) + "\n", True
-
-
-# CJK characters count as one word each.
-_WORD_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z]+|[0-9]+")
-
-
-def word_count(text: str) -> int:
-    return sum(1 for _ in _WORD_RE.finditer(text or ""))
-
-
-def tail_words(text: str, limit: int) -> str:
-    """Return roughly the last *limit* words of *text*."""
-
-    if limit <= 0 or not text:
-        return ""
-    matches = list(_WORD_RE.finditer(text))
-    if len(matches) <= limit:
-        return text.strip("\n")
-    start = matches[len(matches) - limit].start()
-    return text[start:].strip("\n")
-
-
-def head_words(text: str, limit: int) -> str:
-    """Return roughly the first *limit* words of *text*."""
-
-    if limit <= 0 or not text:
-        return ""
-    matches = list(_WORD_RE.finditer(text))
-    if len(matches) <= limit:
-        return text.strip("\n")
-    end = matches[limit - 1].end()
-    return text[:end].strip("\n")
 
 
 def _split_body(body: str) -> tuple[str, str]:

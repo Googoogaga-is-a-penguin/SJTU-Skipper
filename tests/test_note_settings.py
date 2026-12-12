@@ -1,26 +1,65 @@
-from types import SimpleNamespace
+import pytest
 
-from core.ui import UIManager
-from plugins.notes_pipeline.plugin import NotesPipelinePlugin
-from plugins.settings.store import SettingsService, SettingsStore
+from plugins.notes.pipeline import NotesPipeline
+from plugins.settings import SettingsService, SettingsStore
+from tests.support import plugin_context
+from tests.test_note_worker import WritingAgent
 
 
-def test_pipeline_registers_generation_settings(tmp_path):
+def test_notes_settings_save_and_validate_modes(tmp_path):
     settings = SettingsService(SettingsStore(tmp_path / "settings.json"))
-    services = {"settings": settings, "agent": SimpleNamespace()}
-    ctx = SimpleNamespace(
-        data_dir=tmp_path,
-        require=services.__getitem__,
-        register_service=services.__setitem__,
-        events=SimpleNamespace(on=lambda *args, **kwargs: None),
-        ui=UIManager(),
+    pipeline = NotesPipeline()
+    pipeline.setup(
+        plugin_context(
+            tmp_path, "notes", services={"settings": settings, "agent": WritingAgent()}
+        )
     )
-    pipeline = NotesPipelinePlugin()
-    pipeline.setup(ctx)
     try:
-        settings.set("instant-summarize.enabled", False)
-        settings.set("summarize.review_max_rounds", 3)
-        assert pipeline.setting("instant-summarize.enabled", True) is False
-        assert pipeline.setting("summarize.review_max_rounds", 0) == 3
+        values = {
+            "notes.chunks_enabled": False,
+            "notes.generation_mode": "abstract",
+            "notes.supplement_level": "extend",
+            "notes.review_max_rounds": 3,
+            "notes.system_prompt": "Writer instructions",
+        }
+        settings.update_values(values)
+        saved = SettingsStore(tmp_path / "settings.json")
+        assert {key: saved.get(key) for key in values} == values
+        for key, value in [
+            ("notes.generation_mode", "detailed"),
+            ("notes.supplement_level", "mentioned"),
+        ]:
+            with pytest.raises(ValueError):
+                settings.update_values({key: value})
+            assert settings.get(key) == values[key]
     finally:
         pipeline.teardown()
+
+
+def test_note_settings_hide_disabled_subsettings(tmp_path):
+    from tests.support import FakeSettings
+
+    settings = FakeSettings()
+    pipeline = NotesPipeline()
+    pipeline.setup(
+        plugin_context(
+            tmp_path, "notes", services={"settings": settings, "agent": WritingAgent()}
+        )
+    )
+    try:
+        assert settings.specs_map["notes.chunk_seconds"].visible_when == (
+            "notes.chunks_enabled",
+            (True,),
+        )
+        assert settings.specs_map["notes.review_max_rounds"].visible_when == (
+            "notes.review_enabled",
+            (True,),
+        )
+    finally:
+        pipeline.teardown()
+
+
+def test_note_plan_declares_prepare_output_ownership(note_env):
+    pipeline, _, _, _ = note_env
+    _, dependencies = pipeline._plan("lecture")
+    assert dependencies == ("prepare",)

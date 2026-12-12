@@ -1,18 +1,20 @@
 """Adapt lecture-video generation to the application's configured Manim role."""
 
-from core.agent_types import AgentRole, IpcMethod
+from core.agent_types import IPCMethod
 
 from .lecture_video.llm import GenerationTimeout, Settings
 
 MANIM_REQUEST_TIMEOUT = 600
+MANIM_ROLE = "manim_video"
 
 
 def configured_model(llm):
     """Resolve once for cache identity, while the runtime owns all credentials."""
-    catalog = llm.call(IpcMethod.CATALOG)
-    selection = catalog.get("roles", {}).get(AgentRole.MANIM_VIDEO)
+    catalog = llm.call(IPCMethod.CATALOG)
+    selection = catalog.get("roles", {}).get(MANIM_ROLE)
     if not selection:
-        raise RuntimeError("未找到 Manim 视频角色，请重启应用并检查「设置 → 模型」。")
+        error = catalog.get("role_errors", {}).get(MANIM_ROLE, {}).get("error")
+        raise RuntimeError(error or "请在「设置 → LLM」配置 Manim 视频角色。")
 
     provider = next(
         (entry for entry in catalog["providers"] if entry["id"] == selection["provider"]),
@@ -36,8 +38,8 @@ def configured_model(llm):
             raise RuntimeError("Manim 视频角色选择的模型仅支持文本，无法审核渲染截图。")
         limit = payload["max_tokens"]
         reply = llm.call(
-            IpcMethod.GENERATE,
-            role=AgentRole.MANIM_VIDEO,
+            IPCMethod.GENERATE,
+            role=MANIM_ROLE,
             messages=messages,
             max_tokens=min(limit, model.get("maxTokens") or limit),
             timeout_ms=timeout * 1000,

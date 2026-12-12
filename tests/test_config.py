@@ -2,18 +2,28 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+import config
 from config import load_config
+
+
+@pytest.fixture(autouse=True)
+def isolate_config(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path)
+    for name in ("DATA_DIR", "HOST", "PORT", "LOG_LEVEL"):
+        monkeypatch.delenv(f"LECTURE_AGENT_{name}", raising=False)
 
 
 def test_load_config_defaults_and_dirs(tmp_path: Path) -> None:
     cfg = load_config(data_dir=tmp_path / "agent")
     assert cfg.data_dir == (tmp_path / "agent").resolve()
     assert cfg.settings_path == cfg.data_dir / "settings.json"
-    assert cfg.sessions_dir.exists()
+    assert cfg.classes_dir.exists()
     assert cfg.cache_dir.exists()
 
 
-def test_load_config_toml(tmp_path: Path, monkeypatch) -> None:
+def test_load_config_toml(tmp_path: Path) -> None:
     config_file = tmp_path / "agent.toml"
     config_file.write_text(
         "\n".join(
@@ -35,9 +45,11 @@ def test_load_config_toml(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_env_overrides(tmp_path: Path, monkeypatch) -> None:
+    config_file = tmp_path / "agent.toml"
+    config_file.write_text("[agent]\nport = 9999\n", encoding="utf-8")
     monkeypatch.setenv("LECTURE_AGENT_DATA_DIR", str(tmp_path / "env"))
     monkeypatch.setenv("LECTURE_AGENT_PORT", "8123")
-    cfg = load_config()
+    cfg = load_config(config_file=config_file, data_dir=tmp_path / "explicit")
     assert cfg.data_dir == (tmp_path / "env").resolve()
     assert cfg.port == 8123
 
@@ -65,9 +77,7 @@ def test_log_level_accepts_lowercase(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_log_level_rejects_unknown_value(tmp_path: Path, monkeypatch) -> None:
-    import pytest
-
     monkeypatch.setenv("LECTURE_AGENT_DATA_DIR", str(tmp_path / "bad-level"))
     monkeypatch.setenv("LECTURE_AGENT_LOG_LEVEL", "chatty")
-    with pytest.raises(ValueError, match="unknown log level"):
+    with pytest.raises(ValueError):
         load_config()

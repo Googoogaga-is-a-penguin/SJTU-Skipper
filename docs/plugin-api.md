@@ -1,406 +1,325 @@
-# 插件开发 API
+# 插件开发与 HTTP API
 
-插件通过 `PluginContext` 访问流、事件、服务和界面．
+本文以 `src/core/plugin.py`、`src/core/scheduler/`、`src/api/server.py`、`src/api/schemas.py` 和前端 `pluginRegistry.ts` 为准．术语遵循 [术语表](terminology.md)．后端插件发布服务和注册任务，前端插件注册 Vue 页面；后端没有 `ctx.ui`、`ctx.streams` 或 Block 界面协议．
 
-## 1. 最小插件
+## 后端插件
+
+插件继承 `Plugin`，实现 `setup(self, ctx: PluginContext) -> None`．可选清理方法为 `teardown(self) -> None`，**不接收 `ctx`**．
+
+| 声明                                 | 契约                                                                         |
+| ------------------------------------ | ---------------------------------------------------------------------------- |
+| `id: str`                            | 非空且唯一的插件 ID．                                                        |
+| `requires: tuple[str, ...]`          | 必需插件 ID，不是服务名；缺失依赖或依赖成环时加载失败．                      |
+| `optional_requires: tuple[str, ...]` | 可选插件 ID；存在时先加载，不存在时不阻止加载．                              |
+| `provides: tuple[str, ...]`          | 插件发布的服务名称；服务对象应只暴露调用方需要的方法，不应直接发布插件实例． |
+
+`Runtime.add_plugin(plugin)` 和 `Runtime.load_plugin(plugin_or_spec)` 接受插件实例、插件类或字符串配置．`PluginManager` 按依赖顺序调用 `setup`．运行时动态卸载使用 `unload_plugin(plugin_id, cascade=False)`；仍有必需依赖方时，非级联卸载失败．`reload_plugin(plugin_id)` 需要可重新解析的原始配置，不能重载仅以实例注册的插件．
+
+### PluginContext
+
+| 成员                                  | 用途与签名                                                                                                       |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `plugin_id`, `data_dir`, `logger`     | 插件 ID、数据根目录、插件日志器．`data_dir` 不是某个阶段目录．                                                   |
+| `class_dir(class_id) -> Path`         | 创建并返回 `data_dir/classes/<class_id>/`．                                                                      |
+| `phase_dir(class_id, phase) -> Path`  | 创建并返回课次下的 `phases/<phase>/`．                                                                           |
+| `service(name) -> Any \| None`        | 获取可选服务；不存在时返回 `None`．                                                                              |
+| `require(name) -> Any`                | 获取必需服务；不存在时抛出 `ServiceNotFound`．                                                                   |
+| `register_service(name, obj) -> None` | 按当前插件归属发布服务．非空 `provides` 限制可发布的名称．                                                       |
+| `services`                            | 服务注册表；支持 `get(name)`、`require(name)`、`call(name, method, *args, **kwargs)`．跨插件访问受依赖声明限制． |
+| `events`                              | 当前插件所属的事件订阅入口．                                                                                     |
+| `meta`                                | 当前插件所属的元信息提供器注册入口．                                                                             |
+| `llm`                                 | 延迟解析 `llm` 服务的 `LLMProxy`，不是模型实例．                                                                 |
+| `scheduler`                           | 共享 `SchedulerEngine`．                                                                                         |
+| `log(level, message, **fields)`       | 输出带结构化字段文本的插件日志．                                                                                 |
+
+调用其他插件的服务前，应在 `requires` 或 `optional_requires` 中声明服务所属插件．服务名与插件 ID 可以不同，例如插件 `llm` 发布服务 `llm`，插件 `notes` 发布服务 `notes`．不得从另一个插件的内部属性取得服务．
+
+### 事件、设置与元信息
+
+```python
+subscription = ctx.events.on("example.changed", handler, priority=0)
+ctx.events.once("example.changed", handler)
+ctx.events.define("example.changed", "示例内容变更")
+ctx.events.emit("example.changed", class_id=class_id)
+subscription.cancel()
+ctx.meta.register("example", lambda: {"enabled": True})
+```
+
+事件处理器接收 `Event(type, payload, ts, event_id)`，可用 `event.get(key, default)` 读取字段．订阅默认归属当前插件；高 `priority` 先处理，同优先级按注册顺序处理．`meta` 提供器无参数，返回映射或字符串．
+
+设置通过 `ctx.require("settings")` 使用，不是 `PluginContext` 的独立字段：
+
+```python
+from core.settings_spec import SettingsSpec, SettingType
+
+settings = ctx.require("settings")
+settings.register(
+    SettingsSpec(
+        key="example.enabled",
+        label="启用示例",
+        type=SettingType.BOOL,
+        default=True,
+        group="示例",
+    ),
+    plugin_id=ctx.plugin_id,
+)
+enabled = settings.get("example.enabled")
+settings.set("example.enabled", False)
+```
+
+`SettingsSpec` 还支持 `nullable`、`section`、`description`、`options`、`order`、`placeholder`、`env`、`visible_when`、`hidden`、`readonly`、`action` 和 `button_label`．`set_many(values)` 先校验全部值，再一次保存；变更事件为 `settings.changed`，字段为 `key`、`old`、`new`．前端刷新事件 `settings.updated` 不携带完整设置，需要重新请求设置接口．
+
+### LLM 与 Agent
+
+插件使用 LLM 前声明 `llm` 依赖．公开代理包括：
+
+- `register_role(owner, role, title, *, input=("text",))`、`unregister_roles(owner)` 和 `list_roles()`．图像角色可声明 `input=("text", "image")`．
+- `call(method: IpcMethod, **params) -> dict` 和 `stream(method: IpcMethod, **params)`．`IpcMethod` 来自 `core.agent_types`，参数遵循 `src/agent_runtime/schemas.ts`，不是任意 HTTP 模型参数．
+- `cancel(session_id)` 和 `set_callback_handler(handler)`．
+
+需要文件工具、笔记审阅或用户追加消息时，使用 `ctx.require("agent")` 创建和运行 Agent 会话．`FileWorkspace(files, readonly=())` 将逻辑文件名映射到授权路径，未登记文件不得读写，只读文件不得写入．角色和 Agent 扩展应使用当前插件 ID 记录归属．
+
+## 调度、工作区与取消
+
+阶段由 `(class_id, phase)` 定位，内置阶段为 `prepare`、`note`、`ask`．插件用 `register_phase_factory(phase, factory)` 注册恢复函数；`factory(record: PhaseRecord)` 返回步骤组序列，启动时据此恢复未完成阶段．恢复所需信息应放在阶段 `meta` 中．
 
 ```python
 from core.plugin import Plugin, PluginContext
-from core.ui import Side
+from core.scheduler import StepContext, StepGroupSpec, StepSpec
 
 
-class MyPlugin(Plugin):
-    id = "my-plugin"
-    requires = ("settings", "llm")   # 插件 id，不是服务名
-    action_namespace = "my"          # 可选；UI action 前缀，缺省等于 id
+class ExampleService:
+    def __init__(self, ctx: PluginContext):
+        self.ctx = ctx
+
+    def groups(self, record=None):
+        return (StepGroupSpec(id="write", steps=(
+            StepSpec(
+                id="write-result",
+                runner=self.write,
+                writes=("result.txt",),
+                quota_fn=lambda step: {"example": 1},
+            ),
+        )),)
+
+    def start(self, class_id):
+        return self.ctx.scheduler.create_phase(class_id, "example", self.groups())
+
+    def write(self, step: StepContext):
+        if step.is_cancelled():
+            return
+        step.workspace.path("result.txt").write_text("示例结果\n", encoding="utf-8")
+
+
+class ExamplePlugin(Plugin):
+    id = "example"
+    requires = ("settings",)
+    provides = ("example",)
 
     def setup(self, ctx: PluginContext) -> None:
-        self.ctx = ctx
-        self.settings = ctx.require("settings")
-        self.llm = ctx.llm            # 项目 OMP 运行时
-
-        ctx.ui.add_tab(Side.RIGHT, "my-tab", "我的工具", icon="✦")
-        ctx.ui.add_toolbox_item(
-            "my-tab", "my-item", "快捷操作",
-            render=lambda: [{"type": "text", "text": "hello"}],
-        )
-        ctx.ui.add_page("my:page", "我的页面", render=self.render_page)
-        ctx.ui.register_action("my.action", self.on_action)
-        ctx.events.on("clock.tick", self.on_tick, plugin_id=self.id)
-
-    def render_page(self):
-        return [{"type": "markdown", "text": "# 标题\n\n$E=mc^2$"}]
-
-    def on_action(self, payload):
-        return {"ok": True, "message": "done"}
-
-    def on_tick(self, event):
-        pass
-
-    def teardown(self) -> None:
-        pass
+        service = ExampleService(ctx)
+        ctx.scheduler.register_pool(self.id, "example", "示例任务", default_limit=2)
+        ctx.scheduler.register_phase_factory("example", service.groups)
+        ctx.register_service("example", service)
 ```
 
-## 2. 流
+示例通过 `runtime.add_plugin(ExamplePlugin)` 注册；运行时启动后，可调用 `runtime.services.require("example").start(class_id)`．前端插件和 HTTP 路由不会因后端服务注册而自动生成．
 
-```python
-streams = ctx.streams.current
-audio = streams.audio
-video = streams.video
-transcript = streams.transcript
-visual = streams.visual
+### 任务声明
 
-audio.duration          # 精确秒数
-len(audio)              # 整秒（Python len 协议）
-audio.read(0, 10)       # PCM s16le
-audio.read_as_wav(0, 10)
-audio.wait_for(10, timeout=2)
+- `register_pool(owner, pool_id, title, *, default_limit)` 的 `default_limit` 为必填关键字参数．注册后自动出现整数设置 `pool.<pool_id>`；有效资源池限制至少为 1．
+- `StepSpec(id, runner, reads=(), writes=(), quota_fn=None, title="", meta={})` 定义一个步骤．`runner(step_context)` 同步运行；`quota_fn(step_context)` 返回 `{pool_id: amount}`．
+- `StepGroupSpec(id, steps, depends_on=())` 定义步骤组．`depends_on` 引用同阶段内的步骤组 ID；组 ID 必须唯一，依赖必须存在且不能成环．
+- `create_phase(class_id, phase, groups=None, *, depends_on=(), meta=None, replace_completed=False)` 创建阶段．`groups=None` 在后台调用已登记的准备函数和阶段工厂，完整步骤图建立后才开始执行．阶段依赖引用同课次下的阶段名称．显式 `replace_completed=True` 才能替换已完成或已有失败信息的非活动阶段．
+- 组内步骤的配额合计一次取得，步骤同时启动；组依赖完成后才能启动．一个步骤失败会通知组内其他步骤取消．
+- 状态只有 `pending`、`running`、`completed`，对应「未开始」「进行中」「已完成」．失败单独保存在步骤 `error`，不会产生 `failed` 调度状态．无运行中步骤组且全部未完成阶段均无法推进时，调度器取消这些阶段并发送一次错误 toast，不自动重试．
+- `register_phase_factory(phase, factory, *, prepare=None, on_initialized=None)` 登记步骤工厂、可取消的准备函数及初始化完成回调．准备函数接收阶段记录和 `PreparationContext`；完整步骤图安装后执行回调，再调度步骤组．
+- `StepContext.report_progress(completed, total=None, unit=None)` 上报实际进度．更新写入 `step.meta.progress`，包含 `completed`、可选 `total` 和 `unit`，按 0.5 秒节流，完成值立即发送．准备上下文使用同一接口，并用 `set_stage(stage)` 设置准备阶段．
 
-video.duration
-video.read_frames(0, 30)  # list[VideoFrame(index,start,end,data)]
-video.read(0, 30)         # 拼接 JPEG
+### 文件与草稿
 
-len(transcript)           # 片段数
-transcript[0].text
-transcript.text_since(10) # 从索引 10 开始的拼接文本
-transcript.char_count_since(10)
-transcript.snapshot_index()
-transcript.append("文字", start=1.0, end=2.0, source="stt")
+`FileSpec(phase, path)` 声明输入文件或目录；`writes` 仅声明当前阶段内的相对输出路径．路径不能离开根目录．配额函数只读输入，不复制输入；整组获准启动后才准备隔离工作区．目录输出逐文件使用写时复制和原子替换发布．
+
+| 文件范围     | 路径与行为                                                                                               |
+| ------------ | -------------------------------------------------------------------------------------------------------- |
+| 阶段工作区   | `data_dir/classes/<class_id>/phases/<phase>/`，保存已提交产出．                                          |
+| 步骤工作区   | `data_dir/tmp/<class_id>/<phase>/<step_id>-<uuid>/`，运行前复制声明输入，结束后删除．                    |
+| 同阶段输入   | 复制到步骤工作区的原相对路径．                                                                           |
+| 跨阶段输入   | 复制到 `_deps/<phase>/<path>`，设为只读．用 `workspace.read_path(spec)` 访问．                           |
+| 当前步骤输出 | 用 `workspace.path(path)` 定位；父目录需由运行器创建．成功且未取消时，仅提交 `writes` 中实际存在的文件． |
+| Agent 日志   | 仅在内存中保存，会话关闭时释放，不作为步骤产出．                                                         |
+
+步骤提交按文件原子替换，不是整个步骤组的一次事务；其他步骤失败或取消不会回滚已经提交的文件．重新生成完整笔记仍使用原阶段内的文稿路径，当前代码没有单独的修订目录、修订列表接口或修订 ID．Agent 文件变更用 `previous` 核对内容，防止覆盖会话外修改；不能据此推导出可读取的历史修订路径．
+
+阅读器列出的草稿 `path` 含 `<step_id>-<uuid>/` 前缀，读取内容时应原样传回．`/api/files` 的草稿参数则使用逻辑文件相对路径和独立 `step_id`，不使用这个目录前缀．
+
+### 取消与清理
+
+`StepContext` 提供 `class_id`、`phase`、`step_id`、`group_id`、`workspace`、`channel`、`cancel_event` 和 `runtime`．运行器应通过 `is_cancelled()` 检查取消，或用 `on_cancel(callback)` 注册终止操作；返回值是撤销回调的函数，使用后应在 `finally` 中调用．
+
+`run_process(command: list[str])` 启动子进程，捕获标准输出和标准错误；成功返回 `subprocess.CompletedProcess`，非零退出抛出 `CalledProcessError`．取消会杀死该进程；方法不通过 shell 执行命令．
+
+`channel.channel(name, maxsize=32)` 返回组内有界通道．`put(item, cancel_event)` 返回是否写入成功；`get(cancel_event)` 返回数据或 `EOF`，用 `is EOF` 判断结束．组结束、失败或取消时调度器关闭全部组内通道．
+
+`step_context.resources.acquire(key, factory)` 在一次阶段运行中共享资源．`factory` 返回上下文管理器；相同键只进入一次．调度器在阶段成功前统一退出资源；取消、失败和服务停止时也退出资源．`resources.cancel_event` 用于中断资源操作．资源获取和退出不持有调度锁，不能用业务收尾步骤代替资源清理．
+
+`cancel_phase(class_id, phase)` 通知活动步骤取消并等待退出，将该阶段及依赖该阶段的未开始阶段标记为已完成，在 `meta.cancelled` 中记录取消．取消保留已提交文件；`clear_phase_output(class_id, phase)` 才删除产出，并沿声明依赖递归清除下游产出和记录．目标或下游阶段未完成时，清空失败．
+
+插件 `teardown()` 必须停止自建线程、媒体来源、Agent 会话和外部连接．管理器随后移除所属事件订阅、元信息提供器、服务、设置声明、资源池、角色和 Agent 扩展．阶段恢复函数按 `plugins.<owner>.` 模块前缀识别归属；外部模块的恢复函数不能假定会自动移除．卸载不等于取消已有任务，不能以卸载替代阶段取消和资源退出．
+
+## 前端插件
+
+前端插件位于 `src/frontend/src/plugins/<id>/`，默认导出 `FrontendPlugin`．`setup(context)` 同步注册 Vue 组件；没有后端渲染函数或前端 `teardown` 接口．
+
+```typescript
+interface FrontendPlugin {
+  id: string;
+  setup(context: FrontendPluginContext): void;
+}
+
+interface FrontendPluginContext {
+  registerTab(tab: TabRegistration): void;
+  registerPage(page: PageRegistration): void;
+  registerCommand(command: CommandRegistration): void;
+  registerSelectionAction(action: SelectionActionRegistration): void;
+  registerSettingsSection(section: SettingsSectionRegistration): void;
+}
 ```
 
-规则：
+| 注册对象                      | 字段                                                                         |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| `TabRegistration`             | `id`, `title`, `side: "left" \| "right"`；可选 `order`, `component`．        |
+| `PageRegistration`            | `id`, `title`, `component`；可选 `menu: "course" \| "view" \| "debug"`．     |
+| `CommandRegistration`         | `id`, `title`, `run: () => void \| Promise<void>`；可选 `description`．      |
+| `SelectionActionRegistration` | `id`, `title`, `run: (context: SelectionContext) => void \| Promise<void>`． |
+| `SettingsSectionRegistration` | `id`, `title`, `component`；可选 `order`．                                   |
 
-- 追加片段后，片段内容不可变．音频流可丢弃 PCM 并推进时间轴．`audio.duration` 表示时间轴终点，保留区间由 `audio.buffered_ranges()` 返回．
-- 输入插件启动会话时调用 `ctx.streams.start_session(meta=...)`．
-- 音视频 `stream.appended` 按媒体时长合并通知，默认间隔分别为 0.5 秒和 1 秒．非空文字每次 append 都通知．
+`SelectionContext` 含 `text`、`before`、`after`、`classId`、`targetPath` 和可选 `parentQaId`．
 
-## 3. 事件
+`mountEnabledPlugins(enabledIds)` 清空已有注册，再按后端 `/api/bootstrap` 的启用插件列表加载．新插件需要加入 `pluginRegistry.ts` 的 `pluginLoaders`；没有前端加载器的后端插件会跳过，默认导出的 `id` 与加载器键不一致则报错．侧栏按 `order` 升序排列，设置分类按标题的 Unicode 字典序排列．
 
-```python
-ctx.events.on("my.event", handler, plugin_id=ctx.plugin_id, priority=0)
-ctx.events.once("my.event", handler)
-ctx.events.define("my.event", "说明")
-ctx.events.emit("my.event", value=1)
+## HTTP JSON 接口
+
+请求和响应使用 JSON，文件和媒体接口除外．请求字段以 `src/api/schemas.py` 为准；未特别说明时，下表的字段位于请求体中．这些接口没有统一的 `{data: ...}` 响应外壳，不应由客户端自行添加一层．
+
+### 通用失败
+
+| HTTP 状态 | 含义                                                                                           |
+| --------- | ---------------------------------------------------------------------------------------------- |
+| `400`     | 服务抛出 `ValueError` 或 `TypeError`，例如无媒体来源、无效设置、无效阶段排列、未知阅读器文档． |
+| `404`     | 服务抛出 `KeyError`，或文件、课次、日志不存在；非法文件路径也返回此状态．                      |
+| `409`     | 服务抛出 `RuntimeError`，例如重复调度、活动产出不能删除、Agent 不接受消息．                    |
+| `422`     | FastAPI 请求模型校验失败，例如缺少必填字段或枚举值无效．                                       |
+| `501`     | 已找到服务，但缺少路由要求的方法．                                                             |
+| `503`     | 路由需要的服务未加载．                                                                         |
+
+上述错误通常返回 `{"detail": ...}`；`422` 的 `detail` 为校验项列表．服务调用异常映射不是所有内部异常的兜底处理．
+
+### 系统与调度
+
+| 方法与路径                                                       | 请求及响应                                                                                                           |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/health`                                                | 返回 `{"ok": true, "started": bool}`．                                                                               |
+| `GET /api/bootstrap`                                             | 返回 `plugins`、`classes`、`scheduler`．`classes` 含已知课次的 `class_id` 与 `title`；资源池位于 `scheduler.pools`． |
+| `GET /api/scheduler/state`                                       | 返回 `SchedulerState`：`pools`、`phase_order`、`phases`．                                                            |
+| `POST /api/scheduler/phases/reorder`                             | `{"order": [{"class_id": "...", "phase": "prepare"}, ...]}`，必须为所有未完成阶段的严格排列；返回新状态．            |
+| `POST /api/scheduler/phases/{class_id}/{phase}/cancel`           | 无请求体，返回取消后的 `PhaseRecord`．不存在时 `404`．                                                               |
+| `DELETE /api/scheduler/classes/{class_id}/phases/{phase}/output` | 无请求体，清空本阶段及依赖阶段，返回 `{"ok": true}`；活动阶段返回 `409`．                                            |
+
+资源池项含 `id`、`title`、`default_limit`、`limit`、`used`．阶段项含 `class_id`、`phase`、`state`、`depends_on`、`groups`、`meta`；步骤组含 `id`、`state`、`depends_on`、`steps`；步骤含 `id`、`state`、`error`、`quota`、`reads`、`writes`、`meta`，并可带 `agent_session_id`．
+
+### 输入与媒体信息
+
+| 方法与路径                                 | 请求及响应                                                                                                                        |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/input/tree`                      | 返回 `tree`、已知 `classes`、来源错误 `errors`．首次读取可触发课程列表加载．                                                      |
+| `POST /api/input/refresh`                  | 无请求体，刷新课程列表并返回同一结构；部分来源错误可出现在 `errors` 中，不表示整个响应失败．                                      |
+| `GET /api/input/classes/{class_id}`        | 返回课次元信息及解析后的 `sources`、`streams`、`stream_parts`、`mode`．`resolve_media=false` 只读已有元信息，不解析视频地址．     |
+| `POST /api/input/classes/{class_id}/start` | `auto_note` 为布尔值．`false` 仅执行预处理，`true` 在预处理后自动生成笔记．                                                       |
+| `POST /api/input/manual`                   | `title`、`source` 必填；`kind` 为 `live` 或 `recording`；`auto_note` 控制预处理后是否生成笔记．来源可为路径或 URL，立即调度处理． |
+
+课程树父节点含 `id`、`label`、`children`；课次子节点含 `id`、`label`、`subtitle`、`live` 和 `action`．`action.action` 为 `input.open_class`，`action.value` 含 `id`、`kind`、`course`、`name`、`label`、`videos`、`live_id`．`stream_parts` 按节保存画面地址，`main` 为课堂画面，`screen` 为可选屏幕画面．手动本地来源返回本地媒体接口 URL．
+
+准备或手动启动成功先返回 `ok`、`class_id` 和已登记的 `phase`，不等待视频授权或时长探测．`phase.meta.initialization` 包含初始化状态、`stage`、进度和可选错误．完整步骤图就绪后再创建自动笔记阶段；步骤与阶段进度通过 `scheduler.updated` 更新．同阶段已调度或笔记仍在运行等冲突返回 `409`．
+
+### 阅读器、笔记与问答
+
+| 方法与路径                                  | 请求及响应                                                                                                                                                                                                 |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/reader/documents/{class_id}`      | 返回 `published`、`chunks`、`drafts` 三个文档数组．每项含 `key`、`title`、`path`、`phase`、`source_kind`，草稿另含 `step_id`．                                                                             |
+| `GET /api/reader/content`                   | 查询参数为 `class_id`、`source_kind`、`phase`、`path`，草稿还需 `step_id`；沿用文档项字段．返回 `markdown`、`qa_items`、`readonly`；草稿只读．                                                             |
+| `POST /api/notes/{class_id}/generate`       | 可传 `instruction: str \| null`；返回 `{"ok": true, "phase": ...}`．重复运行返回 `409`．                                                                                                                   |
+| `POST /api/ask/{class_id}`                  | `question` 必填；另有 `target_path`、`anchor_quote`、`before`、`after`、可选 `parent_qa_id` 和 `intensity: "instant" \| "research"`．返回 `ok` 与问答项 `data`，标识符为 `data.id`，初始状态为 `pending`． |
+| `POST /api/ask/{class_id}/{qa_id}/collapse` | `{"collapsed": bool}`，返回 `{"ok": true, "data": 问答项}`．                                                                                                                                               |
+| `DELETE /api/ask/{class_id}/{qa_id}`        | 递归删除指定问答和追问，返回 `ok` 与被删的根问答 `data`．                                                                                                                                                  |
+| `GET /api/stt/{class_id}`                   | 返回 `class_id`、`entries`、`items`；每条转写含 `start`、`end`、`text`．                                                                                                                                   |
+| `GET /api/vlm/{class_id}`                   | 同上，每条板书识别记录可另带 `image_path`．                                                                                                                                                                |
+
+问答的 `target_path` 必须指向阅读器列出的非草稿文档；空问题、未知文档或不存在的父问答返回 `400`．问答保存到 `phases/ask/qa.json`，不会写回笔记原文．问答状态为 `pending`、`done`、`error`，与调度任务状态不是同一枚举．
+
+每次生成创建独立的笔记写作 Agent 会话，已有笔记作为输入进入步骤工作区．会话记录不持久化，不支持恢复前一次会话．
+
+### 设置与模型配置
+
+| 方法与路径                                  | 请求及响应                                                                                                                                                                                       |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /api/settings`                         | 返回 `groups: [{name, items}]` 与 `values`．表单项含 `key`、`label`、`type`、`default`、`nullable`、`group`、`section`、`description`、`options`、`order`、`placeholder`、`hidden`、`readonly`． |
+| `PUT /api/settings`                         | `{"values": {"键": 值}}`，成功返回完整设置响应．校验失败不保存本批设置．                                                                                                                         |
+| `GET /api/llm/catalog`                      | 返回提供方与模型目录、角色定义、选择器、已解析角色、角色错误和登录状态．                                                                                                                         |
+| `PUT /api/llm/configuration`                | `{"models": {...}, "roles": {...}}`，整体校验并保存模型与角色定义，返回目录；校验失败保留原配置．                                                                                                |
+| `POST /api/llm/providers`                   | `id` 必填；可传端点地址、协议、认证类型、模型及 SDK 定义字段，如 `headers`、`compat`、`modelOverrides`．返回目录．                                                                               |
+| `DELETE /api/llm/providers/{provider_id}`   | 删除提供方后返回目录．                                                                                                                                                                           |
+| `POST /api/llm/discover`                    | `{"provider": "..."}`，返回 `base_url` 和 `models`．                                                                                                                                             |
+| `PUT /api/llm/models`                       | `{"provider": "...", "models": [...]}`，替换提供方模型定义后返回目录．                                                                                                                           |
+| `PUT /api/llm/roles`                        | `{"role": "...", "selector": "..."}`，保存角色选择器后返回目录．                                                                                                                                 |
+| `POST /api/llm/credentials`                 | `{"provider": "...", "api_key": "..."}`，保存凭据并返回服务结果．                                                                                                                                |
+| `DELETE /api/llm/credentials/{provider_id}` | 删除指定提供方的凭据，返回服务结果．                                                                                                                                                             |
+| `POST /api/llm/opencode/login`              | `{"provider": "...", "force": false}`，启动设备授权；`force: true` 重新开始授权．返回 `ok`、`message`、可选 `login`、`login_status`．                                                            |
+| `DELETE /api/llm/opencode/login`            | 取消当前授权，返回同类登录响应．                                                                                                                                                                 |
+
+目录字段包括 `providers`、`role_definitions`、`definitions`、`definition_schema`、`selectors`、`roles`、`role_errors`、`login`、`login_status`．提供方含 `id`、`api`、`auth`、`baseUrl`、`configured`、`source`、`models`．注意：保存请求用 `base_url`，目录提供方和模型定义用 `baseUrl`，不能互换．
+
+模型 `id` 必填，可选字段有 `name`、`api`、`baseUrl`、`reasoning`、`input`、`contextWindow`、`maxContextWindow`、`maxTokens`、`cost`、`headers`、`compat`、`thinking`．已解析角色含 `provider`、`model` 和可选 `thinkingLevel`；失败角色在 `role_errors` 中给出 `selector`、`error`，不能仅凭请求成功推断每个角色都可调用．登录信息含 `provider`、`uri`、`code`、`valid_for`．
+
+### 学情、偏好与 Agent 日志
+
+| 方法与路径                                                  | 请求及响应                                                                                             |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `GET /api/learning?q=...`                                   | `q` 为空时列出 `id`、`topic`、`level`、`evidence`；非空时返回检索结果．                                |
+| `POST /api/learning`                                        | `topic` 必填，`level`、`evidence` 默认为空字符串；返回 `id`、`created`、`topic`、`level`、`evidence`． |
+| `DELETE /api/learning/{record_id}`                          | 删除记录，成功响应为 JSON `null`．                                                                     |
+| `POST /api/learning/rebuild`                                | 清除向量缓存，后续检索重建；成功响应为 JSON `null`．                                                   |
+| `GET /api/preferences`                                      | 返回 `confirmed` 与 `pending`．已确认项含 `id`、`text`、`scopes`；待确认项含 `id`、`before`、`after`． |
+| `POST /api/preferences`                                     | `{"scope": "ask" 或 "notes", "text": "..."}`，返回 `{"ok": true}`．                                    |
+| `POST /api/preferences/{pref_id}/resolve`                   | `{"accept": bool}`，接受或拒绝建议，返回 `{"ok": true}`．                                              |
+| `DELETE /api/preferences/{pref_id}`                         | 删除偏好，返回 `{"ok": true}`．                                                                        |
+| `GET /api/agent/logs/{class_id}/{phase}/{step_id}`          | 返回 `step_id`、`state`、`agent_session_id`、`can_message`、`agents`；日志不存在返回 `404`．           |
+| `POST /api/agent/logs/{class_id}/{phase}/{step_id}/message` | `{"message": "..."}`，返回消息接收结果；仅 `can_message=true` 时可发送，否则 `409`．                   |
+
+`agents` 是以 Agent ID 为键的对象，各项含 `id`、`name`、`role`、`blocks`、`metrics`．执行记录项含 `id`、`kind`、`status`，可带 `text`、`name`、`arguments`、`result`、`seconds`．执行记录的状态不受三种调度任务状态限制．
+
+## 文件、媒体与 WebSocket
+
+| 方法与路径                                       | 行为与失败                                                                                                                                                |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/input/classes/{class_id}/media?part=0` | 从课次 `meta.json` 的 `sources` 读取指定本地文件；`part` 从 0 开始．课次、节或文件不存在，以及该来源是 HTTP URL 时，返回 `404`．                          |
+| `GET, HEAD /api/media?src=...`                   | 转发 SJTU 域名下的 HTTP/HTTPS 媒体；支持传递 `Range`、`If-Range` 和上游范围响应．协议或域名不允许时 `400`，连接上游失败时 `502`；上游 HTTP 状态原样返回． |
+| `GET /api/files/{class_id}/{phase}/{subpath}`    | 读取阶段工作区文件．提供查询参数 `step_id` 时改读活动步骤草稿，响应为二进制流；找不到文件或路径非法时 `404`．                                             |
+| `WS /ws`                                         | 连接后先发送一次调度状态，随后推送变更事件；客户端发送的文本不是命令协议．                                                                                |
+
+WebSocket 消息只有事件信封，不是裸状态或裸执行记录：
+
+```json
+{"type":"scheduler.updated","payload":{"pools":[],"phase_order":[],"phases":[]}}
 ```
 
-内置事件：
+| `type`                       | `payload` 语义                                                             |
+| ---------------------------- | -------------------------------------------------------------------------- |
+| `scheduler.updated`          | 完整 `SchedulerState`，不再额外嵌套 `state`．                              |
+| `agent.log.updated`          | 含 `class_id`、`phase`、`step_id` 的变更通知；收到通知后重新获取日志接口． |
+| `reader.updated`             | 通常含 `class_id`，提示重新获取文档列表或内容．                            |
+| `stt.updated`, `vlm.updated` | 含 `class_id`，提示重新获取对应识别记录．                                  |
+| `settings.updated`           | 空对象，提示重新获取设置或模型目录．                                       |
+| `toast`                      | 原样传递事件负载；由发布方提供提示字段，服务端不补全．                     |
 
-- `clock.tick`
-- `session.started` / `session.stopped`
-- `stream.appended` / `stream.sealed`
-- `settings.changed`
-- `ui.changed`
-- `agent.run.started` / `agent.run.ready` / `agent.delta` / `agent.reasoning` / `agent.message` / `agent.tool_call` / `agent.tool_result` / `agent.file` / `agent.execution` / `agent.reviewer` / `agent.run.finished` / `agent.error`
-- `vlm.segment` / `vlm.error`
-- `stt.partial` / `stt.segment` / `stt.anomaly` / `stt.error`
-- `input.status` / `input.error`
-
-## 4. 服务互调
-
-```python
-settings = ctx.require("settings")
-settings.get("my.enabled")
-
-summary = ctx.require("summarize")
-summary.start(session_id)
-# 等价的注册表调用
-ctx.services.call("summarize", "start", session_id)
-
-# 提供服务的插件声明 provides = ("my.service",)
-ctx.register_service("my.service", my_object)
-```
-
-约定：
-
-- 服务名包括 `settings`、`llm`、`agent`、`input`、`stt`、`vlm`、`notes-pipeline`、`summarize`、`instant-summarize` 和 `reader`．
-- `stt.status()` 返回供应商、服务地址/端点、模型、语言、会话 ID、音频时长、处理游标、覆盖时长、片段数、临时文字和失败区间等状态．
-- `stt.transcribe(start=None, end=None)` 同步处理保留 PCM 中尚未覆盖的区间．`start` 缺省为已调度游标，`end` 缺省为 `start + 120` 秒，并限制在音频终点内；区间按供应商单次请求上限切分（兼容服务 120 秒，Google v2 55 秒）．调用会追加转写、记录覆盖并推进已调度游标，返回 `ok/start/end/segments/chars/items`．
-- 服务调用使用公开服务对象，不导入插件实现．共享类型与枚举（`Side`、`BlockType`、`FormInputType`、`TaskState`、`StreamKind`、`MediaKind`、`SettingType`）从 `core` 导入．
-- `requires` 声明必需插件，控制加载顺序和服务访问权限．缺失必需插件时加载失败．`optional_requires` 声明可选插件；调用 `ctx.service(name)` 可取得服务或 `None`．
-
-## 5. LLM
-
-```python
-from core.agent_types import IpcMethod
-
-response = ctx.llm.call(
-    IpcMethod.GENERATE,
-    role="board_recognition",
-    messages=[{"role": "user", "content": "描述图中板书"}],
-)
-response["content"]
-response["usage"]
-
-for frame in ctx.llm.stream(IpcMethod.GENERATE, role="board_recognition", messages=messages):
-    if frame.get("name") == "llm.delta":
-        print(frame["data"]["text"])
-```
-
-- `llm` 服务提供项目 OMP 运行时的 `call`、`stream`、`cancel`、`close` 和 `session_transcript`．单次生成、交互会话、配置和鉴权共用该接口．文件任务由 `agent` 服务管理应用状态．
-- `call`/`stream` 的方法参数必须是 `IpcMethod` 成员（`generate`、`info`、`configure`、`catalog` 等）．配置读写必须走运行时方法，插件不直接解析或写入 `models.yml`/`roles.yml`．
-- `ctx.llm.session_transcript(session_id)` 返回可恢复会话的记录路径．会话仍活动、记录缺失或记录无法恢复时，返回 `None`．插件不能直接读取运行时目录．
-- 模型和思考级别来自 `roles.yml`．提供方、模型能力与兼容参数来自 `models.yml`．`api` 的可选值由安装的 OMP SDK 决定．
-- `ctx.llm.call(IpcMethod.INFO)` 返回角色、提供方状态和用量．Agent 会话创建时固定配置．
-- `IpcMethod.CATALOG` 返回结构化配置（提供方、模型能力、角色选择器、原始 YAML）．`PROVIDER_SET`、`PROVIDER_REMOVE`、`MODELS_SET`、`ROLE_SET` 提交结构化修改，校验通过才写盘并返回新的 catalog．`DISCOVER` 请求端点 `${baseUrl}/models`，返回归一化后的候选模型，不修改配置．
-- `stt` 通过供应商适配器使用独立协议：兼容 HTTP/WebSocket 服务，或 Google Cloud Speech-to-Text v2 REST．
-
-## 6. UI
-
-```python
-from core.ui import Side
-
-tab = ctx.ui.add_tab(Side.LEFT, "courses", "课程", icon="▤", order=10)
-item = ctx.ui.add_toolbox_item("courses", "courses.list", "我的课程", render=render_list,
-                               page_id="input:course:123")
-page = ctx.ui.add_page("input:course:123", "课程详情", render=render_page, closable=True)
-page.open()
-ctx.ui.register_command("input.manual", "手动播放", category="调试", page_id="input:manual")
-ctx.ui.refresh("reason")
-# 右侧面板顶部显示课程上下文
-ctx.ui.set_context_provider(lambda: {"title": "高等数学", "subtitle": "11-05 录播 处理中",
-                                     "state": "busy", "selected": True})
-```
-
-Block：
-
-```python
-{"type": "markdown", "text": "..."}
-{"type": "text", "text": "..."}
-{"type": "keyvalue", "items": [["课程", "复分析"], ["日期", "2026-11-01"]]}
-{"type": "table", "columns": ["节次", "时间"], "rows": [["第 9 节", "15:55"]]}
-# row_actions 为每一行生成按钮；keys 把该行字段并入 action 的 values
-{"type": "table", "columns": [{"key": "id", "label": "模型"}], "rows": [{"id": "flash"}],
- "row_actions": [{"label": "删除", "action": "llm.model.remove", "keys": ["id"],
-                  "value": {"provider": "opencode-go"}, "class": "btn btn-sm btn-danger"}]}
-{"type": "cards", "items": [{"title": "...", "subtitle": "...", "actions": [...]}]}
-{"type": "list", "items": [{"text": "...", "action": "x", "value": {...}}]}
-{"type": "buttons", "buttons": [{"label": "刷新", "action": "input.refresh"}]}
-{"type": "form", "fields": [
-    {"name": "url", "label": "直播 URL", "type": "text", "placeholder": "https://..."}
-], "action": "input.play_url", "submit_label": "开始"}
-# 字段可选：visible_when 按同表单字段值显隐；rows 指定 textarea 行数；
-# type=action 的字段渲染按钮，value 作为按钮数据，button_class 覆盖样式
-{"type": "form", "fields": [
-    {"name": "auth", "label": "鉴权", "type": "select", "options": ["apiKey", "oauth"]},
-    {"name": "key", "label": "API Key", "type": "password",
-     "visible_when": {"key": "auth", "values": ["apiKey"]}},
-], "action": "llm.provider.save"}
-{"type": "log", "lines": [{"time": "12:00", "text": "..."}]}
-{"type": "image", "src": "/api/artifacts/<session>/vlm/000030-000060.jpg"}
-{"type": "tabs", "tabs": [{"title": "知识", "active": True, "blocks": [...],
-                          "meta": {"doc_key": "knowledge", "path": "...", "owner": "summarize",
-                                   "page_id": "reader:my-page", "selection_actions": [...]}}]}
-{"type": "progress", "value": 0.42, "label": "处理进度"}
-# 切换开关时，action 的 values 包含 {"enabled": true/false}
-{"type": "switch", "label": "分段笔记", "checked": True,
- "action": "instant-summarize.toggle"}
-# 内联问答对（reader 渲染成可折叠、可删除的独立组件）
-{"type": "qa", "id": "qa-1a2b3c4d", "ts": "2026-11-10 14:03", "status": "done",
- "intensity": "research", "collapsed": True,
- "question": "...", "answer": "...", "question_html": "...", "answer_html": "...",
- "path": "/data/sessions/<sid>/notes/note_knowledge.md",
- "delete_action": "reader.qa_delete", "collapse_action": "reader.qa_collapse"}
-# player：两路视频（m3u8 走 hls.js，flv 走 mpegts.js，其余原生播放）
-{"type": "player", "sources": [{"key": "main", "label": "课堂", "src": "https://.../main.m3u8"},
-                              {"key": "screen", "label": "屏幕", "src": "...", "muted": True}],
- "live": False, "processing": False, "finished": False, "queued": False,
- "start_action": "input.start_processing", "pause_action": "input.pause_processing"}
-```
-
-Action：
-
-```python
-ctx.ui.register_action("my.action", handler)
-
-def handler(payload: dict):
-    # payload 还包含 page_id / item_id
-    return {"ok": True, "message": "...", "refresh": True, "open_page": "my:page"}
-
-
-def device_login(payload: dict):
-    # open_url 让浏览器新开一个外部标签页（设备授权等），页面里仍需给出可复制链接
-    return {"ok": True, "message": "已生成授权链接", "refresh": True,
-            "open_url": "https://example.com/device?code=ABCD"}
-```
-
-返回 `refresh=True` 会让前端重新拉取 state．长任务需在后台执行，action 立即返回．`open_page` 打开应用内页面，`open_url` 打开外部链接（仅 `http`/`https`），两者可同时使用．
-
-Action 归属：
-
-- action id 必须以插件的命名空间开头，后接 `.`．命名空间默认是插件 id，可用 `action_namespace` 指定．插件不能以其他插件的 id 注册 action，也不能重复注册同一个 action id．
-- `ctx.ui.unregister_action(action_id)` 只允许移除本插件注册的 action．
-- `ctx.ui.action_owner(action_id)` 返回注册方插件 id 或 `None`，`ctx.ui.has_action(action_id)` 判断是否存在．
-- 驱动其他插件的 action 时，用 `uses_actions = ("other.action",)` 声明．如果声明的 action 不存在，或注册方未加载，插件加载失败．
-- 运行时再次确认：目标 action 不存在时不要构造失效的交互控件，例如省略 `send_action`．
-
-`agent_activity` 使用精确 SDK 会话 ID 发送消息：
-
-```python
-{"type": "agent_activity", "id": "my-log",
- "send_action": "agent.message", "send_values": {},
- "agents": [{"id": session.id, "session_id": session.id, "role": "main",
-             "label": "Agent", "status": "running", "blocks": []}]}
-```
-
-发送 action 收到 `{agent_session_id, message, **send_values}`．笔记使用 `notes-pipeline.message`，`send_values` 包含课堂 `session_id`，由流水线判断是否恢复主写作．控件 ID、角色和 SDK 会话 ID 不得混用．
-
-### 6.1 reader：选中菜单与内联问答
-
-```python
-reader = ctx.require("reader")
-
-# owner 决定文档显示哪些页面级菜单项
-page_id = reader.show(title="笔记", docs=docs, active="knowledge",
-                      page_key=session_id, owner="my-plugin")
-
-# 页面级菜单项按页面和 owner 匹配
-reader.register_selection_action(
-    page_id,
-    {"id": "my.ask", "label": "提问", "icon": "💬", "kind": "prompt",
-     "action": "my.ask", "placeholder": "针对选中的内容提问"},
-    owner="my-plugin",
-)
-
-# 全局菜单项适用于所有 reader 页面
-reader.register_selection_action(
-    "",
-    {"id": "ask.ask", "label": "提问", "kind": "prompt", "action": "ask.ask",
-     "intensities": [{"value": "instant", "label": "快速"},
-                      {"value": "research", "label": "研究"}]},
-    owner="ask",
-)
-
-# 问答块由 reader 做确定性写入；插件只负责产生回答文本
-created = reader.qa_begin(path, question="为什么？", selection=selection,
-                          intensity="research")
-context = reader.qa_context(path, created["id"], before_words=2000, after_words=2000,
-                        history_words=1000)
-answer = my_agent_answer(...)          # 只读 agent，不写文件
-reader.qa_finish(path, created["id"], answer=answer, status="done",
-                 collapsed=True)       # collapsed 持久化到块 meta
-reader.qa_set_collapsed(path, created["id"], False)
-```
-
-- `docs` 中每项包含 `key`、`label` 和 `path`．`path` 指向文稿文件，`owner` 可按文稿覆盖．
-- `kind="prompt"` 先显示输入框．配置 `intensities` 时显示强度选择．提交的 values 包含 `{doc_key, path, selection, question, intensity, page_id}`．
-- `qa_begin` 在选中段落下方插入 `pending` 块．未找到选中内容时，问答块追加到文末．`qa_finish` 更新同一块的回答、`status` 和 `collapsed`．
-- `reader.qa_collapse` 接收 `{path, id, collapsed}`，返回 `refresh=false`．`reader.qa_delete` 接收 `{path, id}`．
-- 页面级项按文档 owner 过滤．全局项不按 owner 过滤，action 需检查文档是否可用．
-- 流式展示使用 `ctx.ui.notify("qa.live", payload)`．payload 包含 `path`、`id` 和流式增量，结束时包含 `status`、`answer_html` 和 `collapsed`．前端直接更新问答块．
-
-UI 注册表提供通用 action `ui.open_page`：
-
-```python
-{"type": "buttons", "buttons": [
-    {"label": "打开笔记页", "action": "ui.open_page",
-     "value": {"page_id": "my:page"}}
-]}
-```
-
-## 7. 设置
-
-```python
-from core.settings_spec import SettingType, SettingsSpec
-
-settings = ctx.require("settings")
-settings.register(SettingsSpec(
-    key="my.api_key",
-    label="API Key",
-    type=SettingType.SECRET,
-    default="",
-    group="My Plugin",
-    description="...",
-))
-value = settings.get("my.api_key")
-settings.set("my.api_key", "new")
-```
-
-- `type` 必须是 `SettingType` 成员（`SettingType.SECRET`、`SettingType.INT` 等），字符串形式会被拒绝．
-- secret 在 UI 和公开输出中掩码，内部 `get` 返回真实值．
-- `env=("ENV_NAME",)`：注册时，如果设置尚未存储，则读取环境变量并写入 `settings.json`．
-- `visible_when=("other.key", (value, ...))`：仅当另一个设置取指定值时显示该字段．
-- `group_note="..."`：显示在该设置分组表单上方．
-- `hidden=True`：持久化但不在表单显示．
-- `readonly=True`：只读展示，保存时忽略．
-- `type=SettingType.ACTION, action="..."`：渲染为按钮，点击调用对应 UI action．
-- 设置变化发 `settings.changed`．
-
-LLM 设置使用独立的 `models.yml` 与 `roles.yml` 编辑区，不注册模型、密钥或 YAML 字符串的标量设置．两份文件保存在 `data_dir/llm_runtime/`，保存前一起检查．角色支持 `provider/model:level`、`@role` 和缺省继承 `default`．
-
-API key 按提供方写入项目 OMP `AuthStorage`（`llm_runtime/credentials.db`）．OpenCode 登录、刷新和登出也使用同一凭据存储．无鉴权服务明确设置 `auth: none`．设置页不回显凭据，普通插件 secret 仍按上述接口管理．
-
-## 8. Agent
-
-```python
-from core.agent_types import AgentProfile, AgentTool
-from core.workspace import FileWorkspace
-
-agent = ctx.require("agent")
-agent.register_agent(AgentProfile(
-    name="my.reader",
-    role="ask_research",
-    system_prompt="根据授权文件回答课堂问题．",
-    tools=[AgentTool("read"), AgentTool("grep"), AgentTool("glob")],
-))
-
-workspace = FileWorkspace(
-    {"notes.md": "/path/notes.md", "source.md": "/path/source.md"},
-    readonly=("notes.md", "source.md"),
-)
-info = agent.create_session(name="my-reader", agent="my.reader", workspace=workspace)
-result = agent.run(info.id, "解释这一段", on_event=lambda event: print(event))
-
-# 写作会话只允许修改列出的文稿．
-writer = agent.create_session(
-    name="my-writer",
-    role="note_writer",
-    system_prompt="根据完整来源维护笔记．",
-    workspace=FileWorkspace(
-        {"notes.md": "/path/notes.md", "source.md": "/path/source.md"},
-        readonly=("source.md",),
-    ),
-    tools=["read", "grep", "glob", "edit", "write"],
-)
-agent.cancel(writer.id)
-agent.close(writer.id)
-```
-
-工具使用 OMP 的 schema 和动态描述．调用方声明工具名：
-
-| 工具    | 行为                                     |
-| ------- | ---------------------------------------- |
-| `read`  | 读取授权文件，支持路径选择器、范围和快照 |
-| `grep`  | 按正则搜索授权工作区                     |
-| `glob`  | 列出授权工作区文件                       |
-| `edit`  | 修改授权可写文稿，检查编辑目标与快照     |
-| `write` | 完整写入授权可写文稿                     |
-
-`FileWorkspace` 声明文件映射和只读文件．工具使用工作区内的相对路径．运行时拒绝绝对路径、URI、目录逃逸和符号链接．只读会话需将 `tools` 限制为 `read/grep/glob`．
-
-`create_session`、`reopen` 和 `get_session` 返回不可变的 `AgentSessionInfo`．`step` 从 0 开始，运行结束后记录 SDK 返回的步数．运行中的状态以 `agent.*` 事件为准．会话仍活动时，`reopen` 失败．
-
-`agent.session_workspace(session_id)` 返回会话文件映射的副本，不复制文稿内容．修改传入或返回的文件映射，不会改变会话授权的路径或只读标记．`meta` 只向运行时传递选项，例如 `review`．
-
-`on_event` 接收 `AgentEvent`，事件名见第 3 节．文稿变化触发 `agent.file`，应用在 publication lock 内写回授权文件并刷新预览．
-
-`message(session_id, message)` 返回 `{accepted, reason?}`．消息只进入活动 run，立即中断目标回合并在同一任务中继续；`agent.run.ready` 表示开始接纳．关闭目标拒绝消息，不创建空会话．`cancel` 终止整个任务；`close` 取消执行并释放会话．SDK 保存模型历史，Python 的显示记录用于界面展示．
-
-`reopen(session_id, *, name, workspace, system_prompt, role, tools, meta)` 恢复已关闭的会话．指针或 transcript 缺失时失败，不回退到创建．业务所有者负责重新进入原任务流程；笔记流水线只恢复已发布主写作，完成分段、审阅和问答不恢复．
-
-`can_resume(session_id)` 返回 `(bool, reason)`：会话仍活动或运行时已无可用 transcript 时为 `False`．恢复前用它判断，不要直接读取运行时目录．
-
-## 9. 文件与数据目录
-
-```python
-ctx.data_dir                         # data/agent
-ctx.session_dir()                    # data/agent/sessions/<session_id>
-ctx.session_dir("other-session")     # 指定会话
-```
-
-会话产物包括 `notes/` 下的文稿和 `vlm/` 下的融合图．
-
-## 10. 测试
-
-- 测试通过 `llm=` 注入脚本化服务，避免访问外网．
-- 事件异步分发，断言前调用 `runtime.bus.flush(2.0)`．
-- 线程型插件在 `teardown` 中必须停止并 join．
+WebSocket 不提供历史重放或确认游标．客户端应先取得 HTTP 初始数据，再根据通知刷新相关资源；断线重连后重新读取所需状态．

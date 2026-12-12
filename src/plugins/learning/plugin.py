@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+
+from core.plugin import Plugin, PluginContext
+
+from .embeddings import EmbeddingClient, EmbeddingError, EmbeddingSettings
+from .extensions import register as register_extensions
+from .store import Assessment, LearningError, LearningStore, Level, Record, VectorSpace
+
+
+class LearningService:
+    def __init__(self, plugin: LearningPlugin) -> None:
+        self._plugin = plugin
+
+    def records(self) -> list[Record]:
+        return self._plugin.store.records()
+
+    def search(
+        self, query: str, *, keywords: Sequence[str] = (), limit: int = 5
+    ) -> list[dict[str, Any]]:
+        return self._plugin.search_records(query, keywords=keywords, limit=limit)
+
+    def upsert(
+        self,
+        topic: str,
+        level: str | Level,
+        evidence: str,
+        *,
+        record_id: int | None = None,
+    ) -> dict[str, Any]:
+        assessment = _assessment(topic, level, evidence)
+        saved_id, created = self._plugin.store.upsert(assessment, record_id=record_id)
+        return {
+            "id": saved_id,
+            "created": created,
+            "topic": assessment.topic,
+            "level": assessment.level.value,
+            "evidence": assessment.evidence,
+        }
+
+    def delete(self, record_id: int) -> None:
+        self._plugin.store.remove(record_id)
+
+    def rebuild(self) -> None:
+        self._plugin.store.clear_vectors()
+
+
+class LearningPlugin(Plugin):
+    id = "learning"
+    requires = ("settings", "agent")
+    optional_requires = ("ask", "notes")
+    provides = ("learning",)
+
+    def setup(self, ctx: PluginContext) -> None:
+        self.ctx = ctx
+        self.store = LearningStore(ctx.data_dir / self.id / "assessments.sqlite3")
+        self._embedding_settings = EmbeddingSettings(ctx)
+        self._encoder = EmbeddingClient()
+        self._service = LearningService(self)
+        ctx.register_service(self.id, self._service)
+        register_extensions(self)
+
+    def teardown(self) -> None:
+        self._encoder.close()
+        self.store.close()
+
+    def search_records(
+        self,
+        query: str,
+        *,
+        keywords: Sequence[str] = (),
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        generation = self.store.begin_search()
+        if generation is None:
+            return []
+        config = self._embedding_settings.optional_snapshot()
+        if config is None:
+            records = self.store.all_records(generation)
+            scores = _substring_scores(records, query, keywords)
+            indices = [idx for idx, score in enumerate(scores) if score > 0.0]
+            order = sorted(indices, key=lambda idx: (-scores[idx], idx))[:limit]
+            return [_result(records[idx], float(scores[idx])) for idx in order]
+
+        try:
+            query_batch = self._encoder.embed(config, [query])
+            query_vector = query_batch.vectors[0]
+            space = VectorSpace(
+                config.base_url, config.model, query_batch.model, len(query_vector)
+            )
+            indexed = self.store.indexed_records(space, generation)
+            missing = [record for record, blob in indexed if blob is None]
+            if missing:
+                batch = self._encoder.embed(
+                    config, [record.assessment.topic for record in missing]
+                )
+                if (
+                    batch.model != space.response_model
+                    or batch.vectors.shape[1] != space.dimensions
+                ):
+                    raise EmbeddingError("搜索失败：向量端点返回的模型或维数不一致．")
+                self.store.save_vectors(
+                    space,
+                    generation,
+                    (
+                        (
+                            record.id,
+                            record.assessment.topic,
+                            vector.astype("<f4", copy=False).tobytes(),
+                        )
+                        for record, vector in zip(missing, batch.vectors, strict=True)
+                    ),
+                )
+                indexed = self.store.indexed_records(space, generation)
+        except EmbeddingError as error:
+            if "模型或维数不一致" in str(error) or not keywords:
+                raise
+            records = self.store.all_records(generation)
+            scores = _substring_scores(records, query, keywords)
+            indices = [idx for idx, score in enumerate(scores) if score > 0.0]
+            order = sorted(indices, key=lambda idx: (-scores[idx], idx))[:limit]
+            return [_result(records[idx], float(scores[idx])) for idx in order]
+
+        matched = [(record, blob) for record, blob in indexed if blob is not None]
+        if not matched:
+            return []
+        matrix = np.empty((len(matched), space.dimensions), dtype=np.float32)
+        for index, (_, blob) in enumerate(matched):
+            matrix[index] = np.frombuffer(blob, dtype="<f4")
+        dense_scores = (matrix @ query_vector).astype(np.float64)
+        records = [record for record, _ in matched]
+        keyword_scores = _substring_scores(records, query, keywords)
+        if np.any(keyword_scores > 0.0):
+            dense_order = np.argsort(-dense_scores, kind="stable")
+            dense_rank = np.empty(len(matched), dtype=np.float64)
+            dense_rank[dense_order] = np.arange(len(matched), dtype=np.float64)
+            keyword_order = np.argsort(-keyword_scores, kind="stable")
+            keyword_rank = np.empty(len(matched), dtype=np.float64)
+            keyword_rank[keyword_order] = np.arange(len(matched), dtype=np.float64)
+            rrf = 1.0 / (60.0 + dense_rank) + np.where(
+                keyword_scores > 0.0, 1.2 / (60.0 + keyword_rank), 0.0
+            )
+            scores = (
+                0.5 * dense_scores
+                + 0.5 * np.minimum(1.0, keyword_scores / 2.5)
+                + 10.0 * rrf
+            )
+        else:
+            scores = dense_scores
+        order = np.argsort(-scores, kind="stable")[:limit]
+        return [_result(records[idx], float(scores[idx])) for idx in order]
+
+
+def _assessment(topic: str, level: str | Level, evidence: str) -> Assessment:
+    if (
+        not isinstance(topic, str)
+        or not topic.strip()
+        or not isinstance(evidence, str)
+        or not evidence.strip()
+    ):
+        raise LearningError("知识点和判断依据不能为空．")
+    try:
+        parsed_level = level if isinstance(level, Level) else Level(level)
+    except ValueError:
+        raise LearningError("掌握程度无效．") from None
+    return Assessment(topic.strip(), parsed_level, evidence.strip())
+
+
+def _result(record: Record, score: float) -> dict[str, Any]:
+    return {
+        "id": record.id,
+        "topic": record.assessment.topic,
+        "level": record.assessment.level.value,
+        "evidence": record.assessment.evidence,
+        "score": score,
+    }
+
+
+def _substring_scores(
+    records: Sequence[Record], query: str, keywords: Sequence[str]
+) -> np.ndarray:
+    needles = list(
+        dict.fromkeys(
+            text.strip().casefold() for text in (query, *keywords) if text.strip()
+        )
+    )
+    scores = np.zeros(len(records), dtype=np.float64)
+    for index, record in enumerate(records):
+        topic = record.assessment.topic.strip().casefold()
+        evidence = record.assessment.evidence.casefold()
+        for needle in needles:
+            if needle == topic:
+                scores[index] += 3.0
+            elif needle in topic:
+                scores[index] += 2.0 + 0.5 * min(1.0, len(needle) / max(len(topic), 1))
+            elif len(topic) >= 2 and topic in needle:
+                scores[index] += 1.6
+            if needle in evidence:
+                scores[index] += 0.8
+    return scores
+
+
+__all__ = ["LearningPlugin", "LearningService"]

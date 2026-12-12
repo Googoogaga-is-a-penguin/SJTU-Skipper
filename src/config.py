@@ -39,11 +39,10 @@ class AppConfig:
     enable_input: bool = True
     enable_stt: bool = True
     enable_vlm: bool = True
-    enable_summarize: bool = True
-    enable_instant_summarize: bool = True
+    enable_notes: bool = True
     config_file: Path | None = None
 
-    def resolve(self) -> "AppConfig":
+    def resolve(self) -> AppConfig:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
         return self
 
@@ -52,15 +51,15 @@ class AppConfig:
         return self.data_dir / "settings.json"
 
     @property
-    def sessions_dir(self) -> Path:
-        return self.data_dir / "sessions"
+    def classes_dir(self) -> Path:
+        return self.data_dir / "classes"
 
     @property
     def cache_dir(self) -> Path:
         return self.data_dir / "cache"
 
     def ensure_dirs(self) -> None:
-        for path in (self.data_dir, self.sessions_dir, self.cache_dir):
+        for path in (self.data_dir, self.classes_dir, self.cache_dir):
             path.mkdir(parents=True, exist_ok=True)
 
 
@@ -96,12 +95,7 @@ def load_config(
         cfg.enable_input = _coerce_bool(section.get("enable_input"), cfg.enable_input)
         cfg.enable_stt = _coerce_bool(section.get("enable_stt"), cfg.enable_stt)
         cfg.enable_vlm = _coerce_bool(section.get("enable_vlm"), cfg.enable_vlm)
-        cfg.enable_summarize = _coerce_bool(
-            section.get("enable_summarize"), cfg.enable_summarize
-        )
-        cfg.enable_instant_summarize = _coerce_bool(
-            section.get("enable_instant_summarize"), cfg.enable_instant_summarize
-        )
+        cfg.enable_notes = _coerce_bool(section.get("enable_notes"), cfg.enable_notes)
         cfg.config_file = candidate
 
     if data_dir is not None:

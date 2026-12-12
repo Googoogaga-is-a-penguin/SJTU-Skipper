@@ -1,5 +1,4 @@
 import { streamSimple } from "@oh-my-pi/pi-ai";
-import { setTimeout as delay } from "node:timers/promises";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type {
   Model,
@@ -8,15 +7,9 @@ import type {
   ImageContent,
   TextContent,
   SimpleStreamOptions,
+  AssistantMessage,
 } from "@oh-my-pi/pi-ai";
-import {
-  AgentRole,
-  ReasoningMode,
-  RuntimeEvent,
-  type Emit,
-  generateInputSchema,
-  validate,
-} from "./schemas";
+import { ReasoningMode, RuntimeEvent, type Emit, type GenerateInput } from "./schemas";
 
 enum AttemptOutcome {
   THINKING_LOOP = "thinking_loop",
@@ -26,16 +19,17 @@ enum AttemptOutcome {
 
 enum GenerationErrorCode {
   THINKING_LOOP = "thinking_loop",
+  TRANSIENT_PROVIDER = "transient_provider",
 }
 
 export async function generate(
   model: Model<Api>,
   apiKey: SimpleStreamOptions["apiKey"],
-  params: unknown,
+  input: GenerateInput,
   emit: Emit,
   signal: AbortSignal,
+  onAttempt?: (message: AssistantMessage, durationMs: number) => void,
 ) {
-  const input = validate(generateInputSchema, params, "generation input");
   const systemPrompts = input.system_prompt ? [input.system_prompt] : [];
   const messages: Message[] = [];
   for (const message of input.messages) {
@@ -94,34 +88,38 @@ export async function generate(
         : input.reasoning,
     forceReasoningOff: input.reasoning === ReasoningMode.OFF,
   };
-  const board = (input.role ?? AgentRole.BOARD_RECOGNITION) === AgentRole.BOARD_RECOGNITION;
-  let attempts = 0;
-  let result;
+  const board = messages.some(
+    (message) =>
+      Array.isArray(message.content) && message.content.some((part) => part.type === "image"),
+  );
+  let result: AssistantMessage;
   if (board) {
-    const maxAttempts = input.loop_max_attempts ?? 3;
-    for (;;) {
-      signal.throwIfAborted();
-      const events = streamSimple(model, context, options);
-      for await (const _event of events) {
-      }
-      result = await events.result();
-      ++attempts;
-      const loop =
-        result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop);
-      emit(RuntimeEvent.LLM_ATTEMPT, {
-        attempt: attempts,
-        outcome: loop
-          ? AttemptOutcome.THINKING_LOOP
-          : result.stopReason === "error" || result.stopReason === "aborted"
-            ? AttemptOutcome.ERROR
-            : AttemptOutcome.SUCCESS,
-        ...(result.errorMessage ? { error: result.errorMessage } : {}),
-      });
-      if (!loop || attempts >= maxAttempts) break;
-      await delay(Math.min(500 * 2 ** (attempts - 1), 8000), undefined, { signal });
-    }
     signal.throwIfAborted();
-    if (result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop)) {
+    const started = Date.now();
+    const events = streamSimple(model, context, options);
+    for await (const _event of events) {
+    }
+    result = await events.result();
+    onAttempt?.(result, Date.now() - started);
+    const thinkingLoop =
+      result.stopReason === "error" && AIError.is(result.errorId, AIError.Flag.ThinkingLoop);
+    emit(RuntimeEvent.LLM_ATTEMPT, {
+      attempt: 1,
+      outcome: thinkingLoop
+        ? AttemptOutcome.THINKING_LOOP
+        : result.stopReason === "error" || result.stopReason === "aborted"
+          ? AttemptOutcome.ERROR
+          : AttemptOutcome.SUCCESS,
+      ...(result.errorMessage ? { error: result.errorMessage } : {}),
+    });
+    signal.throwIfAborted();
+    const errorId = result.stopReason === "error" ? AIError.classifyMessage(result) : 0;
+    const loop = AIError.is(errorId, AIError.Flag.ThinkingLoop);
+    // The provider owns request retries. Only temporary service failures can leave a gap.
+    const transient =
+      (AIError.is(errorId, AIError.Flag.Transient) || AIError.is(errorId, AIError.Flag.Timeout)) &&
+      !(errorId & (AIError.Flag.AuthFailed | AIError.Flag.UsageLimit | AIError.Flag.AccountPolicy));
+    if (loop || transient) {
       return {
         content: "",
         model: result.model,
@@ -129,19 +127,22 @@ export async function generate(
         finish_reason: result.stopReason,
         usage: result.usage,
         error: {
-          code: GenerationErrorCode.THINKING_LOOP,
-          message: `VLM transcription repeated after ${attempts} attempts`,
-          attempts,
+          code: loop ? GenerationErrorCode.THINKING_LOOP : GenerationErrorCode.TRANSIENT_PROVIDER,
+          message: loop
+            ? "VLM transcription repeated after SDK recovery"
+            : (result.errorMessage ?? "Board recognition service unavailable"),
         },
       };
     }
   } else {
+    const started = Date.now();
     const events = streamSimple(model, context, options);
     for await (const event of events) {
       if (event.type === "text_delta") emit(RuntimeEvent.LLM_DELTA, { text: event.delta });
       if (event.type === "thinking_delta") emit(RuntimeEvent.LLM_REASONING, { text: event.delta });
     }
     result = await events.result();
+    onAttempt?.(result, Date.now() - started);
   }
   if (result.stopReason === "error" || result.stopReason === "aborted")
     throw new Error(result.errorMessage ?? result.stopReason);

@@ -23,7 +23,7 @@ from typing import Any
 
 import httpx2
 
-from .errors import SttError
+from .errors import STTError
 
 SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 _REFRESH_SKEW_SECONDS = 60
@@ -62,7 +62,7 @@ class _HttpxRequest:
                 timeout=timeout or 60.0,
             )
         except httpx2.HTTPError as exc:
-            raise SttError(f"获取 Google OAuth token 失败：{exc}") from exc
+            raise STTError(f"获取 Google OAuth token 失败：{exc}") from exc
         return _AuthResponse(
             response.status_code,
             dict(response.headers),
@@ -121,7 +121,7 @@ class GoogleTokenProvider:
                 credentials.refresh(_HttpxRequest(self._client))
             token = getattr(credentials, "token", None)
             if not token:
-                raise SttError("未能获取 Google OAuth access token")
+                raise STTError("未能获取 Google OAuth access token")
             return str(token)
 
     def close(self) -> None:
@@ -136,10 +136,10 @@ class GoogleTokenProvider:
             return
         try:
             self._load()
-        except SttError:
+        except STTError:
             raise
         except Exception as exc:
-            raise SttError(f"Google 凭据加载失败：{type(exc).__name__}: {exc}") from exc
+            raise STTError(f"Google 凭据加载失败：{type(exc).__name__}: {exc}") from exc
 
     def _load(self) -> None:
         if self._credentials_json:
@@ -150,7 +150,7 @@ class GoogleTokenProvider:
             try:
                 raw = path.read_text(encoding="utf-8")
             except OSError as exc:
-                raise SttError(f"无法读取 Google 凭据文件 {path}：{exc}") from exc
+                raise STTError(f"无法读取 Google 凭据文件 {path}：{exc}") from exc
             self._from_info(self._parse_json(raw, str(path)))
             return
         self._load_adc()
@@ -160,7 +160,7 @@ class GoogleTokenProvider:
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:
-            raise SttError(
+            raise STTError(
                 f"Google 凭据 JSON 解析失败（{source}）："
                 f"{exc.msg}（第 {exc.lineno} 行）"
             ) from exc
@@ -175,7 +175,7 @@ class GoogleTokenProvider:
 
     def _from_info(self, info: Any) -> None:
         if not isinstance(info, dict):
-            raise SttError("Google 凭据 JSON 必须是对象")
+            raise STTError("Google 凭据 JSON 必须是对象")
         credential_type = str(info.get("type") or "")
         if credential_type == "service_account":
             from google.oauth2 import service_account
@@ -194,7 +194,7 @@ class GoogleTokenProvider:
                 info.get("quota_project_id") or info.get("project_id") or ""
             ).strip()
         else:
-            raise SttError(
+            raise STTError(
                 "不支持的 Google 凭据类型 "
                 f"{credential_type!r}；需要 service_account 或 authorized_user"
             )

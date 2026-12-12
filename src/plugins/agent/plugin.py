@@ -1,58 +1,231 @@
 from __future__ import annotations
 
+import copy
+import logging
 import threading
-from pathlib import Path
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import Any
 
-from core.file_access import publication_lock
+from core.agent_extensions import AgentExtension, AgentExtensionRegistry
 from core.agent_types import (
-    IpcMethod,
     AgentEvent,
     AgentEventType,
+    AgentProfile,
+    AgentRole,
+    AgentRunResult,
+    AgentSessionInfo,
+    AgentTool,
+    AgentToolName,
     ExecutionBlockKind,
     ExecutionBlockStatus,
     ExecutionStatus,
     FinishReason,
+    IPCMethod,
     RuntimeFrameType,
-    AgentProfile,
-    AgentRunResult,
-    AgentRole,
-    AgentSessionInfo,
-    AgentTool,
-    AgentToolName,
 )
+from core.file_access import publication_lock
 from core.plugin import Plugin, PluginContext
-from core.settings_spec import SettingsSpec, SettingType
-
-from .prompts import DEFAULT_SYSTEM_PROMPT
-from .session import AgentSession
 from core.workspace import FileWorkspace
 
-_FILE_TOOLS = tuple(AgentToolName)
+from .session import AgentSession
 
 
 class AgentService:
     """Keep UI metadata while the SDK owns conversations and tools."""
 
-    def __init__(
-        self,
-        ctx: PluginContext,
-        default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-        settings_getter: Callable[[str, Any], Any] | None = None,
-    ) -> None:
+    def __init__(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         self._runtime = ctx.require("llm")
-        self._default_system_prompt = default_system_prompt
-        self._settings_getter = settings_getter
         self._sessions: dict[str, AgentSession] = {}
         self._agents: dict[str, AgentProfile] = {}
         self._lock = threading.RLock()
+        self._extensions = AgentExtensionRegistry(self._runtime.list_roles)
+        self._callbacks_ready = False
+        self._logs: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-    def _setting(self, key: str, fallback: Any) -> Any:
-        return (
-            self._settings_getter(key, fallback) if self._settings_getter else fallback
+    def get_log(self, class_id: str, phase: str, step_id: str) -> dict[str, Any]:
+        key = (class_id, phase, step_id)
+        with self._lock:
+            log = self._logs.get(key)
+            if log is None:
+                raise KeyError("Agent log not found")
+            return copy.deepcopy(log)
+
+    def send_message(
+        self, class_id: str, phase: str, step_id: str, message: str
+    ) -> dict[str, Any]:
+        log = self.get_log(class_id, phase, step_id)
+        if not log["can_message"]:
+            raise RuntimeError("The agent does not accept messages")
+        result = self.message(log["agent_session_id"], message)
+        if not result["accepted"]:
+            raise RuntimeError(result.get("reason", "The agent rejected the message"))
+        return result
+
+    def _step_log(self, session, event_type, data):
+        phase, step_id = session.meta.get("phase"), session.meta.get("step_id")
+        if session.class_id is None or not phase or not step_id:
+            return
+        key = (session.class_id, phase, step_id)
+        with self._lock:
+            log = self._logs.get(key)
+            if (
+                self._sessions.get(session.id) is not session
+                or log is None
+                or log["agent_session_id"] != session.id
+            ):
+                return
+            if event_type == AgentEventType.RUN_STARTED:
+                log.update(state="running", can_message=False)
+            elif event_type == AgentEventType.RUN_READY:
+                log["can_message"] = True
+            elif event_type == AgentEventType.RUN_FINISHED:
+                log.update(state="completed", can_message=False)
+            reviewer = event_type == AgentEventType.REVIEWER
+            agent_id = session.id + ("-review" if reviewer else "")
+            agent = log["agents"].setdefault(
+                agent_id,
+                {
+                    "id": agent_id,
+                    "name": session.name,
+                    "role": "reviewer" if reviewer else session.role,
+                    "blocks": [],
+                    "metrics": {},
+                },
+            )
+            if "metrics" in data:
+                agent["metrics"].update(data["metrics"])
+            block = data.get("block")
+            if block:
+                existing = next(
+                    (
+                        i
+                        for i, item in enumerate(agent["blocks"])
+                        if item["id"] == block["id"]
+                    ),
+                    None,
+                )
+                if existing is None:
+                    agent["blocks"].append(dict(block))
+                else:
+                    agent["blocks"][existing] = dict(block)
+        self._ctx.events.emit(
+            "agent.log.updated",
+            class_id=session.class_id,
+            phase=phase,
+            step_id=step_id,
         )
+
+    def list_roles(self) -> list[dict[str, Any]]:
+        return self._runtime.list_roles()
+
+    def supports_callbacks(self) -> bool:
+        """Return whether the runtime can call Python extension handlers."""
+
+        return callable(getattr(self._runtime, "set_callback_handler", None))
+
+    def register_extension(self, owner: str, extension: AgentExtension) -> None:
+        self._extensions.register(owner, extension)
+
+    def unregister_extensions(self, owner: str) -> None:
+        self._extensions.unregister(owner)
+
+    def _prepare_extensions(self, session: AgentSession) -> None:
+        review = session.meta.get("review")
+        reviewer_role = review["role"] if review else AgentRole.DEFAULT
+        session.extensions, session.reviewer_extensions = self._extensions.snapshots(
+            session.role, reviewer_role
+        )
+        unknown = (
+            set(session.tools) - set(AgentToolName) - set(session.extensions.tools)
+        )
+        if unknown:
+            raise ValueError(f"Undeclared tools: {', '.join(sorted(unknown))}")
+        if len(set(session.tools)) != len(session.tools):
+            raise ValueError("Session tool names must be unique")
+        callbacks = session.extensions.needs_callbacks or (
+            bool(session.meta.get("review"))
+            and session.reviewer_extensions.needs_callbacks
+        )
+        if callbacks:
+            with self._lock:
+                if not self._callbacks_ready:
+                    install = getattr(self._runtime, "set_callback_handler", None)
+                    if not callable(install):
+                        raise RuntimeError(
+                            "Agent extensions require runtime callback support"
+                        )
+                    install(self._extension_callback)
+                    self._callbacks_ready = True
+
+    @staticmethod
+    def _extension_payload(session: AgentSession) -> dict[str, Any]:
+        payload = session.extensions.payload()
+        payload["reviewer"] = session.reviewer_extensions.payload()
+        return payload
+
+    def _extension_callback(self, request: dict[str, Any]) -> Any:
+        session_id = request["session_id"]
+        role = request["role"]
+        with self._lock:
+            session = self._sessions.get(session_id)
+            reviewer = False
+            if session is None and session_id.endswith("-review"):
+                session = self._sessions.get(session_id[:-7])
+                reviewer = True
+            if session is None:
+                raise KeyError(f"Extension callback session is not live: {session_id}")
+            snapshot = session.reviewer_extensions if reviewer else session.extensions
+            if reviewer and not session.meta.get("review"):
+                raise PermissionError("Session does not have a reviewer")
+            if role != snapshot.role:
+                raise PermissionError(f"Extension callback role does not match: {role}")
+        arguments = request["arguments"]
+        if request["kind"] == "context":
+            if request["name"] != "context" or not snapshot.has_context:
+                raise KeyError(f"Extension context is not declared for role {role}")
+            return snapshot.context()
+        workspace = dict(arguments["workspace"])
+        if set(workspace) - set(session.workspace.names):
+            raise PermissionError(
+                "Extension callback contains unauthorized workspace files"
+            )
+        context = {"session_id": session_id, "role": role, "workspace": workspace}
+        name = request["name"]
+        if request["kind"] == "tool":
+            tool = snapshot.tools.get(name)
+            if tool is None:
+                raise KeyError(
+                    f"Extension tool is not declared for role {role}: {name}"
+                )
+            context["parameters"] = arguments["parameters"]
+            if tool.needs_student_source and session.student_source is not None:
+                context["student_source"] = session.student_source
+            return tool.handler(context)
+        if request["kind"] == "completion_hook":
+            hook = snapshot.hooks.get(name)
+            if hook is None:
+                raise KeyError(
+                    f"Completion hook is not declared for role {role}: {name}"
+                )
+            context["text"] = arguments["text"]
+            context["tool_calls"] = arguments["tool_calls"]
+            if reviewer:
+                context["review_targets"] = tuple(session.meta["review"]["targets"])
+            result = hook.handler(context)
+            if result is not None and (
+                not isinstance(result, dict)
+                or set(result) != {"continue"}
+                or not isinstance(result["continue"], str)
+                or not result["continue"].strip()
+            ):
+                raise TypeError(
+                    "Completion hook must return None or {'continue': non-empty str}"
+                )
+            return result
+        raise ValueError(f"Unknown extension callback kind: {request['kind']}")
 
     def register_agent(self, profile: AgentProfile) -> None:
         if not profile.name:
@@ -65,12 +238,15 @@ class AgentService:
         name: str,
         *,
         agent: str | AgentProfile | None = None,
-        role: AgentRole | None = None,
+        role: str | None = None,
         system_prompt: str | None = None,
         files: Mapping[str, str | Path] | FileWorkspace | None = None,
         workspace: FileWorkspace | None = None,
-        tools: list[AgentToolName | AgentTool] | None = None,
+        tools: list[str | AgentTool] | None = None,
+        compaction: Mapping[str, Any] | None = None,
         meta: Mapping[str, Any] | None = None,
+        student_source: Callable[[], Sequence[str]] | None = None,
+        class_id: str | None = None,
     ) -> AgentSessionInfo:
         if isinstance(agent, str):
             with self._lock:
@@ -88,72 +264,64 @@ class AgentService:
         declarations = (
             tools
             if tools is not None
-            else (profile.tools if profile else list(_FILE_TOOLS))
+            else (profile.tools if profile else list(AgentToolName))
         )
         names = tuple(
-            item.name if isinstance(item, AgentTool) else AgentToolName(item)
+            str(item.name if isinstance(item, AgentTool) else item)
             for item in declarations
         )
-        unknown = set(names) - set(_FILE_TOOLS)
-        if unknown:
-            raise ValueError(f"Unsupported tools: {', '.join(sorted(unknown))}")
         prompt = (
             system_prompt
             if system_prompt is not None
-            else (
-                profile.system_prompt
-                if profile
-                else self._setting("agent.system_prompt", self._default_system_prompt)
-            )
+            else (profile.system_prompt if profile else "")
         )
         session = AgentSession(
             name=name,
             agent=profile.name if profile else "",
-            role=AgentRole(role or (profile.role if profile else AgentRole.DEFAULT)),
+            role=(
+                role
+                if role is not None
+                else (profile.role if profile else AgentRole.DEFAULT)
+            ),
             system_prompt=prompt,
             workspace=ws,
             tools=names,
+            compaction=dict(compaction or {}),
             meta=dict(meta or {}),
+            student_source=student_source,
+            class_id=class_id,
         )
-        self._create_runtime_session(session)
+        self._prepare_extensions(session)
         with self._lock:
             self._sessions[session.id] = session
-        return session.to_info()
-
-    def reopen(
-        self,
-        session_id: str,
-        *,
-        name: str,
-        workspace: FileWorkspace,
-        system_prompt: str,
-        role: AgentRole,
-        tools: list[AgentToolName],
-        meta: Mapping[str, Any],
-    ) -> AgentSessionInfo:
-        unknown = set(tools) - set(_FILE_TOOLS)
-        if unknown:
-            raise ValueError(f"Unsupported tools: {', '.join(sorted(unknown))}")
-        session = AgentSession(
-            id=session_id,
-            name=name,
-            workspace=workspace.copy(),
-            system_prompt=system_prompt,
-            role=AgentRole(role),
-            tools=tuple(AgentToolName(tool) for tool in tools),
-            meta=dict(meta),
-        )
-        with self._lock:
-            if session_id in self._sessions:
-                raise RuntimeError("Agent session is still live")
-            self._sessions[session_id] = session
+            phase, step_id = session.meta.get("phase"), session.meta.get("step_id")
+            if session.class_id is not None and phase and step_id:
+                self._logs[(session.class_id, phase, step_id)] = {
+                    "step_id": step_id,
+                    "state": "running",
+                    "agent_session_id": session.id,
+                    "can_message": False,
+                    "agents": {},
+                }
         try:
-            self._create_runtime_session(session, method=IpcMethod.REOPEN_SESSION)
+            self._create_runtime_session(session)
         except BaseException:
-            with self._lock:
-                self._sessions.pop(session_id, None)
+            self._remove_session(session)
             raise
         return session.to_info()
+
+    def compact(self, session_id: str) -> dict[str, Any]:
+        """Ask the runtime to compact the live session context now."""
+
+        if not session_id:
+            return {"ok": False, "reason": "session is required"}
+        if self._session(session_id) is None:
+            return {"ok": False, "reason": "agent session is not live"}
+        try:
+            result = self._runtime.call(IPCMethod.COMPACT, session_id=session_id)
+            return result if isinstance(result, dict) else {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": str(exc)}
 
     def message(self, session_id: str, message: str) -> dict[str, Any]:
         if not session_id or not message.strip():
@@ -167,38 +335,20 @@ class AgentService:
         # Bun owns reviewer sessions and checks admission for every exact ID.
         try:
             result = self._runtime.call(
-                IpcMethod.MESSAGE, session_id=session_id, message=message
+                IPCMethod.MESSAGE, session_id=session_id, message=message
             )
             if not isinstance(result, dict) or not isinstance(
                 result.get("accepted"), bool
             ):
-                raise RuntimeError("Agent runtime returned no message admission result")
+                raise TypeError("Agent runtime returned no message admission result")
             return result
         except Exception as exc:
+            logging.getLogger(__name__).exception("Agent message admission failed")
             return {"accepted": False, "reason": str(exc)}
 
-    def can_resume(self, session_id: str) -> tuple[bool, str]:
-        """Report whether ``session_id`` still has a reopenable transcript.
-
-        The runtime owns the transcript layout; the check stays behind the
-        ``llm`` service instead of a consumer plugin reading runtime files.
-        """
-
-        if not session_id:
-            return False, "agent session is unknown"
-        with self._lock:
-            live = session_id in self._sessions
-        if live:
-            return False, "agent session is still live"
-        if self._runtime.session_transcript(session_id) is None:
-            return False, "saved session transcript is unavailable"
-        return True, ""
-
-    def _create_runtime_session(
-        self, session: AgentSession, *, method: IpcMethod = IpcMethod.CREATE_SESSION
-    ) -> None:
+    def _create_runtime_session(self, session: AgentSession) -> None:
         result = self._runtime.call(
-            method,
+            IPCMethod.CREATE_SESSION,
             id=session.id,
             role=session.role,
             prompt=session.system_prompt,
@@ -207,7 +357,10 @@ class AgentService:
             },
             readonly=list(session.workspace.readonly),
             tools=list(session.tools),
+            compaction=dict(session.compaction),
+            extensions=self._extension_payload(session),
             meta=session.meta,
+            **({"class_id": session.class_id} if session.class_id is not None else {}),
         )
         session.model = str(result["model"])
         session.runtime_ready = True
@@ -227,6 +380,22 @@ class AgentService:
     def _session(self, session_id: str) -> AgentSession | None:
         with self._lock:
             return self._sessions.get(session_id)
+
+    def _remove_session(self, session: AgentSession) -> None:
+        key = (session.class_id, session.meta.get("phase"), session.meta.get("step_id"))
+        with self._lock:
+            self._sessions.pop(session.id, None)
+            log = self._logs.get(key)
+            if log is not None and log["agent_session_id"] == session.id:
+                del self._logs[key]
+            else:
+                return
+        self._ctx.events.emit(
+            "agent.log.updated",
+            class_id=key[0],
+            phase=key[1],
+            step_id=key[2],
+        )
 
     def _require_session(self, session_id: str) -> AgentSession:
         session = self._session(session_id)
@@ -252,10 +421,9 @@ class AgentService:
         finally:
             try:
                 with session.lock:
-                    self._runtime.call(IpcMethod.CLOSE_SESSION, session_id=session_id)
+                    self._runtime.call(IPCMethod.CLOSE_SESSION, session_id=session_id)
             finally:
-                with self._lock:
-                    self._sessions.pop(session_id, None)
+                self._remove_session(session)
 
     def run(
         self,
@@ -282,7 +450,7 @@ class AgentService:
             self._emit(AgentEventType.RUN_STARTED, session, 0, on_event)
             completed = False
             for frame in self._runtime.stream(
-                IpcMethod.RUN,
+                IPCMethod.RUN,
                 session_id=session_id,
                 instruction=user_input,
                 **({"follow_ups": list(follow_ups)} if follow_ups else {}),
@@ -295,6 +463,10 @@ class AgentService:
                         steps=int(values.get("steps") or 0),
                         error=values.get("error"),
                         total_tokens=int(values.get("total_tokens") or 0),
+                        input_tokens=int(values.get("input_tokens") or 0),
+                        output_tokens=int(values.get("output_tokens") or 0),
+                        cache_read_tokens=int(values.get("cache_read_tokens") or 0),
+                        cache_miss_tokens=int(values.get("cache_miss_tokens") or 0),
                         tool_calls_made=calls,
                         finish_reason=FinishReason(
                             values.get("finish_reason") or FinishReason.STOP
@@ -313,7 +485,6 @@ class AgentService:
                 if name == AgentEventType.EXECUTION:
                     self._decode_execution(data)
                 elif name == AgentEventType.REVIEWER:
-                    data["role"] = AgentRole(data["role"])
                     if "finished" in data:
                         if not isinstance(data["finished"], bool):
                             raise ValueError("Reviewer finished flag must be a boolean")
@@ -354,17 +525,18 @@ class AgentService:
                             )
                         session.workspace.write(logical, str(data["content"]))
                 self._emit(name, session, step, on_event, **data)
-                if name == AgentEventType.FILE:
-                    self._ctx.ui.refresh(f"agent.file:{data.get('path', '')}")
             if not completed:
                 raise RuntimeError("Agent runtime ended without a result")
             if session.cancelled.is_set():
                 result.error = "Agent run cancelled"
         except Exception as exc:
+            logging.getLogger(__name__).exception("Agent run failed for %s", session_id)
             try:
                 self._runtime.cancel(session_id)
             except Exception:
-                pass  # Preserve the run failure if cancellation also fails.
+                logging.getLogger(__name__).exception(
+                    "Agent cancellation failed for %s", session_id
+                )
             session.runtime_ready = False
             result.error = str(exc)
         finally:
@@ -399,6 +571,7 @@ class AgentService:
             block["status"] = ExecutionBlockStatus(block["status"])
 
     def _emit(self, event_type, session, step, on_event, **data):
+        self._step_log(session, event_type, data)
         self._ctx.events.emit(event_type, session_id=session.id, step=step, **data)
         if on_event is not None:
             on_event(
@@ -406,14 +579,10 @@ class AgentService:
             )
 
 
-_AGENT_SETTINGS_GROUP = "Agent"
-
-
 class AgentPlugin(Plugin):
-    id = "llm-agent"
-    requires = ("settings", "llm")
+    id = "agent"
+    requires = ("llm",)
     provides = ("agent",)
-    action_namespace = "agent"
 
     def __init__(self) -> None:
         self.ctx: PluginContext | None = None
@@ -421,35 +590,8 @@ class AgentPlugin(Plugin):
 
     def setup(self, ctx: PluginContext) -> None:
         self.ctx = ctx
-        settings = ctx.require("settings")
-
-        agent_specs = [
-            SettingsSpec(
-                key="agent.system_prompt",
-                label="系统提示词",
-                type=SettingType.TEXT,
-                default=DEFAULT_SYSTEM_PROMPT,
-                group=_AGENT_SETTINGS_GROUP,
-                description="新建 Agent 会话的默认系统提示词．",
-            ),
-        ]
-        for spec in agent_specs:
-            try:
-                settings.register(spec, plugin_id=self.id)
-            except Exception:
-                ctx.logger.warning("settings register failed for %s", spec.key)
-
-        default_system_prompt = str(
-            settings.get("agent.system_prompt", DEFAULT_SYSTEM_PROMPT)
-        )
-
-        self.service = AgentService(
-            ctx=ctx,
-            default_system_prompt=default_system_prompt,
-            settings_getter=settings.get,
-        )
+        self.service = AgentService(ctx)
         ctx.register_service("agent", self.service)
-        ctx.ui.register_action("agent.message", self._message, plugin_id=self.id)
 
         ctx.meta.register(
             "agent",
@@ -473,23 +615,8 @@ class AgentPlugin(Plugin):
         ]:
             ctx.events.define(evt_name, evt_desc)
 
-        ctx.logger.info("agent plugin ready; %s sessions", 0)
-
-    def _message(self, payload):
-        result = self.service.message(
-            str(payload.get("agent_session_id") or ""),
-            str(payload.get("message") or ""),
-        )
-        return {
-            "ok": result["accepted"],
-            "message": result.get("reason", ""),
-            "refresh": False,
-        }
-
     def teardown(self) -> None:
         ctx = self.ctx
-        if ctx is not None:
-            ctx.ui.unregister_action("agent.message")
         if self.service is not None:
             for item in self.service.list_sessions():
                 try:
@@ -499,4 +626,7 @@ class AgentPlugin(Plugin):
                         ctx.logger.exception(
                             "Failed to close agent session %s", item["id"]
                         )
+            with self.service._lock:
+                self.service._logs.clear()
         self.service = None
+        self.ctx = None

@@ -11,16 +11,14 @@ import logging
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any
 
 logger = logging.getLogger("lecture_agent.events")
 
 CLOCK_TICK = "clock.tick"
-SESSION_STARTED = "session.started"
-SESSION_STOPPED = "session.stopped"
-STREAM_APPENDED = "stream.appended"
 EVENT_ERROR = "event.error"
 
 
@@ -49,7 +47,7 @@ Handler = Callable[[Event], None]
 
 @dataclass(slots=True)
 class Subscription:
-    bus: "EventBus"
+    bus: EventBus
     type: str
     handler: Handler
     plugin_id: str = ""
@@ -287,7 +285,7 @@ class EventBus:
                         self._purge_locked(lambda item, _sub=sub: item is _sub)
                 try:
                     sub.handler(event)
-                except Exception:  # noqa: BLE001 - handlers are untrusted
+                except Exception:
                     self._logger.exception(
                         "event handler failed: type=%s plugin=%s",
                         event.type,

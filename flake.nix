@@ -26,7 +26,7 @@
           "data/**"
           "node_modules/**"
           "bun.lock"
-          "src/ui/static/vendor/**"
+          "src/frontend/dist/**"
           "**/*.min.js"
           "**/*.min.css"
           "**/__pycache__/**"
@@ -68,6 +68,7 @@
             "*.scss"
             "*.html"
             "*.htm"
+            "*.vue"
             "*.json"
             "*.jsonc"
             "*.md"
@@ -94,7 +95,6 @@
           ffmpeg
           pkg-config
           ty
-          typescript
           ruff
           bun
           biome

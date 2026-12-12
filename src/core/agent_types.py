@@ -9,14 +9,6 @@ from typing import Any
 
 class AgentRole(StrEnum):
     DEFAULT = "default"
-    ASK_INSTANT = "ask_instant"
-    ASK_RESEARCH = "ask_research"
-    NOTE_CHUNK = "note_chunk"
-    NOTE_WRITER = "note_writer"
-    NOTE_REVIEW = "note_review"
-    NOTE_REVISION = "note_revision"
-    BOARD_RECOGNITION = "board_recognition"
-    MANIM_VIDEO = "manim_video"
     COMPACTION = "compaction"
 
 
@@ -65,24 +57,25 @@ class AgentEventType(StrEnum):
     ERROR = "agent.error"
 
 
-class IpcMethod(StrEnum):
+class IPCMethod(StrEnum):
     PING = "ping"
     INFO = "info"
     CONFIGURE = "configure"
+    TELEMETRY_CONFIGURE = "telemetry_configure"
     CATALOG = "catalog"
     DISCOVER = "discover"
     MODELS_SET = "models_set"
     PROVIDER_SET = "provider_set"
     PROVIDER_REMOVE = "provider_remove"
     ROLE_SET = "role_set"
+    ROLES_SYNC = "roles_sync"
     GENERATE = "generate"
     CREATE_SESSION = "create_session"
-    REOPEN_SESSION = "reopen_session"
-    SESSION_TRANSCRIPT = "session_transcript"
     RUN = "run"
     MESSAGE = "message"
     CANCEL = "cancel"
     CLOSE_SESSION = "close_session"
+    COMPACT = "compact"
     LOGOUT = "logout"
     CREDENTIALS = "credentials"
     IMPORT_CREDENTIALS = "import_credentials"
@@ -104,6 +97,8 @@ class FinishReason(StrEnum):
 
 class GenerationErrorCode(StrEnum):
     THINKING_LOOP = "thinking_loop"
+    TOKEN_LIMIT = "token_limit"
+    TRANSIENT_PROVIDER = "transient_provider"
 
 
 class AgentToolName(StrEnum):
@@ -116,16 +111,16 @@ class AgentToolName(StrEnum):
 
 @dataclass(slots=True)
 class AgentTool:
-    name: AgentToolName
+    name: str
 
 
 @dataclass(slots=True)
 class AgentProfile:
     name: str
-    role: AgentRole = AgentRole.DEFAULT
+    role: str = AgentRole.DEFAULT
     system_prompt: str = ""
     description: str = ""
-    tools: list[AgentTool] = field(default_factory=list)
+    tools: list[str | AgentTool] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -140,13 +135,13 @@ class AgentEvent:
 class AgentSessionInfo:
     """Immutable snapshot of one agent session, safe across plugin boundaries.
 
-    The live session object stays inside the ``llm-agent`` plugin; consumers
-    read this snapshot instead of poking at mutable session state.
+    The live session object stays inside the ``agent`` plugin. Consumers
+    read this snapshot instead of the mutable session state.
     """
 
     id: str
     name: str = ""
-    role: AgentRole = AgentRole.DEFAULT
+    role: str = AgentRole.DEFAULT
     model: str = ""
     step: int = 0
     created_at: float = 0.0
@@ -161,6 +156,10 @@ class AgentRunResult:
     finish_reason: FinishReason = FinishReason.STOP
     error: str | None = None
     total_tokens: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_miss_tokens: int = 0
     review_passed: bool = False
 
 
@@ -173,12 +172,12 @@ __all__ = [
     "AgentSessionInfo",
     "AgentTool",
     "AgentToolName",
-    "ExecutionStatus",
-    "ExecutionBlockStatus",
     "ExecutionBlockKind",
+    "ExecutionBlockStatus",
     "ExecutionRole",
+    "ExecutionStatus",
     "FinishReason",
     "GenerationErrorCode",
-    "IpcMethod",
+    "IPCMethod",
     "RuntimeFrameType",
 ]

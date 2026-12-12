@@ -1,579 +1,456 @@
-"""Ask plugin: in-note question answering with streaming and two intensities.
-
-The plugin owns *questions*, not the agent loop: the ``llm-agent`` plugin runs
-the model, builds the tools from the declarations below and streams deltas
-back.  Answers live in the note as ``qa`` markdown blocks (owned by ``reader``).
-"""
-
 from __future__ import annotations
 
-import re
+import json
+import shutil
 import threading
-import time
-import tempfile
+import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
-from core.agent_types import (
-    AgentEventType,
-    AgentProfile,
-    AgentRole,
-    AgentTool,
-    AgentToolName,
-    ExecutionRole,
-    ExecutionBlockKind,
-    ExecutionBlockStatus,
-    ExecutionStatus,
-)
-from core.note_document import AskIntensity, QaStatus
+from core.agent_types import AgentProfile, AgentToolName
+from core.file_access import path_lock
+from core.note_document import AskIntensity, QAStatus
 from core.plugin import Plugin, PluginContext
+from core.scheduler import (
+    PhaseWorkspace,
+    StepContext,
+    StepGroupSpec,
+    StepSpec,
+)
 from core.settings_spec import SettingsSpec, SettingType
-from core.ui import render_markdown
-from core.file_access import publication_lock
 from core.workspace import FileWorkspace
-from plugins.notes_pipeline.types import NotePublication
-from plugins.reader.types import SelectionKind
 
-from .prompts import ASK_PROMPT_TEMPLATE, INSTANT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT
-
-ACTION = "ask.ask"
-SELECTION_ID = "ask.ask"
-# Follow-up channel owned by the llm-agent plugin; advertised only while present.
-MESSAGE_ACTION = "agent.message"
+from .prompts import INSTANT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT
 
 
 class AskService:
-    __slots__ = ("_plugin",)
-
-    def __init__(self, plugin: "AskPlugin") -> None:
+    def __init__(self, plugin: AskPlugin) -> None:
         self._plugin = plugin
 
-    def ask(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Ask one question (same payload as the ``ask.ask`` UI action)."""
+    def ask(self, class_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._plugin.ask(class_id, payload)
 
-        return self._plugin._on_ask(payload)  # noqa: SLF001 - the plugin owns it
+    def toggle_collapse(self, class_id: str, qa_id: str, collapsed: bool) -> dict:
+        return self._plugin.update_qa(class_id, qa_id, collapsed=collapsed)
 
-    def activity(self, path: str, qa_id: str) -> dict[str, Any] | None:
-        return self._plugin._activity(path, qa_id)
+    def delete_qa(self, class_id: str, qa_id: str) -> dict:
+        return self._plugin.update_qa(class_id, qa_id, delete=True)
 
 
 class AskPlugin(Plugin):
     id = "ask"
-    requires = ("settings", "llm-agent", "reader")
-    optional_requires = ("notes-pipeline",)
+    requires = ("settings", "agent", "reader")
+    optional_requires = ("notes",)
     provides = ("ask",)
-    uses_actions = (MESSAGE_ACTION,)
 
     def setup(self, ctx: PluginContext) -> None:
         self.ctx = ctx
         self._settings = ctx.require("settings")
         self._agent = ctx.require("agent")
-        self._reader = ctx.require("reader")
         self._active: set[str] = set()
-        self._live: dict[tuple[str, str], _Live] = {}
-        self._active_lock = threading.Lock()
+        self._lock = threading.RLock()
         self._closed = False
-
+        for role, title in (("ask_instant", "快速问答"), ("ask_research", "研究问答")):
+            ctx.llm.register_role(self.id, role, title)
         for spec in _SETTING_SPECS:
             self._settings.register(spec)
-
         ctx.register_service("ask", AskService(self))
-        ctx.ui.register_action(ACTION, self._on_ask, plugin_id=self.id)
-        self._reader.register_activity_provider(self.id, self._activity)
-
-        self._reader.register_selection_action(
-            "",
-            {
-                "id": SELECTION_ID,
-                "label": "提问",
-                "icon": "💬",
-                "kind": SelectionKind.PROMPT,
-                "action": ACTION,
-                "placeholder": "针对选中的内容提问，Enter 发送",
-                "intensities": [
-                    {"value": AskIntensity.INSTANT, "label": "快速"},
-                    {"value": AskIntensity.RESEARCH, "label": "研究"},
-                ],
-                "order": 10,
-            },
-            owner=self.id,
+        ctx.events.on("scheduler.updated", self._on_scheduler)
+        ctx.scheduler.register_phase_factory(
+            "ask", lambda record: self._groups(record.class_id, record)
         )
+
+    def _on_scheduler(self, event) -> None:
+        if self._closed:
+            return
+        for phase in event.get("state", {}).get("phases", []):
+            if (
+                phase["phase"] != "ask"
+                or phase["state"] != "completed"
+                or phase.get("meta", {}).get("cancelled")
+            ):
+                continue
+            path = self._qa_path(phase["class_id"])
+            with path_lock(path):
+                pending = any(
+                    item["status"] == QAStatus.PENDING for item in self._read(path)
+                )
+            if pending:
+                self._schedule(phase["class_id"])
 
     def teardown(self) -> None:
-
-        with self._active_lock:
+        with self._lock:
             self._closed = True
-            for session_id in tuple(self._active):
-                self._agent.cancel(session_id)
-        ctx = getattr(self, "ctx", None)
-        if ctx is not None:
-            try:
-                ctx.ui.unregister_action(ACTION)
-            except Exception:  # noqa: BLE001 - shutdown is best effort
-                pass
-        reader = getattr(self, "_reader", None)
-        if reader is not None:
-            try:
-                reader.unregister_selection_action("", SELECTION_ID, owner=self.id)
-                reader.unregister_activity_provider(self.id)
-            except Exception:  # noqa: BLE001 - shutdown is best effort
-                pass
+            active = tuple(self._active)
+        for session_id in active:
+            self._agent.cancel(session_id)
 
-    def _activity(self, path, qa_id):
-        with self._active_lock:
-            live = self._live.get((str(Path(path).resolve()), qa_id))
-        return live.activity() if live is not None else None
+    def _qa_path(self, class_id: str) -> Path:
+        return PhaseWorkspace(self.ctx.data_dir, class_id, "ask").resolve("qa.json")
 
-    def _setting(self, key: str, default: Any) -> Any:
-        return self._settings.get(f"ask.{key}", default)
+    def _read(self, path: Path) -> list[dict]:
+        return json.loads(path.read_text("utf-8")) if path.is_file() else []
 
-    @property
-    def _before_words(self) -> int:
-        return max(0, int(self._setting("before_words", 2000)))
+    def _write(self, path: Path, items: list[dict]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        temp.replace(path)
 
-    @property
-    def _after_words(self) -> int:
-        return max(0, int(self._setting("after_words", 2000)))
-
-    @property
-    def _history_words(self) -> int:
-        return max(0, int(self._setting("history_words", 1000)))
-
-    @property
-    def _selection_words(self) -> int:
-        return max(50, int(self._setting("selection_words", 800)))
-
-    @property
-    def _instant_prompt(self) -> str:
-        return str(
-            self._setting("instant_prompt", INSTANT_SYSTEM_PROMPT)
-            or INSTANT_SYSTEM_PROMPT
-        )
-
-    @property
-    def _research_prompt(self) -> str:
-        return str(
-            self._setting("research_prompt", RESEARCH_SYSTEM_PROMPT)
-            or RESEARCH_SYSTEM_PROMPT
-        )
-
-    def _on_ask(self, payload: dict[str, Any]) -> dict[str, Any]:
-        question = str(payload.get("question", "") or "").strip()
-        selection = str(payload.get("selection", "") or "").strip()
-        try:
-            intensity = AskIntensity(payload.get("intensity") or AskIntensity.INSTANT)
-        except ValueError:
-            intensity = AskIntensity.INSTANT
-        path = str(payload.get("path", "") or "")
-        if not question:
-            return {"ok": False, "message": "问题不能为空"}
-
-        created = self._reader.qa_begin(
-            path,
-            question=question,
-            selection=selection,
-            intensity=intensity,
-        )
-        qa_id = str(created.get("id", "") or "")
-        threading.Thread(
-            target=self._run,
-            args=(path, qa_id, selection, intensity),
-            name=f"ask-{qa_id}",
-            daemon=True,
-        ).start()
-
-        message = "已提交，Agent 正在回答…"
-        if not created.get("anchored", True):
-            message += "（未能定位选中片段，已附在笔记末尾）"
-        return {"ok": True, "message": message, "refresh": True}
-
-    def _run(
-        self, path: str, qa_id: str, selection: str, intensity: AskIntensity
-    ) -> None:
-        live = _Live(self, path, qa_id)
-        key = (str(Path(path).resolve()), qa_id)
-        with self._active_lock:
-            self._live[key] = live
-        status = QaStatus.DONE
-        answer = ""
-        started = time.time()
-        try:
-            answer = self._answer(path, qa_id, selection, intensity, live)
-        except Exception as exc:  # noqa: BLE001 - the failure belongs in the note
-            self.ctx.logger.exception("ask %s failed", qa_id)
-            status = QaStatus.ERROR
-            answer = f"（回答失败：{exc}）"
-
-        try:
-            self._reader.qa_finish(
-                path,
-                qa_id,
-                answer=answer,
-                status=status,
-                collapsed=(status == QaStatus.DONE),
-            )
-            live.finish(status=status, answer=answer, elapsed=time.time() - started)
-        finally:
-            with self._active_lock:
-                self._live.pop(key, None)
-
-    def _answer(
-        self,
-        path: str,
-        qa_id: str,
-        selection: str,
-        intensity: AskIntensity,
-        live: "_Live",
-    ) -> str:
-        context = self._reader.qa_context(
-            path,
-            qa_id,
-            before_words=self._before_words,
-            after_words=self._after_words,
-            history_words=self._history_words,
-        )
-        prompt = self._build_prompt(path, context, selection, intensity)
-        files = (
-            self._workspace_files(path) if intensity == AskIntensity.RESEARCH else {}
-        )
-        started = time.time()
-        with tempfile.TemporaryDirectory(prefix="notes-ask-") as snapshot:
-            frozen = {}
-            with publication_lock(Path(path).parent):
-                for name, original in files.items():
-                    destination = Path(snapshot) / name
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_bytes(Path(original).read_bytes())
-                    frozen[name] = destination
-            profile = self._profile(intensity)
-            with self._active_lock:
-                if self._closed:
-                    raise RuntimeError("Ask service is closed")
-                session = self._agent.create_session(
-                    name=f"ask-{qa_id}",
-                    agent=profile,
-                    workspace=FileWorkspace(frozen, readonly=frozen),
-                    meta={
-                        "role": ExecutionRole.QUESTION_ANSWER,
-                        "qa_id": qa_id,
-                        "intensity": intensity,
-                    },
-                )
-                self._active.add(session.id)
-            try:
-                live.bind_session(session.id)
-                result = self._agent.run(session.id, prompt, on_event=live.on_event)
-            finally:
-                try:
-                    self._agent.close(session.id)
-                finally:
-                    with self._active_lock:
-                        self._active.discard(session.id)
-
-        self.ctx.logger.info(
-            "ask %s finished in %.1fs: intensity=%s steps=%s tokens=%s error=%s",
-            qa_id,
-            time.time() - started,
-            intensity,
-            result.steps,
-            result.total_tokens,
-            result.error,
-        )
-        if result.error:
-            raise RuntimeError(result.error)
-        return result.final_message.strip() or "（模型没有返回内容）"
-
-    def _profile(self, intensity: AskIntensity) -> AgentProfile:
-        return AgentProfile(
-            name=f"ask.{intensity}",
-            role=AgentRole.ASK_INSTANT
-            if intensity == AskIntensity.INSTANT
-            else AgentRole.ASK_RESEARCH,
-            system_prompt=self._instant_prompt
-            if intensity == AskIntensity.INSTANT
-            else self._research_prompt,
-            tools=[]
-            if intensity == AskIntensity.INSTANT
-            else [
-                AgentTool(name)
-                for name in (AgentToolName.READ, AgentToolName.GREP, AgentToolName.GLOB)
-            ],
-        )
-
-    def _build_prompt(
-        self,
-        path: str,
-        context: Mapping[str, Any],
-        selection: str,
-        intensity: AskIntensity,
-    ) -> str:
-        name = Path(path).name
-        if intensity == AskIntensity.RESEARCH:
-            readable = "、".join(f"`{item}`" for item in self._workspace_files(path))
-            instructions = (
-                f"可用 read、grep、glob 核对完整授权材料．可读文件：{readable}．"
-            )
-        else:
-            instructions = "材料已经足够，直接回答；本题没有工具可用。"
-        return ASK_PROMPT_TEMPLATE.format(
-            course_name=self._course_name(),
-            file_label=self._doc_label(name),
-            file_name=name,
-            selection=_truncate_words(selection, self._selection_words)
-            or "（浏览器没有回传选中文本）",
-            before_words=self._before_words,
-            before=context.get("before") or "（无）",
-            after_words=self._after_words,
-            after=context.get("after") or "（无）",
-            history_words=self._history_words,
-            history=_format_history(context.get("history") or []),
-            question=context.get("question") or "",
-            instructions=instructions,
-        )
-
-    def _workspace_files(self, path: str) -> dict[str, str]:
-        note = Path(path)
-        names = set()
-        names.add(note.name)
-        pipeline = self.ctx.service("notes-pipeline")
-        if pipeline is not None:
-            for kind in NotePublication:
-                names.update(name for name, _ in pipeline.note_files(kind).values())
-        files = {
-            name: str(note.parent / name)
-            for name in sorted(names)
-            if (note.parent / name).is_file()
-        }
-        source = self._source_file(note)
-        if source is not None:
-            files[source.name] = str(source)
-        return files
-
-    def _source_file(self, note: Path) -> Path | None:
-        """Locate the complete source through its owning pipeline."""
-
-        pipeline = self.ctx.service("notes-pipeline")
-        if pipeline is not None:
-            found = pipeline.source_path(note.parent.parent.name)
-            if found is not None and Path(found).exists():
-                return Path(found)
-        fallback = note.parent.parent / "lecture_source.md"
-        return fallback if fallback.exists() else None
-
-    def _doc_label(self, name: str) -> str:
-        """Human title of a note file, asked from the plugin that writes it."""
-
-        pipeline = self.ctx.service("notes-pipeline")
-        if pipeline is not None:
-            for kind in NotePublication:
-                for filename, title in pipeline.note_files(kind).values():
-                    if filename == name:
-                        return title
-        return _DEFAULT_DOC_LABELS.get(name, Path(name).stem)
-
-    def _course_name(self) -> str:
-        meta = self.ctx.streams.notes_meta or self.ctx.streams.current.meta or {}
-        name: Any = meta.get("course_name") or meta.get("course")
-        if isinstance(name, dict):
-            name = name.get("course_name") or name.get("name") or ""
-        return str(name or "").strip() or "未知课程"
-
-
-class _Live:
-    """Accumulate native execution events and throttle full UI snapshots."""
-
-    _INTERVAL = 0.1
-
-    def __init__(self, plugin: AskPlugin, path: str, qa_id: str) -> None:
-        self._plugin = plugin
-        self._path = path
-        self._qa_id = qa_id
-        self._agent: dict[str, Any] = {
-            "id": "main",
-            "session_id": "",
-            "role": ExecutionRole.QUESTION_ANSWER,
-            "label": "Agent 回答",
-            "status": ExecutionStatus.RUNNING,
-            "model": "",
-            "thinking": "",
-            "context_tokens": 0,
-            "context_window": 0,
-            "llm_seconds": 0,
-            "tool_seconds": 0,
-            "output_tokens": 0,
-            "tokens_per_second": 0,
-            "blocks": [],
-        }
-        self._started = time.monotonic()
-        self._last = self._started
-        self._lock = threading.Lock()
-        self.publish(force=True)
-
-    def bind_session(self, session_id: str) -> None:
-        with self._lock:
-            self._agent["session_id"] = session_id
-        self.publish(force=True)
-
-    def on_event(self, event: Any) -> None:
-        if event.type != AgentEventType.EXECUTION:
-            return
-        data = event.data or {}
-        with self._lock:
-            self._agent.update(data.get("metrics") or {})
-            block = data.get("block")
-            if block is not None:
-                blocks = self._agent["blocks"]
-                for index, existing in enumerate(blocks):
-                    if existing["id"] == block["id"]:
-                        blocks[index] = self._execution_block(block)
-                        break
-                else:
-                    blocks.append(self._execution_block(block))
-        self.publish()
-
-    @staticmethod
-    def _execution_block(block: Mapping[str, Any]) -> dict[str, Any]:
-        return {
-            **block,
-            "kind": ExecutionBlockKind(block["kind"]),
-            "status": ExecutionBlockStatus(block["status"]),
-        }
-
-    def activity(self) -> dict[str, Any]:
-        with self._lock:
-            return self._activity()
-
-    def _activity(self) -> dict[str, Any]:
-        owner = self._plugin.ctx.ui.has_action(MESSAGE_ACTION)
-        return {
-            "id": f"qa-{self._qa_id}",
-            "send_action": MESSAGE_ACTION if owner else "",
-            "send_values": {},
-            "agents": [
-                {
-                    **self._agent,
-                    "blocks": [dict(block) for block in self._agent["blocks"]],
-                }
-            ],
-        }
-
-    def publish(self, *, force: bool = False) -> None:
-        with self._lock:
-            now = time.monotonic()
-            if not force and now - self._last < self._INTERVAL:
-                return
-            self._last = now
-            payload = {
-                "path": self._path,
-                "id": self._qa_id,
-                "status": QaStatus.PENDING,
-                "activity": self._activity(),
-                "elapsed": round(now - self._started, 1),
-            }
-        self._plugin.ctx.ui.notify("qa.live", payload)
-
-    def finish(self, *, status: QaStatus, answer: str, elapsed: float) -> None:
-        with self._lock:
-            execution_status = (
-                ExecutionStatus.COMPLETED
-                if status == QaStatus.DONE
-                else ExecutionStatus.FAILED
-            )
-            self._agent["status"] = execution_status
-            for block in self._agent["blocks"]:
-                if block["status"] in (
-                    ExecutionBlockStatus.STREAMING,
-                    ExecutionBlockStatus.RUNNING,
+    def update_qa(
+        self, class_id: str, qa_id: str, *, delete: bool = False, **values
+    ) -> dict:
+        path = self._qa_path(class_id)
+        with path_lock(path):
+            items = self._read(path)
+            item = next((item for item in items if item["id"] == qa_id), None)
+            if item is None:
+                raise KeyError(qa_id)
+            if delete:
+                removed = {qa_id}
+                while (
+                    children := {
+                        q["id"] for q in items if q.get("parent_qa_id") in removed
+                    }
+                    - removed
                 ):
-                    block["status"] = ExecutionBlockStatus(execution_status)
-            payload = {
-                "path": self._path,
-                "id": self._qa_id,
-                "status": status,
-                "activity": self._activity(),
-                "answer": answer,
-                "answer_html": render_markdown(answer),
-                "collapsed": status == QaStatus.DONE,
-                "elapsed": round(elapsed, 1),
+                    removed.update(children)
+                items = [q for q in items if q["id"] not in removed]
+            else:
+                item.update(values)
+            self._write(path, items)
+        self.ctx.events.emit("reader.updated", class_id=class_id)
+        return {"ok": True, "data": item}
+
+    def ask(self, class_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        question = str(payload.get("question") or "").strip()
+        if not question:
+            raise ValueError("Question must not be empty")
+        target = str(payload.get("target_path") or "")
+        documents = self.ctx.require("reader").list_documents(class_id)
+        document = next(
+            (
+                doc
+                for group in documents.values()
+                for doc in group
+                if doc["path"] == target and doc["source_kind"] != "draft"
+            ),
+            None,
+        )
+        if document is None:
+            raise ValueError("Unknown published document")
+        path = self._qa_path(class_id)
+        item = {
+            "id": uuid.uuid4().hex,
+            "parent_qa_id": payload.get("parent_qa_id"),
+            "target_path": target,
+            "anchor_quote": str(payload.get("anchor_quote") or ""),
+            "before": str(payload.get("before") or "")[
+                -max(0, int(self._settings.get("ask.before_chars"))) :
+            ]
+            if int(self._settings.get("ask.before_chars")) > 0
+            else "",
+            "after": str(payload.get("after") or "")[
+                : max(0, int(self._settings.get("ask.after_chars")))
+            ],
+            "question": question,
+            "answer": "",
+            "intensity": str(
+                AskIntensity(payload.get("intensity") or AskIntensity.INSTANT)
+            ),
+            "status": QAStatus.PENDING,
+            "collapsed": False,
+        }
+        with path_lock(path):
+            items = self._read(path)
+            if item["parent_qa_id"]:
+                parent = next(
+                    (q for q in items if q["id"] == item["parent_qa_id"]), None
+                )
+                if parent is None or parent["target_path"] != target:
+                    raise ValueError("Unknown parent question for this document")
+            items.append(item)
+            self._write(path, items)
+        self._schedule(class_id)
+        self.ctx.events.emit("reader.updated", class_id=class_id)
+        return {"ok": True, "data": item}
+
+    def _schedule(self, class_id: str) -> None:
+        from core.scheduler import TaskState
+
+        with self._lock:
+            phase = next(
+                (
+                    p
+                    for p in self.ctx.scheduler.snapshot().phases
+                    if p.class_id == class_id and p.phase == "ask"
+                ),
+                None,
+            )
+            if phase is not None and phase.state != TaskState.COMPLETED:
+                return
+            path = self._qa_path(class_id)
+            with path_lock(path):
+                pending = [
+                    item
+                    for item in self._read(path)
+                    if item["status"] == QAStatus.PENDING
+                ]
+            if not pending:
+                return
+            documents = self.ctx.require("reader").list_documents(class_id)
+            available = documents["published"] + documents["chunks"]
+            targets = {item["target_path"] for item in pending}
+            research = any(
+                item["intensity"] == AskIntensity.RESEARCH for item in pending
+            )
+            dependencies = {
+                document["phase"]
+                for document in available
+                if research or document["path"] in targets
             }
-        self._plugin.ctx.logger.info(
-            "ask %s answer (%s, %.1fs):\n%s",
-            self._qa_id,
-            status,
-            elapsed,
-            answer,
+            if research:
+                notes = self.ctx.service("notes")
+                if notes is not None and notes.source_path(class_id) is not None:
+                    dependencies.add("note")
+            self.ctx.scheduler.create_phase(
+                class_id,
+                "ask",
+                self._groups(class_id),
+                replace_completed=True,
+                depends_on=tuple(sorted(dependencies)),
+            )
+
+    def _groups(self, class_id, record=None):
+        if record is not None:
+            return tuple(
+                StepGroupSpec(
+                    group.id,
+                    tuple(
+                        StepSpec(step.id, self._run, quota_fn=lambda ctx: {"llm": 1})
+                        for step in group.steps
+                    ),
+                    depends_on=tuple(group.depends_on),
+                )
+                for group in record.groups
+            )
+        path = self._qa_path(class_id)
+        with path_lock(path):
+            pending = [
+                item for item in self._read(path) if item["status"] == QAStatus.PENDING
+            ]
+        ids = {item["id"] for item in pending}
+        return tuple(
+            StepGroupSpec(
+                f"ask_{item['id']}",
+                (
+                    StepSpec(
+                        f"ask_{item['id']}",
+                        self._run,
+                        quota_fn=lambda ctx: {"llm": 1},
+                    ),
+                ),
+                depends_on=(f"ask_{item['parent_qa_id']}",)
+                if item.get("parent_qa_id") in ids
+                else (),
+            )
+            for item in pending
         )
-        self._plugin.ctx.ui.notify("qa.live", payload)
 
-
-# Fallback titles when the notes plugins are not loaded (service API first).
-_DEFAULT_DOC_LABELS = {
-    "note_knowledge.md": "知识",
-    "note_gossip.md": "闲话与分享",
-    "note_notice.md": "通知",
-    "instant_note_knowledge.md": "即时知识",
-    "instant_note_gossip.md": "即时闲话",
-    "instant_note_notice.md": "即时通知",
-}
-
-
-_WORD_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z]+|[0-9]+")
-
-
-def _truncate_words(text: str, limit: int) -> str:
-    text = (text or "").strip()
-    if limit <= 0 or not text:
-        return text
-    matches = list(_WORD_RE.finditer(text))
-    if len(matches) <= limit:
-        return text
-    return text[: matches[limit - 1].end()] + "\n……（选中内容过长，已截断）"
-
-
-def _format_history(entries: list[dict[str, str]]) -> str:
-    if not entries:
-        return "（无）"
-    parts: list[str] = []
-    for index, entry in enumerate(entries, 1):
-        parts.append(
-            f"### 问答 {index}\n\n问：{entry.get('question', '')}\n\n"
-            f"答：{entry.get('answer', '')}"
-        )
-    return "\n\n".join(parts)
+    def _run(self, ctx: StepContext) -> None:
+        path = self._qa_path(ctx.class_id)
+        if not ctx.is_cancelled():
+            with path_lock(path):
+                items = self._read(path)
+                item = next(
+                    (
+                        q
+                        for q in items
+                        if f"ask_{q['id']}" == ctx.step_id
+                        and q["status"] == QAStatus.PENDING
+                    ),
+                    None,
+                )
+            if item is None:
+                return
+            session = None
+            try:
+                research = item["intensity"] == AskIntensity.RESEARCH
+                docs = self.ctx.require("reader").list_documents(ctx.class_id)
+                document = next(
+                    doc
+                    for group in docs.values()
+                    for doc in group
+                    if doc["path"] == item["target_path"]
+                    and doc["source_kind"] != "draft"
+                )
+                ancestors = []
+                by_id = {q["id"]: q for q in items}
+                parent_id = item.get("parent_qa_id")
+                while parent_id:
+                    parent = by_id[parent_id]
+                    ancestors.append(parent)
+                    parent_id = parent.get("parent_qa_id")
+                ancestors.reverse()
+                history_items = (
+                    ancestors
+                    if ancestors
+                    else [
+                        q
+                        for q in items
+                        if q["target_path"] == item["target_path"]
+                        and q["status"] == QAStatus.DONE
+                    ]
+                )
+                history = "\n".join(
+                    f"Q: {q['question']}\nA: {q['answer']}" for q in history_items
+                )
+                history_limit = max(0, int(self._settings.get("ask.history_chars")))
+                history = history[-history_limit:] if history_limit else ""
+                selection_limit = max(0, int(self._settings.get("ask.selection_chars")))
+                selection = item["anchor_quote"][:selection_limit]
+                prompt = (
+                    f"Document: {item['target_path']}\n\n"
+                    f"Selected text:\n{selection}\n\n"
+                    f"Before selection:\n{item['before']}\n\n"
+                    f"After selection:\n{item['after']}\n\n"
+                    f"Previous questions:\n{history}\n\n"
+                    f"Question:\n{item['question']}"
+                )
+                files = {}
+                if research:
+                    source = PhaseWorkspace(
+                        self.ctx.data_dir, ctx.class_id, document["phase"]
+                    ).resolve(document["path"])
+                    frozen = ctx.workspace.path("document.md")
+                    shutil.copyfile(source, frozen)
+                    files["document.md"] = frozen
+                    for doc in docs["published"] + docs["chunks"]:
+                        logical = f"{doc['phase']}/{doc['path']}"
+                        if doc == document:
+                            files[logical] = frozen
+                            continue
+                        original = PhaseWorkspace(
+                            self.ctx.data_dir, ctx.class_id, doc["phase"]
+                        ).resolve(doc["path"])
+                        destination = ctx.workspace.path(logical)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(original, destination)
+                        files[logical] = destination
+                    notes = self.ctx.service("notes")
+                    source_path = (
+                        notes.source_path(ctx.class_id) if notes is not None else None
+                    )
+                    if source_path is not None:
+                        destination = ctx.workspace.path("lecture_source.md")
+                        shutil.copyfile(source_path, destination)
+                        files["lecture_source.md"] = destination
+                    prompt += (
+                        "\n\nRead these authorized files when needed: "
+                        + ", ".join(files)
+                    )
+                profile = AgentProfile(
+                    name=f"ask-{item['id']}",
+                    role="ask_research" if research else "ask_instant",
+                    system_prompt=str(
+                        self._settings.get(
+                            "ask.research_prompt" if research else "ask.instant_prompt"
+                        )
+                    ),
+                    tools=[AgentToolName.READ, AgentToolName.GREP, AgentToolName.GLOB]
+                    if research
+                    else [],
+                )
+                with self._lock:
+                    if self._closed or ctx.is_cancelled():
+                        return
+                    session = self._agent.create_session(
+                        name=profile.name,
+                        agent=profile,
+                        class_id=ctx.class_id,
+                        workspace=FileWorkspace(files, readonly=tuple(files)),
+                        student_source=lambda question=item["question"]: (question,),
+                        meta={"phase": ctx.phase, "step_id": ctx.step_id},
+                    )
+                    self._active.add(session.id)
+                remove_cancel = ctx.on_cancel(
+                    lambda session_id=session.id: self._agent.cancel(session_id)
+                )
+                try:
+                    result = self._agent.run(session.id, prompt)
+                finally:
+                    remove_cancel()
+                if ctx.is_cancelled():
+                    return
+                if result.error:
+                    raise RuntimeError(result.error)
+                with path_lock(path):
+                    if any(q["id"] == item["id"] for q in self._read(path)):
+                        self.update_qa(
+                            ctx.class_id,
+                            item["id"],
+                            answer=result.final_message.strip(),
+                            status=QAStatus.DONE,
+                            collapsed=True,
+                        )
+            except Exception as exc:
+                self.ctx.logger.exception("Question answering failed")
+                if not ctx.is_cancelled():
+                    with path_lock(path):
+                        if any(q["id"] == item["id"] for q in self._read(path)):
+                            self.update_qa(
+                                ctx.class_id,
+                                item["id"],
+                                answer=str(exc),
+                                status=QAStatus.ERROR,
+                            )
+            finally:
+                if session is not None:
+                    self._agent.close(session.id)
+                    with self._lock:
+                        self._active.discard(session.id)
 
 
 _SETTING_SPECS: list[SettingsSpec] = [
     SettingsSpec(
-        key="ask.before_words",
-        label="选中前文词数",
+        key="ask.before_chars",
+        label="前文上限（字符）",
         type=SettingType.INT,
         default=2000,
         group="提问",
-        description="上下文里选中段落之前的笔记内容（按词计，中文按字计）",
+        section="提问上下文",
+        order=10,
+        description="选中段落之前的笔记内容．",
     ),
     SettingsSpec(
-        key="ask.after_words",
-        label="选中后文词数",
+        key="ask.after_chars",
+        label="后文上限（字符）",
         type=SettingType.INT,
         default=2000,
         group="提问",
-        description="上下文里选中段落之后的笔记内容",
+        section="提问上下文",
+        order=20,
+        description="选中段落之后的笔记内容．",
     ),
     SettingsSpec(
-        key="ask.history_words",
-        label="历史问答词数",
+        key="ask.history_chars",
+        label="历史问答上限（字符）",
         type=SettingType.INT,
         default=1000,
         group="提问",
-        description="同一条笔记中此前问答记录的独立限额",
+        section="提问上下文",
+        order=30,
+        description="同一条笔记中的此前问答记录．",
     ),
     SettingsSpec(
-        key="ask.selection_words",
-        label="选中内容词数",
+        key="ask.selection_chars",
+        label="选中内容上限（字符）",
         type=SettingType.INT,
         default=800,
         group="提问",
-        description="选中片段送入模型的上限，超出部分截断",
+        section="提问上下文",
+        order=0,
+        description="超出上限的选中内容不会发送给模型．",
     ),
     SettingsSpec(
         key="ask.instant_prompt",
@@ -581,7 +458,9 @@ _SETTING_SPECS: list[SettingsSpec] = [
         type=SettingType.TEXT,
         default=INSTANT_SYSTEM_PROMPT,
         group="提问",
-        description="快速模式（无工具、一步回答）的系统提示词",
+        section="回答提示词",
+        order=100,
+        description="快速模式不使用工具，一次生成回答．留空时使用默认提示词．",
     ),
     SettingsSpec(
         key="ask.research_prompt",
@@ -589,9 +468,11 @@ _SETTING_SPECS: list[SettingsSpec] = [
         type=SettingType.TEXT,
         default=RESEARCH_SYSTEM_PROMPT,
         group="提问",
-        description="研究模式只读答疑的系统提示词",
+        section="回答提示词",
+        order=110,
+        description="研究模式使用只读工具查阅资料．留空时使用默认提示词．",
     ),
 ]
 
 
-__all__ = ["AskPlugin", "ACTION"]
+__all__ = ["AskPlugin"]
